@@ -120,4 +120,41 @@ impl AdminRepo for SeaOrmStore {
             .map_err(|_| DomainError::Storage("TOTP secret plaintext is not UTF-8".to_owned()))?;
         Ok(Some(secret))
     }
+
+    async fn find_admin_by_id(&self, admin_id: Uuid) -> DomainResult<Option<AdminUser>> {
+        let row = Entity::find_by_id(admin_id.to_string())
+            .one(self.database())
+            .await
+            .map_err(storage_err)?;
+        row.map(admin_from_model).transpose()
+    }
+
+    async fn update_admin_passkeys(
+        &self,
+        admin_id: Uuid,
+        passkey_creds_json: Option<&str>,
+    ) -> DomainResult<()> {
+        let result = Entity::update_many()
+            .col_expr(
+                Column::PasskeyCredsJson,
+                Expr::value(passkey_creds_json.map(str::to_owned)),
+            )
+            .filter(Column::Id.eq(admin_id.to_string()))
+            .exec(self.database())
+            .await
+            .map_err(storage_err)?;
+        if result.rows_affected == 0 {
+            let exists = Entity::find_by_id(admin_id.to_string())
+                .one(self.database())
+                .await
+                .map_err(storage_err)?
+                .is_some();
+            if !exists {
+                return Err(DomainError::NotFound {
+                    entity: "admin_user",
+                });
+            }
+        }
+        Ok(())
+    }
 }

@@ -1,0 +1,1680 @@
+//! T04 end-to-end domain service integration tests driven by a real `SQLite`
+//! `SeaOrmStore` plus `InMemoryStateStore`.
+
+#![allow(clippy::wildcard_imports)]
+#![allow(clippy::too_many_lines)]
+#![allow(clippy::expect_used)]
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::panic)]
+#![allow(clippy::items_after_statements)]
+#![allow(clippy::too_many_arguments)]
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lizen_domain::*;
+use lizen_proto::{
+    build_hwid_factors, hash_license_key, seal_json_request, verify_offline_lease, AppKexPublicKey,
+    AppSignPublicKey, HeartbeatCommand, MasterKey, MasterKeyRing, ResponseEnvelope, RpcRequest,
+    RpcResponse,
+};
+use lizen_storage::{InMemoryStateStore, SeaOrmStore};
+use serde::Serialize;
+use tokio::sync::Barrier;
+use uuid::Uuid;
+
+struct TempDb {
+    path: PathBuf,
+}
+
+impl TempDb {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "lizen-t04-{name}-{}-{}.sqlite",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        Self { path }
+    }
+
+    fn url(&self) -> String {
+        format!("sqlite://{}?mode=rwc", self.path.display())
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+        }
+    }
+}
+
+fn test_key_ring() -> Arc<MasterKeyRing> {
+    let key = MasterKey::generate("k1").expect("master key");
+    Arc::new(MasterKeyRing::new(key))
+}
+
+struct TestEnv {
+    _db: TempDb,
+    store: Arc<SeaOrmStore>,
+    state: Arc<InMemoryStateStore>,
+    applications: Arc<dyn ApplicationRepo>,
+    licensing_repo: Arc<dyn LicensingRepo>,
+    sessions_repo: Arc<dyn SessionRepo>,
+    security: Arc<dyn SecurityRepo>,
+    licensing: Arc<LicensingService>,
+    sessions: Arc<SessionService>,
+    gateway: Arc<WireGateway>,
+    admin_auth: Arc<AdminAuthService>,
+    totp: TotpService,
+}
+
+async fn setup(name: &str) -> TestEnv {
+    let db = TempDb::new(name);
+    let store = Arc::new(
+        SeaOrmStore::connect_and_migrate(&db.url(), test_key_ring())
+            .await
+            .expect("migrate"),
+    );
+    let state = Arc::new(InMemoryStateStore::new());
+    let workspaces: Arc<dyn WorkspaceRepo> = store.clone();
+    let admins: Arc<dyn AdminRepo> = store.clone();
+    let applications: Arc<dyn ApplicationRepo> = store.clone();
+    let licensing_repo: Arc<dyn LicensingRepo> = store.clone();
+    let sessions_repo: Arc<dyn SessionRepo> = store.clone();
+    let security: Arc<dyn SecurityRepo> = store.clone();
+    let hasher = PasswordHasher::testing();
+    let licensing = Arc::new(LicensingService::with_hasher(
+        Arc::clone(&applications),
+        Arc::clone(&licensing_repo),
+        Arc::clone(&sessions_repo),
+        Arc::clone(&security),
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        hasher.clone(),
+    ));
+    let sessions = Arc::new(SessionService::new(
+        Arc::clone(&applications),
+        Arc::clone(&licensing_repo),
+        Arc::clone(&sessions_repo),
+        Arc::clone(&security),
+        Arc::clone(&state) as Arc<dyn StateStore>,
+    ));
+    let gateway = Arc::new(WireGateway::new(
+        Arc::clone(&applications),
+        Arc::clone(&security),
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        Arc::clone(&licensing),
+        Arc::clone(&sessions),
+    ));
+    let admin_auth = Arc::new(AdminAuthService::with_hasher(
+        workspaces,
+        admins,
+        Arc::clone(&security),
+        Arc::clone(&state) as Arc<dyn StateStore>,
+        hasher,
+    ));
+    TestEnv {
+        _db: db,
+        store,
+        state,
+        applications,
+        licensing_repo,
+        sessions_repo,
+        security,
+        licensing,
+        sessions,
+        gateway,
+        admin_auth,
+        totp: TotpService::new(),
+    }
+}
+
+async fn seed_app(
+    env: &TestEnv,
+    workspace_slug: &str,
+    app_slug: &str,
+    configure: impl FnOnce(&mut NewApplication),
+) -> (Workspace, Application) {
+    let workspace = Workspace::new(
+        workspace_slug,
+        format!("Workspace {workspace_slug}"),
+        PlanTier::SelfHosted,
+    );
+    env.store
+        .create_workspace(&workspace)
+        .await
+        .expect("create workspace");
+    let mut new_app = NewApplication::new(workspace.id, format!("App {app_slug}"), app_slug);
+    configure(&mut new_app);
+    let app = env
+        .store
+        .create_application(&new_app)
+        .await
+        .expect("create application");
+    (workspace, app)
+}
+
+fn factors_with(app_id: Uuid, suffix: &str) -> HwidFactors {
+    let board = format!("BOARD-{suffix}");
+    let disk = format!("DISK-{suffix}");
+    let os = format!("OS-{suffix}");
+    let cpu = format!("CPU-{suffix}");
+    build_hwid_factors(
+        app_id,
+        [
+            ("board_uuid", board.as_str()),
+            ("disk_serial", disk.as_str()),
+            ("os_machine_id", os.as_str()),
+            ("cpu_sig", cpu.as_str()),
+        ],
+    )
+}
+
+async fn mint_keys(
+    env: &TestEnv,
+    workspace_id: Uuid,
+    app_id: Uuid,
+    prefix: &str,
+    quantity: u32,
+    kind: EntitlementKind,
+    grant_duration_sec: i64,
+    grant_uses: i64,
+    plan_code: &str,
+    max_devices: i32,
+    max_concurrent: i32,
+) -> (Vec<String>, Vec<LicenseKey>) {
+    let mut input = MintKeyBatchInput::new(workspace_id, app_id, prefix, quantity, kind);
+    input.grant_duration_sec = grant_duration_sec;
+    input.grant_uses = grant_uses;
+    plan_code.clone_into(&mut input.plan_code);
+    input.max_devices = max_devices;
+    input.max_concurrent = max_concurrent;
+    let output = env
+        .licensing
+        .mint_license_key_batch(&input)
+        .await
+        .expect("mint keys");
+    let plaintext: Vec<String> = output.plaintext_keys.to_vec();
+    (plaintext, output.keys)
+}
+
+fn activate_input(
+    workspace_id: Uuid,
+    app_id: Uuid,
+    license_key: &str,
+    hwid_factors: HwidFactors,
+    client_ip: &str,
+    client_version: &str,
+    allow_rebind: bool,
+    now_ms: i64,
+) -> ActivateKeyInput {
+    ActivateKeyInput {
+        workspace_id,
+        app_id,
+        license_key: license_key.to_owned(),
+        hwid_factors,
+        client_ip: client_ip.to_owned(),
+        client_version: client_version.to_owned(),
+        allow_rebind,
+        request_offline_lease: false,
+        device_label: Some("Test Device".to_owned()),
+        now_ms,
+    }
+}
+
+async fn rpc_call<T: Serialize>(
+    env: &TestEnv,
+    app: &Application,
+    op: &str,
+    payload: &T,
+    client_ip: &str,
+    ts: i64,
+    now_secs: i64,
+) -> RpcResponse<serde_json::Value> {
+    let sign_pub = AppSignPublicKey::from_base64url(&app.sign_pub_key).expect("sign pub");
+    let kex_pub = AppKexPublicKey::from_base64url(&app.kex_pub_key).expect("kex pub");
+    let request = RpcRequest {
+        op: op.to_owned(),
+        sdk_version: "lizen-sdk-rust/0.1.0".to_owned(),
+        payload,
+    };
+    let (envelope, session) =
+        seal_json_request(app.id, &kex_pub, sign_pub, ts, &request).expect("seal request");
+    let response = env
+        .gateway
+        .handle_request_envelope(&envelope, client_ip, now_secs)
+        .await
+        .expect("gateway handles request");
+    session
+        .open_json_response::<RpcResponse<serde_json::Value>>(&response)
+        .expect("open signed response")
+}
+
+async fn audit_events(env: &TestEnv, workspace_id: Uuid, app_id: Option<Uuid>) -> Vec<AuditLog> {
+    env.store
+        .list_audit_logs(
+            workspace_id,
+            &AuditLogQuery {
+                app_id,
+                limit: 200,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("list audit logs")
+}
+
+fn now_secs() -> i64 {
+    lizen_domain::now_ms().div_euclid(1_000)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Wire v1 end-to-end key activation and fuzzy relogin
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_wire_v1_end_to_end_key_activation_and_relogin() {
+    let env = setup("wire-activate").await;
+    let (workspace, app) = seed_app(&env, "ws-wire-act", "app-wire-act", |new_app| {
+        new_app.hwid_match_mode = HwidMatchMode::Fuzzy { threshold_pct: 70 };
+    })
+    .await;
+
+    let (plaintext_keys, persisted_keys) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "LZN",
+        2,
+        EntitlementKind::Duration,
+        30 * 24 * 60 * 60,
+        0,
+        "pro",
+        1,
+        2,
+    )
+    .await;
+    assert_eq!(plaintext_keys.len(), 2);
+    assert_eq!(persisted_keys.len(), 2);
+    let key = &plaintext_keys[0];
+    // Format: PREFIX-XXXX-XXXX-XXXX-XXXX using the ambiguity-free alphabet.
+    let groups: Vec<&str> = key.split('-').collect();
+    assert_eq!(groups.len(), 5);
+    assert_eq!(groups[0], "LZN");
+    assert!(groups[1..].iter().all(|group| group.len() == 4));
+    let mut body = String::new();
+    for group in &groups[1..] {
+        body.push_str(group);
+    }
+    assert!(body
+        .chars()
+        .all(|ch| ch.is_ascii_uppercase() || ('2'..='9').contains(&ch)));
+    assert!(!body.contains(['0', 'O', '1', 'I']));
+    // Stored rows contain only salted hashes and truncated display prefixes.
+    assert_eq!(persisted_keys[0].key_hash, hash_license_key(app.id, key));
+    assert!(!persisted_keys[0].key_prefix.contains(&body[4..]));
+    assert_eq!(persisted_keys[0].status, LicenseKeyStatus::Unused);
+
+    let factors_a = factors_with(app.id, "A");
+    let ts = now_secs();
+    let response = rpc_call(
+        &env,
+        &app,
+        "activate_key",
+        &activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_a.clone(),
+            "203.0.113.10",
+            "1.0.0",
+            false,
+            ts * 1000,
+        ),
+        "203.0.113.10",
+        ts,
+        ts,
+    )
+    .await;
+    assert!(response.ok, "activation failed: {:?}", response.message);
+    assert_eq!(response.code.as_deref(), Some("OK"));
+    let output: ClientAuthOutput =
+        serde_json::from_value(response.data.expect("activation data")).expect("auth output");
+    assert_eq!(output.rotation_seq, 0);
+    assert!(output.session_token.len() >= 40);
+    assert!(output.entitlement.expires_at_ms.expect("expiry") > ts * 1000 + 29 * 24 * 3600 * 1000);
+    assert_eq!(output.subject_id, output.entitlement.subject_id);
+    assert!(output.commands.contains(&HeartbeatCommand::Ok));
+
+    // The same key logs in again with a 3-of-4 fuzzy HWID variation.
+    let mut factors_b = factors_with(app.id, "A");
+    factors_b.insert(
+        "cpu_sig".to_owned(),
+        lizen_proto::compute_factor_digest(app.id, "cpu_sig", "CPU-DRIFTED"),
+    );
+    let ts2 = now_secs();
+    let relogin = rpc_call(
+        &env,
+        &app,
+        "activate_key",
+        &activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_b,
+            "203.0.113.10",
+            "1.0.0",
+            false,
+            ts2 * 1000,
+        ),
+        "203.0.113.10",
+        ts2,
+        ts2,
+    )
+    .await;
+    assert!(relogin.ok, "relogin failed: {:?}", relogin.message);
+    let relogin_output: ClientAuthOutput =
+        serde_json::from_value(relogin.data.expect("relogin data")).expect("auth output");
+    assert_eq!(relogin_output.subject_id, output.subject_id);
+    assert_eq!(relogin_output.entitlement_id, output.entitlement_id);
+
+    // Audit: one key.redeemed and a fuzzy drift event for the second login.
+    let logs = audit_events(&env, workspace.id, Some(app.id)).await;
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "key.redeemed")
+            .count(),
+        1
+    );
+    assert!(logs.iter().any(|log| log.event_type == "hwid.fuzzy_drift"));
+    assert!(logs
+        .iter()
+        .any(|log| log.event_type == "keys.batch_created"));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Device limit, atomic rebind deduction, and rebind cap
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_hwid_device_limit_and_atomic_rebind_deduction() {
+    let env = setup("rebind").await;
+    let (workspace, app) = seed_app(&env, "ws-rebind", "app-rebind", |new_app| {
+        new_app.unbind_max_count = 1;
+        new_app.unbind_deduct_sec = 600;
+        new_app.concurrency_policy = ConcurrencyPolicy::RejectNew;
+    })
+    .await;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "RBD",
+        1,
+        EntitlementKind::Duration,
+        30 * 24 * 60 * 60,
+        0,
+        "pro",
+        1,
+        1,
+    )
+    .await;
+    let key = &keys[0];
+    let now = lizen_domain::now_ms();
+
+    let factors_a = factors_with(app.id, "A");
+    let first = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_a,
+            "198.51.100.1",
+            "1.0.0",
+            false,
+            now,
+        ))
+        .await
+        .expect("first activation");
+    let entitlement_id = first.entitlement_id;
+    let initial_expiry = first.entitlement.expires_at_ms.expect("expiry");
+    let old_session_id = first.session_id;
+    let mut kick_receiver = env.state.subscribe_session_commands(app.id);
+
+    // New device at the limit without allow_rebind -> DEVICE_LIMIT_REACHED.
+    let factors_b = factors_with(app.id, "B");
+    let ts = now_secs();
+    let denied = rpc_call(
+        &env,
+        &app,
+        "activate_key",
+        &activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_b.clone(),
+            "198.51.100.2",
+            "1.0.0",
+            false,
+            ts * 1000,
+        ),
+        "198.51.100.2",
+        ts,
+        ts,
+    )
+    .await;
+    assert!(!denied.ok);
+    assert_eq!(denied.code.as_deref(), Some("DEVICE_LIMIT_REACHED"));
+
+    // allow_rebind=true: old device unbound, session kicked, time deducted.
+    let ts2 = now_secs();
+    let rebound = rpc_call(
+        &env,
+        &app,
+        "activate_key",
+        &activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_b.clone(),
+            "198.51.100.2",
+            "1.0.0",
+            true,
+            ts2 * 1000,
+        ),
+        "198.51.100.2",
+        ts2,
+        ts2,
+    )
+    .await;
+    assert!(rebound.ok, "rebind failed: {:?}", rebound.message);
+    let rebound_output: ClientAuthOutput =
+        serde_json::from_value(rebound.data.expect("rebind data")).expect("auth output");
+    assert_eq!(rebound_output.entitlement_id, entitlement_id);
+    assert_eq!(
+        rebound_output.entitlement.expires_at_ms,
+        Some(initial_expiry - 600_000),
+        "duration entitlement must be deducted exactly unbind_deduct_sec"
+    );
+    assert_ne!(rebound_output.device_id, first.device_id);
+
+    // Old device is Unbound, new device is Active, counter incremented once.
+    let active_devices = env
+        .sessions_repo
+        .list_active_devices(workspace.id, app.id, entitlement_id)
+        .await
+        .expect("list active devices");
+    assert_eq!(active_devices.len(), 1);
+    assert_eq!(active_devices[0].id, rebound_output.device_id);
+    let old_session = env
+        .sessions_repo
+        .get_active_session(workspace.id, app.id, old_session_id)
+        .await
+        .expect("get old session")
+        .expect("old session exists");
+    assert_eq!(old_session.state, SessionState::Kicked);
+    assert!(env
+        .state
+        .get_online_session(app.id, old_session_id)
+        .await
+        .expect("state lookup")
+        .is_none());
+    let entitlement_after = env
+        .store
+        .get_entitlement(workspace.id, app.id, entitlement_id)
+        .await
+        .expect("get entitlement")
+        .expect("entitlement exists");
+    assert_eq!(entitlement_after.unbind_used_count, 1);
+
+    // Subscribers receive the Kick for the old session in milliseconds.
+    let kick = tokio::time::timeout(Duration::from_millis(300), kick_receiver.recv())
+        .await
+        .expect("kick timeout")
+        .expect("kick recv");
+    assert_eq!(kick.command, HeartbeatCommand::Kick);
+    assert_eq!(kick.session_id, Some(old_session_id));
+
+    // Exceeding unbind_max_count is rejected atomically.
+    let factors_c = factors_with(app.id, "C");
+    let ts3 = now_secs();
+    let over_limit = rpc_call(
+        &env,
+        &app,
+        "activate_key",
+        &activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_c,
+            "198.51.100.3",
+            "1.0.0",
+            true,
+            ts3 * 1000,
+        ),
+        "198.51.100.3",
+        ts3,
+        ts3,
+    )
+    .await;
+    assert!(!over_limit.ok);
+    assert_eq!(over_limit.code.as_deref(), Some("REBIND_LIMIT_EXCEEDED"));
+    let entitlement_still = env
+        .store
+        .get_entitlement(workspace.id, app.id, entitlement_id)
+        .await
+        .expect("get entitlement")
+        .expect("entitlement exists");
+    assert_eq!(
+        entitlement_still.expires_at_ms,
+        Some(initial_expiry - 600_000)
+    );
+    assert_eq!(entitlement_still.unbind_used_count, 1);
+
+    let logs = audit_events(&env, workspace.id, Some(app.id)).await;
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "device.rebound")
+            .count(),
+        1
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Concurrency policy RejectNew vs EvictOldest broadcast
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_concurrency_reject_new_and_evict_oldest_broadcast() {
+    let env = setup("concurrency").await;
+    let (workspace, app) = seed_app(&env, "ws-conc", "app-conc", |new_app| {
+        new_app.concurrency_policy = ConcurrencyPolicy::RejectNew;
+    })
+    .await;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "CON",
+        1,
+        EntitlementKind::Duration,
+        24 * 60 * 60,
+        0,
+        "pro",
+        2,
+        1,
+    )
+    .await;
+    let key = &keys[0];
+    let now = lizen_domain::now_ms();
+
+    let first = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_with(app.id, "A"),
+            "198.51.100.10",
+            "1.0.0",
+            false,
+            now,
+        ))
+        .await
+        .expect("first session");
+
+    // RejectNew blocks the second concurrent session.
+    let rejected = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_with(app.id, "B"),
+            "198.51.100.11",
+            "1.0.0",
+            false,
+            now + 1_000,
+        ))
+        .await
+        .expect_err("second concurrent session must be rejected");
+    assert!(matches!(
+        rejected,
+        DomainError::ConcurrencyLimitReached { max_concurrent: 1 }
+    ));
+
+    // Switch the application policy to EvictOldest.
+    env.store
+        .update_application_policy(
+            workspace.id,
+            app.id,
+            &ApplicationPolicyUpdate {
+                concurrency_policy: Some(ConcurrencyPolicy::EvictOldest),
+                ..ApplicationPolicyUpdate::default()
+            },
+        )
+        .await
+        .expect("update concurrency policy");
+    let mut receiver = env.state.subscribe_session_commands(app.id);
+
+    let second = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            key,
+            factors_with(app.id, "B"),
+            "198.51.100.11",
+            "1.0.0",
+            false,
+            now + 2_000,
+        ))
+        .await
+        .expect("EvictOldest allows the new session");
+    assert_ne!(second.session_id, first.session_id);
+
+    let kick = tokio::time::timeout(Duration::from_millis(300), receiver.recv())
+        .await
+        .expect("kick timeout")
+        .expect("kick recv");
+    assert_eq!(kick.command, HeartbeatCommand::Kick);
+    assert_eq!(kick.session_id, Some(first.session_id));
+
+    let old_session = env
+        .sessions_repo
+        .get_active_session(workspace.id, app.id, first.session_id)
+        .await
+        .expect("get old session")
+        .expect("old session exists");
+    assert_eq!(old_session.state, SessionState::Kicked);
+    let new_session = env
+        .sessions_repo
+        .get_active_session(workspace.id, app.id, second.session_id)
+        .await
+        .expect("get new session")
+        .expect("new session exists");
+    assert_eq!(new_session.state, SessionState::Online);
+    let logs = audit_events(&env, workspace.id, Some(app.id)).await;
+    assert!(logs.iter().any(|log| log.event_type == "session.evicted"));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Account register/login/recharge and auth-mode guards
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_account_register_login_recharge_and_auth_mode_guards() {
+    let env = setup("accounts").await;
+    let (workspace, app) = seed_app(&env, "ws-account", "app-account", |new_app| {
+        new_app.auth_mode = AuthMode::LicenseKey;
+    })
+    .await;
+    let now = lizen_domain::now_ms();
+
+    // LicenseKey mode rejects registration and login.
+    let register_input = RegisterAccountInput {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        username: "alice".to_owned(),
+        email: Some("alice@example.com".to_owned()),
+        password: "CorrectHorse!9".to_owned(),
+        client_ip: "198.51.100.20".to_owned(),
+        now_ms: now,
+    };
+    let err = env
+        .licensing
+        .register_account(&register_input)
+        .await
+        .expect_err("registration must be rejected in LicenseKey mode");
+    assert!(matches!(
+        err,
+        DomainError::AuthModeNotAllowed {
+            mode: AuthMode::LicenseKey
+        }
+    ));
+    let login_guard = LoginAccountInput {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        username: "alice".to_owned(),
+        password: "CorrectHorse!9".to_owned(),
+        plan_code: None,
+        hwid_factors: factors_with(app.id, "ACC"),
+        client_ip: "198.51.100.20".to_owned(),
+        client_version: "1.0.0".to_owned(),
+        allow_rebind: false,
+        request_offline_lease: false,
+        device_label: None,
+        now_ms: now,
+    };
+    let err = env
+        .licensing
+        .login_with_account(&login_guard)
+        .await
+        .expect_err("account login must be rejected in LicenseKey mode");
+    assert!(matches!(
+        err,
+        DomainError::AuthModeNotAllowed {
+            mode: AuthMode::LicenseKey
+        }
+    ));
+
+    // Switch to Hybrid.
+    env.store
+        .update_application_policy(
+            workspace.id,
+            app.id,
+            &ApplicationPolicyUpdate {
+                auth_mode: Some(AuthMode::Hybrid),
+                ..ApplicationPolicyUpdate::default()
+            },
+        )
+        .await
+        .expect("switch to hybrid");
+
+    let subject = env
+        .licensing
+        .register_account(&register_input)
+        .await
+        .expect("register account");
+    assert_eq!(subject.subject_type, SubjectType::RegisteredUser);
+    assert_eq!(subject.username.as_deref(), Some("alice"));
+    assert!(subject
+        .password_hash
+        .as_deref()
+        .is_some_and(|hash| hash.starts_with("$argon2id$")));
+
+    // Wrong password is rejected with InvalidCredentials.
+    let mut bad_login = login_guard.clone();
+    bad_login.now_ms = now + 1_000;
+    bad_login.password = "WrongPassword!".to_owned();
+    let err = env
+        .licensing
+        .login_with_account(&bad_login)
+        .await
+        .expect_err("wrong password must fail");
+    assert!(matches!(err, DomainError::InvalidCredentials));
+
+    // Recharge the registered account with two duration keys (stacking).
+    let thirty_days = 30 * 24 * 60 * 60;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "ACC",
+        1,
+        EntitlementKind::Duration,
+        thirty_days,
+        0,
+        "pro",
+        1,
+        1,
+    )
+    .await;
+    let recharge_input = RechargeKeyInput {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        subject_id: subject.id,
+        license_key: keys[0].clone(),
+        client_ip: "198.51.100.20".to_owned(),
+        now_ms: now + 2_000,
+    };
+    let first_recharge = env
+        .licensing
+        .recharge_account_with_key(&recharge_input)
+        .await
+        .expect("first recharge");
+    assert_eq!(first_recharge.subject.id, subject.id);
+    assert_eq!(first_recharge.entitlement.kind, EntitlementKind::Duration);
+    let first_expiry = first_recharge.entitlement.expires_at_ms.expect("expiry");
+    assert_eq!(first_expiry, now + 2_000 + thirty_days * 1_000);
+
+    let (keys2, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "ACC",
+        1,
+        EntitlementKind::Duration,
+        thirty_days,
+        0,
+        "pro",
+        1,
+        1,
+    )
+    .await;
+    let mut second_recharge_input = recharge_input.clone();
+    second_recharge_input.license_key = keys2[0].clone();
+    second_recharge_input.now_ms = now + 3_000;
+    let second_recharge = env
+        .licensing
+        .recharge_account_with_key(&second_recharge_input)
+        .await
+        .expect("second recharge stacks");
+    assert_eq!(
+        second_recharge.entitlement.id,
+        first_recharge.entitlement.id
+    );
+    assert_eq!(
+        second_recharge.entitlement.expires_at_ms,
+        Some(first_expiry + thirty_days * 1_000)
+    );
+
+    // Reusing a key for recharge is rejected.
+    let replay = env
+        .licensing
+        .recharge_account_with_key(&recharge_input)
+        .await
+        .expect_err("reused key must be rejected");
+    assert!(matches!(replay, DomainError::LicenseKeyAlreadyRedeemed));
+
+    // Correct password logs in and locates the active entitlement.
+    let mut good_login = login_guard.clone();
+    good_login.now_ms = now + 4_000;
+    let logged_in = env
+        .licensing
+        .login_with_account(&good_login)
+        .await
+        .expect("account login");
+    assert_eq!(logged_in.subject_id, subject.id);
+    assert_eq!(logged_in.entitlement_id, first_recharge.entitlement.id);
+    let subject_after = env
+        .store
+        .get_subject(workspace.id, app.id, subject.id)
+        .await
+        .expect("get subject")
+        .expect("subject exists");
+    assert_eq!(subject_after.last_login_at_ms, Some(now + 4_000));
+
+    // A single-key direct login with a key used to recharge an account is rejected.
+    let direct_login = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors_with(app.id, "OTHER"),
+            "198.51.100.21",
+            "1.0.0",
+            false,
+            now + 5_000,
+        ))
+        .await
+        .expect_err("account-recharge key cannot be used for direct key login");
+    assert!(matches!(
+        direct_login,
+        DomainError::LicenseKeyAlreadyRedeemed
+    ));
+
+    // Banned subject is rejected even with the correct password.
+    env.store
+        .update_subject_status(
+            workspace.id,
+            app.id,
+            subject.id,
+            SubjectStatus::Banned,
+            Some("abuse"),
+        )
+        .await
+        .expect("ban subject");
+    let mut banned_login = login_guard.clone();
+    banned_login.now_ms = now + 6_000;
+    let err = env
+        .licensing
+        .login_with_account(&banned_login)
+        .await
+        .expect_err("banned subject must be rejected");
+    assert!(matches!(
+        err,
+        DomainError::SubjectSuspended {
+            status: SubjectStatus::Banned
+        }
+    ));
+
+    let logs = audit_events(&env, workspace.id, Some(app.id)).await;
+    assert!(logs
+        .iter()
+        .any(|log| log.event_type == "subject.registered"));
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "key.recharged")
+            .count(),
+        2
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Heartbeat rotation, version update, and token-clone auto-kill
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_heartbeat_rotation_version_update_and_token_clone_autokill() {
+    let env = setup("heartbeat").await;
+    let (workspace, app) = seed_app(&env, "ws-heartbeat", "app-heartbeat", |new_app| {
+        new_app.min_supported_version = Some("2.0.0".to_owned());
+        new_app.latest_version = Some("2.1.0".to_owned());
+        new_app.announcement_md = Some("Scheduled maintenance".to_owned());
+    })
+    .await;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "HBT",
+        1,
+        EntitlementKind::Duration,
+        24 * 60 * 60,
+        0,
+        "pro",
+        1,
+        1,
+    )
+    .await;
+    let now = lizen_domain::now_ms();
+    let activated = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors_with(app.id, "HB"),
+            "198.51.100.30",
+            "1.0.0",
+            false,
+            now,
+        ))
+        .await
+        .expect("activate");
+    let session_id = activated.session_id;
+    let token_0 = activated.session_token.clone();
+
+    // Heartbeat #1: seq 0 -> 1, old client version below min supported.
+    let beat_1 = env
+        .sessions
+        .heartbeat(&HeartbeatInput {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            session_id,
+            session_token: token_0.clone(),
+            rotation_seq: 0,
+            client_ip: "198.51.100.30".to_owned(),
+            client_version: "1.0.0".to_owned(),
+            now_ms: now + 1_000,
+        })
+        .await
+        .expect("first heartbeat");
+    assert_eq!(beat_1.rotation_seq, 1);
+    assert_ne!(beat_1.session_token, token_0);
+    assert!(beat_1.commands.contains(&HeartbeatCommand::Ok));
+    assert!(beat_1.commands.contains(&HeartbeatCommand::UpdateRequired));
+    assert!(beat_1.commands.contains(&HeartbeatCommand::Announcement));
+    let token_1 = beat_1.session_token.clone();
+
+    // Heartbeat #2: seq 1 -> 2, up-to-date client version.
+    let beat_2 = env
+        .sessions
+        .heartbeat(&HeartbeatInput {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            session_id,
+            session_token: token_1.clone(),
+            rotation_seq: 1,
+            client_ip: "198.51.100.30".to_owned(),
+            client_version: "2.0.0".to_owned(),
+            now_ms: now + 2_000,
+        })
+        .await
+        .expect("second heartbeat");
+    assert_eq!(beat_2.rotation_seq, 2);
+    assert!(beat_2.commands.contains(&HeartbeatCommand::Ok));
+    assert!(!beat_2.commands.contains(&HeartbeatCommand::UpdateRequired));
+    assert!(beat_2.commands.contains(&HeartbeatCommand::Announcement));
+    let token_2 = beat_2.session_token.clone();
+    assert_ne!(token_2, token_1);
+
+    // Replaying the old token_0 must immediately trigger clone auto-kill.
+    let mut kick_receiver = env.state.subscribe_session_commands(app.id);
+    let replay = env
+        .sessions
+        .heartbeat(&HeartbeatInput {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            session_id,
+            session_token: token_0,
+            rotation_seq: 0,
+            client_ip: "198.51.100.30".to_owned(),
+            client_version: "1.0.0".to_owned(),
+            now_ms: now + 3_000,
+        })
+        .await
+        .expect_err("token replay must be rejected");
+    assert!(matches!(replay, DomainError::SessionRotationConflict));
+
+    let session = env
+        .sessions_repo
+        .get_active_session(workspace.id, app.id, session_id)
+        .await
+        .expect("get session")
+        .expect("session exists");
+    assert_eq!(session.state, SessionState::Kicked);
+    assert!(env
+        .state
+        .get_online_session(app.id, session_id)
+        .await
+        .expect("state lookup")
+        .is_none());
+    let kick = tokio::time::timeout(Duration::from_millis(300), kick_receiver.recv())
+        .await
+        .expect("kick timeout")
+        .expect("kick recv");
+    assert_eq!(kick.command, HeartbeatCommand::Kick);
+    assert_eq!(kick.session_id, Some(session_id));
+
+    let logs = audit_events(&env, workspace.id, Some(app.id)).await;
+    assert!(logs
+        .iter()
+        .any(|log| log.event_type == "session.token_clone_detected"));
+
+    // Even the most recent token can no longer rotate once the session is kicked.
+    let after_kick = env
+        .sessions
+        .heartbeat(&HeartbeatInput {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            session_id,
+            session_token: token_2,
+            rotation_seq: 2,
+            client_ip: "198.51.100.30".to_owned(),
+            client_version: "2.0.0".to_owned(),
+            now_ms: now + 4_000,
+        })
+        .await
+        .expect_err("kicked session cannot heartbeat");
+    assert!(matches!(after_kick, DomainError::SessionRotationConflict));
+}
+
+// ---------------------------------------------------------------------------
+// 6. Wire gateway replay and clock-skew signed responses
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_wire_gateway_replay_and_clock_skew_signed_responses() {
+    let env = setup("replay-skew").await;
+    let (workspace, app) = seed_app(&env, "ws-wire-replay", "app-wire-replay", |_| {}).await;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "RPL",
+        1,
+        EntitlementKind::Duration,
+        24 * 60 * 60,
+        0,
+        "pro",
+        1,
+        1,
+    )
+    .await;
+    let sign_pub = AppSignPublicKey::from_base64url(&app.sign_pub_key).expect("sign pub");
+    let kex_pub = AppKexPublicKey::from_base64url(&app.kex_pub_key).expect("kex pub");
+    let now = now_secs();
+
+    // Build one request envelope and submit it twice.
+    let payload = activate_input(
+        workspace.id,
+        app.id,
+        &keys[0],
+        factors_with(app.id, "RPL"),
+        "198.51.100.40",
+        "1.0.0",
+        false,
+        now * 1000,
+    );
+    let request = RpcRequest {
+        op: "activate_key".to_owned(),
+        sdk_version: "lizen-sdk-rust/0.1.0".to_owned(),
+        payload,
+    };
+    let (envelope, client_session) =
+        seal_json_request(app.id, &kex_pub, sign_pub, now, &request).expect("seal request");
+    let first_response: ResponseEnvelope = env
+        .gateway
+        .handle_request_envelope(&envelope, "198.51.100.40", now)
+        .await
+        .expect("first submission");
+    assert_eq!(first_response.v, 1);
+    // Do not open the first response: reuse the same single-use client session
+    // to authenticate the signed REPLAY_DETECTED response to the second call.
+    let second_response: ResponseEnvelope = env
+        .gateway
+        .handle_request_envelope(&envelope, "198.51.100.40", now)
+        .await
+        .expect("second submission");
+    let replay: RpcResponse<serde_json::Value> = client_session
+        .open_json_response(&second_response)
+        .expect("signed replay response must verify and decrypt");
+    assert!(!replay.ok);
+    assert_eq!(replay.code.as_deref(), Some("REPLAY_DETECTED"));
+    assert_eq!(replay.server_ts, Some(now));
+    assert!(audit_events(&env, workspace.id, Some(app.id))
+        .await
+        .iter()
+        .any(|log| log.event_type == "proto.replay_blocked"));
+
+    // A request 120 seconds off must get a properly signed CLOCK_SKEW error
+    // with the authoritative server timestamp.
+    let skewed_ts = now - 120;
+    let skew_request = RpcRequest {
+        op: "activate_key".to_owned(),
+        sdk_version: "lizen-sdk-rust/0.1.0".to_owned(),
+        payload: activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors_with(app.id, "RPL"),
+            "198.51.100.40",
+            "1.0.0",
+            false,
+            skewed_ts * 1000,
+        ),
+    };
+    let (skew_envelope, skew_session) =
+        seal_json_request(app.id, &kex_pub, sign_pub, skewed_ts, &skew_request)
+            .expect("seal skewed request");
+    let skew_response = env
+        .gateway
+        .handle_request_envelope(&skew_envelope, "198.51.100.40", now)
+        .await
+        .expect("clock skew handled");
+    let skew: RpcResponse<serde_json::Value> = skew_session
+        .open_json_response(&skew_response)
+        .expect("signed clock skew response must verify and decrypt");
+    assert!(!skew.ok);
+    assert_eq!(skew.code.as_deref(), Some("CLOCK_SKEW"));
+    assert_eq!(skew.server_ts, Some(now));
+}
+
+// ---------------------------------------------------------------------------
+// 7. Mandatory admin 2FA enrollment and TOTP anti-replay
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_mandatory_admin_2fa_enrollment_and_totp_anti_replay() {
+    let env = setup("admin-2fa").await;
+    let now = now_secs();
+    let bootstrap = BootstrapAdminInput::new("root@example.com", "Sup3rSecret!pass");
+    let admin = env
+        .admin_auth
+        .bootstrap_admin(&bootstrap)
+        .await
+        .expect("bootstrap admin");
+    assert_eq!(admin.role, AdminRole::PlatformAdmin);
+    assert!(admin.totp_secret_enc.is_none());
+    let workspace = env
+        .store
+        .get_workspace_by_slug("default")
+        .await
+        .expect("get default workspace")
+        .expect("default workspace auto-created");
+    assert_eq!(workspace.plan_tier, PlanTier::SelfHosted);
+
+    // Wrong password is rejected.
+    let wrong = env
+        .admin_auth
+        .start_admin_login("root@example.com", "wrong-password", "198.51.100.50")
+        .await
+        .expect_err("wrong admin password must fail");
+    assert!(matches!(wrong, DomainError::InvalidCredentials));
+    // Unknown account goes through the dummy-hash path and fails identically.
+    let unknown = env
+        .admin_auth
+        .start_admin_login("nobody@example.com", "whatever", "198.51.100.50")
+        .await
+        .expect_err("unknown email must fail");
+    assert!(matches!(unknown, DomainError::InvalidCredentials));
+
+    // First successful password step demands mandatory 2FA enrollment.
+    let step = env
+        .admin_auth
+        .start_admin_login("root@example.com", "Sup3rSecret!pass", "198.51.100.50")
+        .await
+        .expect("password step");
+    let (admin_id, pending_secret, otpauth_uri) = match step {
+        AdminLoginStep::RequiresTwoFactorEnrollment {
+            admin_id,
+            totp_secret,
+            otpauth_uri,
+        } => (admin_id, totp_secret, otpauth_uri),
+        other @ AdminLoginStep::RequiresTwoFactorVerification { .. } => {
+            panic!("expected enrollment step, got {other:?}")
+        }
+    };
+    assert_eq!(admin_id, admin.id);
+    assert!(otpauth_uri.starts_with("otpauth://totp/Lizen:root%40example.com?secret="));
+    assert!(otpauth_uri.contains("&issuer=Lizen&digits=6&period=30"));
+
+    // An invalid code must not enroll 2FA.
+    let good_code = env.totp.generate_code(&pending_secret, now).expect("code");
+    let mut bad_digits: Vec<char> = good_code.chars().collect();
+    bad_digits[0] = if bad_digits[0] == '0' { '1' } else { '0' };
+    let wrong_code: String = bad_digits.into_iter().collect();
+    let err = env
+        .admin_auth
+        .confirm_totp_enrollment(admin_id, &pending_secret, &wrong_code, now, "198.51.100.50")
+        .await
+        .expect_err("wrong TOTP code must be rejected");
+    assert!(matches!(err, DomainError::InvalidTwoFactorCode));
+
+    // Enroll with a valid code.
+    let enrolled = env
+        .admin_auth
+        .confirm_totp_enrollment(admin_id, &pending_secret, &good_code, now, "198.51.100.50")
+        .await
+        .expect("confirm enrollment");
+    assert!(enrolled
+        .totp_secret_enc
+        .as_deref()
+        .is_some_and(|enc| enc.starts_with("v1:k1:")));
+
+    // Next login now requires TOTP verification.
+    let step = env
+        .admin_auth
+        .start_admin_login("root@example.com", "Sup3rSecret!pass", "198.51.100.50")
+        .await
+        .expect("password step after enrollment");
+    assert!(matches!(
+        step,
+        AdminLoginStep::RequiresTwoFactorVerification {
+            admin_id: id,
+            has_totp: true,
+            has_passkey: false,
+        } if id == admin_id
+    ));
+
+    // A fresh code for the next time step passes once, then its replay fails.
+    let verify_time = now + 30;
+    let fresh_code = env
+        .totp
+        .generate_code(&pending_secret, verify_time)
+        .expect("fresh code");
+    let verified = env
+        .admin_auth
+        .verify_admin_totp(admin_id, &fresh_code, verify_time, "198.51.100.50")
+        .await
+        .expect("first verification succeeds");
+    assert_eq!(verified.id, admin_id);
+    let replay = env
+        .admin_auth
+        .verify_admin_totp(admin_id, &fresh_code, verify_time, "198.51.100.50")
+        .await
+        .expect_err("replayed TOTP code must be rejected");
+    assert!(matches!(replay, DomainError::ReplayDetected));
+
+    // The login code from enrollment was also consumed by enrollment.
+    let replay_enrollment_code = env
+        .admin_auth
+        .verify_admin_totp(admin_id, &good_code, now, "198.51.100.50")
+        .await
+        .expect_err("code consumed during enrollment cannot be replayed");
+    assert!(matches!(
+        replay_enrollment_code,
+        DomainError::ReplayDetected
+    ));
+
+    // Audit records exist for bootstrap, enrollment, and login success.
+    let logs = audit_events(&env, workspace.id, None).await;
+    for expected in [
+        "admin.bootstrap",
+        "admin.totp_enrolled",
+        "admin.login_success",
+    ] {
+        assert!(
+            logs.iter().any(|log| log.event_type == expected),
+            "missing audit event {expected}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Offline lease issuance and local proto verification
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_offline_lease_issuance_and_local_proto_verify() {
+    let env = setup("offline-lease").await;
+    let (workspace, app) = seed_app(&env, "ws-lease", "app-lease", |new_app| {
+        new_app.offline_lease_max_sec = 3_600;
+        new_app.hwid_match_mode = HwidMatchMode::Fuzzy { threshold_pct: 70 };
+    })
+    .await;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "LIC",
+        1,
+        EntitlementKind::Duration,
+        30 * 24 * 60 * 60,
+        0,
+        "pro",
+        1,
+        1,
+    )
+    .await;
+    let now = lizen_domain::now_ms();
+    let factors = factors_with(app.id, "LEASE");
+    let activated = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors.clone(),
+            "198.51.100.60",
+            "1.0.0",
+            false,
+            now,
+        ))
+        .await
+        .expect("activate key");
+    let entitlement_id = activated.entitlement_id;
+
+    // Requested duration above the app cap is rejected.
+    let over_cap = IssueOfflineLeaseInput {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        entitlement_id,
+        hwid_factors: factors.clone(),
+        duration_sec: Some(7_200),
+        allow_perpetual: false,
+        features: Vec::new(),
+        custom_meta: BTreeMap::new(),
+        now_ms: now,
+    };
+    let err = env
+        .sessions
+        .issue_offline_lease(&over_cap)
+        .await
+        .expect_err("duration above offline_lease_max_sec must fail");
+    assert!(matches!(err, DomainError::InvalidInput(_)));
+
+    let input = IssueOfflineLeaseInput {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        entitlement_id,
+        hwid_factors: factors.clone(),
+        duration_sec: Some(1_800),
+        allow_perpetual: false,
+        features: vec!["pro".to_owned(), "export".to_owned()],
+        custom_meta: BTreeMap::new(),
+        now_ms: now,
+    };
+    let lease = env
+        .sessions
+        .issue_offline_lease(&input)
+        .await
+        .expect("issue lease");
+    assert!(lease.starts_with("LIZEN-LEASE-V1."));
+
+    // Zero-network client-side verification with the public key only.
+    let sign_pub = AppSignPublicKey::from_base64url(&app.sign_pub_key).expect("sign pub");
+    let now_s = now.div_euclid(1_000);
+    let verified = verify_offline_lease(&lease, app.id, &sign_pub, &factors, now_s, None, 0)
+        .expect("offline verification");
+    assert_eq!(verified.payload.entitlement_id, entitlement_id);
+    assert_eq!(verified.payload.app_id, app.id);
+    assert_eq!(verified.payload.features, vec!["pro", "export"]);
+    assert_eq!(verified.payload.expires_at, Some(now_s + 1_800));
+    assert_eq!(
+        verified.payload.hwid_mode,
+        HwidMatchMode::Fuzzy { threshold_pct: 70 }
+    );
+    assert!(verified.hwid_match.matched);
+
+    // A different device fails HWID verification; tampering fails signature check.
+    let other_factors = factors_with(app.id, "OTHER");
+    assert!(
+        verify_offline_lease(&lease, app.id, &sign_pub, &other_factors, now_s, None, 0).is_err()
+    );
+    let tampered = format!("{lease}X");
+    assert!(verify_offline_lease(&tampered, app.id, &sign_pub, &factors, now_s, None, 0).is_err());
+
+    let logs = audit_events(&env, workspace.id, Some(app.id)).await;
+    assert!(logs.iter().any(|log| log.event_type == "lease.issued"));
+}
+
+// ---------------------------------------------------------------------------
+// 9. Blacklist enforcement and atomic usage consumption
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_blacklist_enforcement_and_atomic_usage_consumption() {
+    let env = setup("blacklist-usage").await;
+    let (workspace, app) = seed_app(&env, "ws-bl", "app-bl", |_| {}).await;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "BLK",
+        2,
+        EntitlementKind::Duration,
+        24 * 60 * 60,
+        0,
+        "pro",
+        1,
+        1,
+    )
+    .await;
+    let now = lizen_domain::now_ms();
+
+    // IP blacklist blocks activation.
+    env.security
+        .add_blacklist_entry(&NewBlacklistEntry::new(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Ip,
+            "203.0.113.50",
+        ))
+        .await
+        .expect("add ip blacklist");
+    let factors_a = factors_with(app.id, "BLKA");
+    let blocked_ip = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors_a.clone(),
+            "203.0.113.50",
+            "1.0.0",
+            false,
+            now,
+        ))
+        .await
+        .expect_err("blacklisted IP must be rejected");
+    assert!(matches!(
+        blocked_ip,
+        DomainError::Blacklisted {
+            target_type: BlacklistTargetType::Ip
+        }
+    ));
+
+    // Activation from a clean IP succeeds; then blacklisting that IP blocks
+    // heartbeat for the live session.
+    let session = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors_a,
+            "198.51.100.70",
+            "1.0.0",
+            false,
+            now,
+        ))
+        .await
+        .expect("activation from clean IP");
+    env.security
+        .add_blacklist_entry(&NewBlacklistEntry::new(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Ip,
+            "198.51.100.70",
+        ))
+        .await
+        .expect("blacklist live session IP");
+    let blocked_heartbeat = env
+        .sessions
+        .heartbeat(&HeartbeatInput {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            session_id: session.session_id,
+            session_token: session.session_token.clone(),
+            rotation_seq: 0,
+            client_ip: "198.51.100.70".to_owned(),
+            client_version: "1.0.0".to_owned(),
+            now_ms: now + 1_000,
+        })
+        .await
+        .expect_err("blacklisted IP must be rejected on heartbeat");
+    assert!(matches!(
+        blocked_heartbeat,
+        DomainError::Blacklisted {
+            target_type: BlacklistTargetType::Ip
+        }
+    ));
+
+    // HWID factor blacklist blocks activation of a device carrying that digest.
+    let factors_b = factors_with(app.id, "BLKB");
+    let blacklisted_digest = factors_b
+        .get("board_uuid")
+        .expect("board_uuid digest")
+        .clone();
+    env.security
+        .add_blacklist_entry(&NewBlacklistEntry::new(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::HwidFactor,
+            blacklisted_digest,
+        ))
+        .await
+        .expect("add hwid blacklist");
+    let blocked_hwid = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[1],
+            factors_b,
+            "198.51.100.71",
+            "1.0.0",
+            false,
+            now,
+        ))
+        .await
+        .expect_err("blacklisted HWID factor must be rejected");
+    assert!(matches!(
+        blocked_hwid,
+        DomainError::Blacklisted {
+            target_type: BlacklistTargetType::HwidFactor
+        }
+    ));
+
+    // Usage-count key: 10 uses under 20 concurrent consumers consumes exactly 10.
+    let (usage_keys, usage_rows) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "USE",
+        1,
+        EntitlementKind::UsageCount,
+        0,
+        10,
+        "usage",
+        1,
+        1,
+    )
+    .await;
+    assert_eq!(usage_rows[0].grant_uses, 10);
+    let usage_session = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &usage_keys[0],
+            factors_with(app.id, "USAGE"),
+            "198.51.100.72",
+            "1.0.0",
+            false,
+            now,
+        ))
+        .await
+        .expect("activate usage key");
+    assert_eq!(usage_session.entitlement.remaining_uses, 10);
+
+    let sessions = Arc::clone(&env.sessions);
+    let contenders = 20_usize;
+    let barrier = Arc::new(Barrier::new(contenders));
+    let mut handles = Vec::with_capacity(contenders);
+    for _ in 0..contenders {
+        let sessions = Arc::clone(&sessions);
+        let barrier = Arc::clone(&barrier);
+        let input = ConsumeUsageInput {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            session_id: usage_session.session_id,
+            session_token: usage_session.session_token.clone(),
+            amount: 1,
+            now_ms: now + 1_500,
+        };
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            sessions.consume_usage(&input).await
+        }));
+    }
+    let mut successes = 0_usize;
+    let mut quota_errors = 0_usize;
+    let mut unexpected = Vec::new();
+    for handle in handles {
+        match handle.await.expect("join consumer") {
+            Ok(_) => successes += 1,
+            Err(DomainError::InsufficientUsageQuota {
+                remaining,
+                requested,
+            }) => {
+                assert_eq!(remaining, 0);
+                assert_eq!(requested, 1);
+                quota_errors += 1;
+            }
+            Err(other) => unexpected.push(other.to_string()),
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected usage errors: {unexpected:?}"
+    );
+    assert_eq!(successes, 10, "exactly 10 of 20 consumers must succeed");
+    assert_eq!(quota_errors, 10, "the other 10 must see quota exhaustion");
+
+    let entitlement_after = env
+        .store
+        .get_entitlement(workspace.id, app.id, usage_session.entitlement_id)
+        .await
+        .expect("get entitlement")
+        .expect("entitlement exists");
+    assert_eq!(entitlement_after.remaining_uses, 0);
+
+    let logs = audit_events(&env, workspace.id, Some(app.id)).await;
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "entitlement.usage_consumed")
+            .count(),
+        10
+    );
+}

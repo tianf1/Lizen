@@ -1,9 +1,9 @@
 //! Unified domain error type shared by ports and storage implementations.
 
-use lizen_proto::ProtoError;
+use lizen_proto::{AuthMode, ProtoError};
 use thiserror::Error;
 
-use crate::enums::LicenseKeyStatus;
+use crate::enums::{BlacklistTargetType, EntitlementStatus, LicenseKeyStatus, SubjectStatus};
 
 /// Result alias for domain operations.
 pub type DomainResult<T> = Result<T, DomainError>;
@@ -65,6 +65,99 @@ pub enum DomainError {
         /// Logical entity name.
         entity: &'static str,
     },
+
+    /// The application's configured authentication mode does not allow this flow.
+    #[error("authentication mode not allowed: {mode:?}")]
+    AuthModeNotAllowed {
+        /// Configured authentication mode of the application.
+        mode: AuthMode,
+    },
+
+    /// Credentials (email/username, password, license key, or token) are invalid.
+    #[error("invalid credentials")]
+    InvalidCredentials,
+
+    /// The subject is frozen or banned.
+    #[error("subject suspended: {status}")]
+    SubjectSuspended {
+        /// Current subject status.
+        status: SubjectStatus,
+    },
+
+    /// The entitlement is not active (frozen, revoked, or expired state).
+    #[error("entitlement inactive: {status}")]
+    EntitlementInactive {
+        /// Current entitlement status.
+        status: EntitlementStatus,
+    },
+
+    /// The entitlement's validity window has passed.
+    #[error("entitlement expired")]
+    EntitlementExpired,
+
+    /// A usage-count entitlement does not have enough remaining uses.
+    #[error("insufficient usage quota: remaining={remaining}, requested={requested}")]
+    InsufficientUsageQuota {
+        /// Remaining uses before the operation.
+        remaining: i64,
+        /// Requested deduction.
+        requested: i64,
+    },
+
+    /// The entitlement has reached its maximum number of bound devices.
+    #[error("device limit reached: max_devices={max_devices}")]
+    DeviceLimitReached {
+        /// Configured maximum bound devices.
+        max_devices: i32,
+    },
+
+    /// The entitlement has exhausted its allowed rebind count.
+    #[error("rebind limit exceeded: max_unbinds={max_unbinds}")]
+    RebindLimitExceeded {
+        /// Configured maximum rebind count.
+        max_unbinds: i32,
+    },
+
+    /// The entitlement has reached its maximum concurrent online sessions.
+    #[error("concurrency limit reached: max_concurrent={max_concurrent}")]
+    ConcurrencyLimitReached {
+        /// Configured maximum concurrent sessions.
+        max_concurrent: i32,
+    },
+
+    /// The request matched a blacklist entry.
+    #[error("blacklisted: {target_type}")]
+    Blacklisted {
+        /// Kind of blacklist target that matched.
+        target_type: BlacklistTargetType,
+    },
+
+    /// The rate limit for this bucket has been exceeded.
+    #[error("rate limited; retry after {reset_after_ms} ms")]
+    RateLimited {
+        /// Milliseconds until the rate-limit window resets.
+        reset_after_ms: u64,
+    },
+
+    /// A replay (nonce or TOTP time-step reuse) was detected.
+    #[error("replay detected")]
+    ReplayDetected,
+
+    /// Offline lease issuance is disabled for this application.
+    #[error("offline lease disabled")]
+    OfflineLeaseDisabled,
+
+    /// A second authentication factor is required to continue.
+    #[error("two-factor authentication required")]
+    TwoFactorRequired,
+
+    /// The administrator must enroll a second factor before continuing.
+    #[error("two-factor enrollment required")]
+    TwoFactorEnrollmentRequired,
+
+    /// The supplied TOTP code is invalid (or was already used).
+    #[error("invalid two-factor code")]
+    InvalidTwoFactorCode,
 
     /// An administrative status transition is not allowed.
     #[error("invalid status transition for {entity}: {from} -> {to}")]

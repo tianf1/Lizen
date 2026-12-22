@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use lizen_domain::{
-    DomainError, DomainResult, Entitlement, EntitlementKind, EntitlementStatus, LicenseKey,
-    LicenseKeyQuery, LicenseKeyStatus, LicensingRepo, NewEntitlement, NewLicenseKey, NewSubject,
-    RedeemLicenseKeyRequest, RedeemLicenseKeyResult, Subject, SubjectStatus, SubjectType,
+    ApplyRebindRequest, ApplyRebindResult, DeviceBinding, DeviceStatus, DomainError, DomainResult,
+    Entitlement, EntitlementKind, EntitlementStatus, LicenseKey, LicenseKeyQuery, LicenseKeyStatus,
+    LicensingRepo, NewEntitlement, NewLicenseKey, NewSubject, RedeemLicenseKeyRequest,
+    RedeemLicenseKeyResult, SessionState, Subject, SubjectStatus, SubjectType,
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
@@ -17,7 +18,11 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
+use crate::entities::active_sessions::{Column as SessionColumn, Entity as Sessions};
 use crate::entities::applications::{Column as ApplicationColumn, Entity as Applications};
+use crate::entities::device_bindings::{
+    ActiveModel as DeviceActiveModel, Column as DeviceColumn, Entity as Devices,
+};
 use crate::entities::entitlements::{
     ActiveModel as EntitlementActiveModel, Column as EntitlementColumn, Entity as Entitlements,
 };
@@ -28,7 +33,9 @@ use crate::entities::subjects::{
     ActiveModel as SubjectActiveModel, Column as SubjectColumn, Entity as Subjects,
 };
 
-use super::convert::{entitlement_from_model, license_key_from_model, subject_from_model};
+use super::convert::{
+    active_session_from_model, entitlement_from_model, license_key_from_model, subject_from_model,
+};
 use super::{decode_enum, map_unique_violation, storage_err, SeaOrmStore};
 
 /// Conditions under which a license key may transition status via the admin
@@ -958,6 +965,403 @@ impl LicensingRepo for SeaOrmStore {
             .map_err(storage_err)?;
         Ok(result.rows_affected > 0)
     }
+
+    async fn find_license_key_by_hash(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        key_hash: &str,
+    ) -> DomainResult<Option<LicenseKey>> {
+        let row = LicenseKeys::find()
+            .filter(LicenseKeyColumn::WorkspaceId.eq(workspace_id.to_string()))
+            .filter(LicenseKeyColumn::AppId.eq(app_id.to_string()))
+            .filter(LicenseKeyColumn::KeyHash.eq(key_hash))
+            .one(self.database())
+            .await
+            .map_err(storage_err)?;
+        row.map(license_key_from_model).transpose()
+    }
+
+    async fn list_subjects(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        limit: u64,
+        offset: u64,
+    ) -> DomainResult<Vec<Subject>> {
+        let rows = Subjects::find()
+            .filter(SubjectColumn::WorkspaceId.eq(workspace_id.to_string()))
+            .filter(SubjectColumn::AppId.eq(app_id.to_string()))
+            .order_by_asc(SubjectColumn::CreatedAtMs)
+            .order_by_asc(SubjectColumn::Id)
+            .limit(limit)
+            .offset(offset)
+            .all(self.database())
+            .await
+            .map_err(storage_err)?;
+        rows.into_iter().map(subject_from_model).collect()
+    }
+
+    async fn update_subject_last_login(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        subject_id: Uuid,
+        now_ms: i64,
+    ) -> DomainResult<()> {
+        let result = Subjects::update_many()
+            .col_expr(SubjectColumn::LastLoginAtMs, Expr::value(Some(now_ms)))
+            .filter(SubjectColumn::Id.eq(subject_id.to_string()))
+            .filter(SubjectColumn::WorkspaceId.eq(workspace_id.to_string()))
+            .filter(SubjectColumn::AppId.eq(app_id.to_string()))
+            .exec(self.database())
+            .await
+            .map_err(storage_err)?;
+        if result.rows_affected != 1 {
+            return Err(DomainError::NotFound { entity: "subject" });
+        }
+        Ok(())
+    }
+
+    async fn consume_entitlement_usage(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        entitlement_id: Uuid,
+        amount: i64,
+        now_ms: i64,
+    ) -> DomainResult<Entitlement> {
+        if amount <= 0 {
+            return Err(DomainError::InvalidInput(
+                "usage amount must be positive".to_owned(),
+            ));
+        }
+
+        // Single conditional UPDATE: concurrent consumers serialize on the row
+        // and the WHERE guard prevents the quota from ever going negative.
+        // SQLite autocommit writes can transiently report BUSY under heavy
+        // contention, so retry only those transient errors within a bounded
+        // budget; the statement itself remains the atomic guard.
+        let started = Instant::now();
+        let mut last_error: Option<String> = None;
+        let mut updated = None;
+        for attempt in 0..REDEEM_MAX_ATTEMPTS {
+            if started.elapsed() >= REDEEM_RETRY_BUDGET {
+                break;
+            }
+            match Entitlements::update_many()
+                .col_expr(
+                    EntitlementColumn::RemainingUses,
+                    Expr::col(EntitlementColumn::RemainingUses).sub(amount),
+                )
+                .col_expr(EntitlementColumn::UpdatedAtMs, Expr::value(now_ms))
+                .filter(EntitlementColumn::Id.eq(entitlement_id.to_string()))
+                .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.to_string()))
+                .filter(EntitlementColumn::AppId.eq(app_id.to_string()))
+                .filter(EntitlementColumn::Status.eq(EntitlementStatus::Active.as_str()))
+                .filter(EntitlementColumn::Kind.eq("usage_count"))
+                .filter(EntitlementColumn::RemainingUses.gte(amount))
+                .exec(self.database())
+                .await
+            {
+                Ok(result) => {
+                    updated = Some(result);
+                    break;
+                }
+                Err(error) if is_retryable_db_error(&error) => {
+                    last_error = Some(error.to_string());
+                    sleep_backoff(attempt, started).await;
+                }
+                Err(error) => return Err(storage_err(error)),
+            }
+        }
+        let Some(updated) = updated else {
+            return Err(DomainError::Storage(format!(
+                "usage consumption exceeded its retry budget (last error: {})",
+                last_error.unwrap_or_else(|| "deadline reached".to_owned())
+            )));
+        };
+
+        if updated.rows_affected != 1 {
+            let row = Entitlements::find_by_id(entitlement_id.to_string())
+                .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.to_string()))
+                .filter(EntitlementColumn::AppId.eq(app_id.to_string()))
+                .one(self.database())
+                .await
+                .map_err(storage_err)?
+                .ok_or(DomainError::NotFound {
+                    entity: "entitlement",
+                })?;
+            let entitlement = entitlement_from_model(row)?;
+            if entitlement.status != EntitlementStatus::Active {
+                return Err(DomainError::EntitlementInactive {
+                    status: entitlement.status,
+                });
+            }
+            if entitlement.kind != EntitlementKind::UsageCount {
+                return Err(DomainError::InvalidInput(
+                    "entitlement is not usage-count based".to_owned(),
+                ));
+            }
+            return Err(DomainError::InsufficientUsageQuota {
+                remaining: entitlement.remaining_uses,
+                requested: amount,
+            });
+        }
+
+        let row = Entitlements::find_by_id(entitlement_id.to_string())
+            .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.to_string()))
+            .filter(EntitlementColumn::AppId.eq(app_id.to_string()))
+            .one(self.database())
+            .await
+            .map_err(storage_err)?
+            .ok_or(DomainError::NotFound {
+                entity: "entitlement",
+            })?;
+        entitlement_from_model(row)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn apply_rebind_atomic(
+        &self,
+        req: &ApplyRebindRequest,
+    ) -> DomainResult<ApplyRebindResult> {
+        let started = Instant::now();
+        let mut last_error: Option<String> = None;
+
+        for attempt in 0..REDEEM_MAX_ATTEMPTS {
+            if started.elapsed() >= REDEEM_RETRY_BUDGET {
+                break;
+            }
+            let txn = match self.database().begin().await {
+                Ok(txn) => txn,
+                Err(error) if is_retryable_db_error(&error) => {
+                    last_error = Some(error.to_string());
+                    sleep_backoff(attempt, started).await;
+                    continue;
+                }
+                Err(error) => return Err(storage_err(error)),
+            };
+
+            match apply_rebind_once(&txn, req).await {
+                Ok(result) => match txn.commit().await {
+                    Ok(()) => return Ok(result),
+                    Err(error) if is_retryable_db_error(&error) => {
+                        last_error = Some(error.to_string());
+                        sleep_backoff(attempt, started).await;
+                    }
+                    Err(error) => return Err(storage_err(error)),
+                },
+                Err(RedeemError::Domain(error)) => {
+                    let _ = txn.rollback().await;
+                    return Err(error);
+                }
+                Err(RedeemError::Db(error)) if is_retryable_db_error(&error) => {
+                    let _ = txn.rollback().await;
+                    last_error = Some(error.to_string());
+                    sleep_backoff(attempt, started).await;
+                }
+                Err(RedeemError::Db(error)) => {
+                    let _ = txn.rollback().await;
+                    return Err(storage_err(error));
+                }
+            }
+        }
+
+        let detail = last_error
+            .unwrap_or_else(|| "retry deadline reached before an attempt completed".to_owned());
+        Err(DomainError::Storage(format!(
+            "device rebind exceeded its retry budget (last error: {detail})"
+        )))
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn apply_rebind_once(
+    txn: &DatabaseTransaction,
+    req: &ApplyRebindRequest,
+) -> Result<ApplyRebindResult, RedeemError> {
+    let workspace_id = req.workspace_id.to_string();
+    let app_id = req.app_id.to_string();
+    let entitlement_id = req.entitlement_id.to_string();
+
+    // 1) Conditional increment: enforces the rebind limit atomically.
+    let incremented = Entitlements::update_many()
+        .col_expr(
+            EntitlementColumn::UnbindUsedCount,
+            Expr::col(EntitlementColumn::UnbindUsedCount).add(1),
+        )
+        .col_expr(EntitlementColumn::UpdatedAtMs, Expr::value(req.now_ms))
+        .filter(EntitlementColumn::Id.eq(entitlement_id.clone()))
+        .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.clone()))
+        .filter(EntitlementColumn::AppId.eq(app_id.clone()))
+        .filter(EntitlementColumn::Status.eq(EntitlementStatus::Active.as_str()))
+        .filter(EntitlementColumn::UnbindUsedCount.lt(req.max_unbind_count))
+        .exec(txn)
+        .await
+        .map_err(RedeemError::Db)?;
+
+    if incremented.rows_affected != 1 {
+        let row = Entitlements::find_by_id(entitlement_id)
+            .filter(EntitlementColumn::WorkspaceId.eq(workspace_id))
+            .filter(EntitlementColumn::AppId.eq(app_id))
+            .one(txn)
+            .await
+            .map_err(RedeemError::Db)?
+            .ok_or(RedeemError::Domain(DomainError::NotFound {
+                entity: "entitlement",
+            }))?;
+        let entitlement = entitlement_from_model(row)?;
+        if entitlement.status != EntitlementStatus::Active {
+            return Err(RedeemError::Domain(DomainError::EntitlementInactive {
+                status: entitlement.status,
+            }));
+        }
+        if entitlement.unbind_used_count >= req.max_unbind_count {
+            return Err(RedeemError::Domain(DomainError::RebindLimitExceeded {
+                max_unbinds: req.max_unbind_count,
+            }));
+        }
+        return Err(RedeemError::Domain(DomainError::ConcurrentModification {
+            entity: "entitlement",
+        }));
+    }
+
+    // 2) Reload the entitlement with the incremented counter.
+    let row = Entitlements::find_by_id(entitlement_id.clone())
+        .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.clone()))
+        .filter(EntitlementColumn::AppId.eq(app_id.clone()))
+        .one(txn)
+        .await
+        .map_err(RedeemError::Db)?
+        .ok_or(RedeemError::Domain(DomainError::NotFound {
+            entity: "entitlement",
+        }))?;
+    let mut entitlement = entitlement_from_model(row)?;
+
+    // 3) Deduct time from duration/subscription entitlements only.
+    if matches!(
+        entitlement.kind,
+        EntitlementKind::Duration | EntitlementKind::Subscription
+    ) {
+        if let Some(expires_at_ms) = entitlement.expires_at_ms {
+            let deduct_ms = req.deduct_sec.max(0).checked_mul(1_000).ok_or_else(|| {
+                RedeemError::Domain(DomainError::InvalidInput(
+                    "unbind_deduct_sec overflows milliseconds".to_owned(),
+                ))
+            })?;
+            let new_expires_at_ms = expires_at_ms.saturating_sub(deduct_ms).max(req.now_ms);
+            let updated = Entitlements::update_many()
+                .col_expr(
+                    EntitlementColumn::ExpiresAtMs,
+                    Expr::value(Some(new_expires_at_ms)),
+                )
+                .col_expr(EntitlementColumn::UpdatedAtMs, Expr::value(req.now_ms))
+                .filter(EntitlementColumn::Id.eq(entitlement_id.clone()))
+                .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.clone()))
+                .filter(EntitlementColumn::AppId.eq(app_id.clone()))
+                .exec(txn)
+                .await
+                .map_err(RedeemError::Db)?;
+            if updated.rows_affected != 1 {
+                return Err(RedeemError::Domain(DomainError::ConcurrentModification {
+                    entity: "entitlement",
+                }));
+            }
+            entitlement.expires_at_ms = Some(new_expires_at_ms);
+        }
+    }
+
+    // 4) Mark the old device Unbound (must still be Active).
+    let unbound = Devices::update_many()
+        .col_expr(
+            DeviceColumn::Status,
+            Expr::value(DeviceStatus::Unbound.as_str().to_owned()),
+        )
+        .col_expr(DeviceColumn::LastSeenAtMs, Expr::value(req.now_ms))
+        .filter(DeviceColumn::Id.eq(req.old_device_id.to_string()))
+        .filter(DeviceColumn::WorkspaceId.eq(workspace_id.clone()))
+        .filter(DeviceColumn::AppId.eq(app_id.clone()))
+        .filter(DeviceColumn::EntitlementId.eq(entitlement_id.clone()))
+        .filter(DeviceColumn::Status.eq(DeviceStatus::Active.as_str()))
+        .exec(txn)
+        .await
+        .map_err(RedeemError::Db)?;
+    if unbound.rows_affected != 1 {
+        return Err(RedeemError::Domain(DomainError::ConcurrentModification {
+            entity: "device_binding",
+        }));
+    }
+
+    // 5) Insert the replacement device binding.
+    let new_device = DeviceBinding {
+        id: Uuid::now_v7(),
+        workspace_id: req.workspace_id,
+        app_id: req.app_id,
+        entitlement_id: req.entitlement_id,
+        factor_hashes: req.new_factor_hashes.clone(),
+        device_label: req.new_device_label.clone(),
+        status: DeviceStatus::Active,
+        first_seen_at_ms: req.now_ms,
+        last_seen_at_ms: req.now_ms,
+        last_ip: req.new_last_ip.clone(),
+    };
+    let factor_hashes_json = serde_json::to_string(&new_device.factor_hashes)
+        .map_err(|error| RedeemError::Domain(storage_err(error)))?;
+    Devices::insert(DeviceActiveModel {
+        id: Set(new_device.id.to_string()),
+        workspace_id: Set(new_device.workspace_id.to_string()),
+        app_id: Set(new_device.app_id.to_string()),
+        entitlement_id: Set(new_device.entitlement_id.to_string()),
+        factor_hashes_json: Set(factor_hashes_json),
+        device_label: Set(new_device.device_label.clone()),
+        status: Set(new_device.status.as_str().to_owned()),
+        first_seen_at_ms: Set(new_device.first_seen_at_ms),
+        last_seen_at_ms: Set(new_device.last_seen_at_ms),
+        last_ip: Set(new_device.last_ip.clone()),
+    })
+    .exec(txn)
+    .await
+    .map_err(RedeemError::Db)?;
+
+    // 6) Kick all online sessions bound to the old device.
+    let session_rows = Sessions::find()
+        .filter(SessionColumn::WorkspaceId.eq(workspace_id.clone()))
+        .filter(SessionColumn::AppId.eq(app_id.clone()))
+        .filter(SessionColumn::EntitlementId.eq(entitlement_id.clone()))
+        .filter(SessionColumn::DeviceId.eq(req.old_device_id.to_string()))
+        .filter(SessionColumn::State.eq(SessionState::Online.as_str()))
+        .order_by_asc(SessionColumn::Id)
+        .all(txn)
+        .await
+        .map_err(RedeemError::Db)?;
+    let mut kicked_session_ids = Vec::with_capacity(session_rows.len());
+    for row in session_rows {
+        kicked_session_ids.push(active_session_from_model(row)?.id);
+    }
+    if !kicked_session_ids.is_empty() {
+        Sessions::update_many()
+            .col_expr(
+                SessionColumn::State,
+                Expr::value(SessionState::Kicked.as_str().to_owned()),
+            )
+            .filter(SessionColumn::WorkspaceId.eq(workspace_id))
+            .filter(SessionColumn::AppId.eq(app_id))
+            .filter(SessionColumn::EntitlementId.eq(entitlement_id))
+            .filter(SessionColumn::DeviceId.eq(req.old_device_id.to_string()))
+            .filter(SessionColumn::State.eq(SessionState::Online.as_str()))
+            .exec(txn)
+            .await
+            .map_err(RedeemError::Db)?;
+    }
+
+    Ok(ApplyRebindResult {
+        unbind_used_count: entitlement.unbind_used_count,
+        entitlement,
+        unbound_device_id: req.old_device_id,
+        new_device,
+        kicked_session_ids,
+    })
 }
 
 impl SeaOrmStore {

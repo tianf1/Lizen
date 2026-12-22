@@ -1,0 +1,737 @@
+//! Cryptographic authentication helpers and the mandatory-2FA admin service.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use argon2::password_hash::{PasswordHasher as _, PasswordVerifier as _};
+use argon2::{Algorithm, Argon2, Params, Version};
+use hmac::{Hmac, Mac};
+use lizen_proto::ct_eq_str;
+use rand::Rng as _;
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use uuid::Uuid;
+
+use crate::enums::{AdminRole, AuditActorType, PlanTier, RecordStatus};
+use crate::error::{DomainError, DomainResult};
+use crate::models::{NewAdminUser, Workspace};
+use crate::ports::{AdminRepo, SecurityRepo, StateStore, WorkspaceRepo};
+use crate::services::record_audit;
+
+/// Name of the auto-created self-hosted workspace when `bootstrap_admin` runs
+/// without an explicit slug.
+pub const DEFAULT_WORKSPACE_SLUG: &str = "default";
+
+const TOTP_PERIOD_SECS: i64 = 30;
+const TOTP_DIGITS: u32 = 6;
+const TOTP_SECRET_LEN_BYTES: usize = 20;
+const TOTP_ISSUER: &str = "Lizen";
+const TOTP_REPLAY_TTL: Duration = Duration::from_secs(90);
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// `Argon2id` password hasher producing standard PHC strings.
+///
+/// Production parameters match `docs/protocol.md` §1 (`m = 65536 KiB`,
+/// `t = 3`, `p = 1`). Tests may inject lighter parameters via
+/// [`PasswordHasher::testing`] or [`PasswordHasher::new`].
+#[derive(Debug, Clone)]
+pub struct PasswordHasher {
+    params: Params,
+    dummy_hash: String,
+}
+
+impl Default for PasswordHasher {
+    fn default() -> Self {
+        Self::production()
+    }
+}
+
+impl PasswordHasher {
+    /// Production parameters: `Argon2id`, `m = 65536 KiB`, `t = 3`, `p = 1`.
+    #[must_use]
+    pub fn production() -> Self {
+        let params = Params::new(65_536, 3, 1, None).unwrap_or(Params::DEFAULT);
+        Self::from_params(params)
+    }
+
+    /// Lightweight parameters for unit/integration tests
+    /// (`m = 4096 KiB`, `t = 1`, `p = 1`).
+    #[must_use]
+    pub fn testing() -> Self {
+        let params = Params::new(4_096, 1, 1, None).unwrap_or(Params::DEFAULT);
+        Self::from_params(params)
+    }
+
+    /// Custom Argon2 parameters (`m_cost` KiB, `t_cost` iterations, `p_cost` lanes).
+    pub fn new(m_cost_kib: u32, t_cost: u32, p_cost: u32) -> DomainResult<Self> {
+        let params = Params::new(m_cost_kib, t_cost, p_cost, None).map_err(|error| {
+            DomainError::InvalidInput(format!("invalid Argon2 params: {error}"))
+        })?;
+        let hasher = Self {
+            params,
+            dummy_hash: String::new(),
+        };
+        let dummy_hash = hasher.hash_password("lizen-dummy-password-for-timing")?;
+        Ok(Self {
+            params: hasher.params,
+            dummy_hash,
+        })
+    }
+
+    fn from_params(params: Params) -> Self {
+        let mut hasher = Self {
+            params,
+            dummy_hash: String::new(),
+        };
+        if let Ok(hash) = hasher.hash_password("lizen-dummy-password-for-timing") {
+            hasher.dummy_hash = hash;
+        }
+        hasher
+    }
+
+    fn argon2(&self) -> Argon2<'static> {
+        Argon2::new(Algorithm::Argon2id, Version::V0x13, self.params.clone())
+    }
+
+    /// Hashes `plaintext` into a PHC string (`$argon2id$v=19$...`).
+    pub fn hash_password(&self, plaintext: &str) -> DomainResult<String> {
+        let hash = self
+            .argon2()
+            .hash_password(plaintext.as_bytes())
+            .map_err(|error| DomainError::Storage(format!("password hashing failed: {error}")))?;
+        Ok(hash.to_string())
+    }
+
+    /// Verifies `plaintext` against a stored PHC string. Malformed hashes
+    /// return `Ok(false)` rather than leaking parser details.
+    pub fn verify_password(&self, plaintext: &str, phc_hash: &str) -> DomainResult<bool> {
+        Ok(self
+            .argon2()
+            .verify_password(plaintext.as_bytes(), phc_hash)
+            .is_ok())
+    }
+
+    /// Pre-computed dummy PHC hash used to equalize response timing when an
+    /// account does not exist.
+    #[must_use]
+    pub fn dummy_hash(&self) -> &str {
+        &self.dummy_hash
+    }
+
+    /// Runs a full Argon2 verification against the dummy hash, discarding the
+    /// result. Call this before returning `InvalidCredentials` for unknown
+    /// accounts to mitigate timing-based account enumeration.
+    pub fn verify_dummy(&self, plaintext: &str) -> bool {
+        self.verify_password(plaintext, &self.dummy_hash)
+            .unwrap_or(false)
+    }
+}
+
+/// RFC 6238 TOTP service: 6 digits, 30-second period, HMAC-SHA1, Base32 secret.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TotpService;
+
+impl TotpService {
+    /// Creates a TOTP service.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Generates a fresh 160-bit secret encoded as unpadded uppercase Base32.
+    pub fn generate_secret(&self) -> DomainResult<String> {
+        let mut bytes = [0_u8; TOTP_SECRET_LEN_BYTES];
+        rand::rng().fill_bytes(&mut bytes);
+        Ok(base32_encode(&bytes))
+    }
+
+    /// Builds the Key URI used by authenticator apps:
+    /// `otpauth://totp/Lizen:<email>?secret=<BASE32>&issuer=Lizen&digits=6&period=30`.
+    #[must_use]
+    pub fn otpauth_uri(&self, account_email: &str, secret_base32: &str) -> String {
+        let label = format!("{TOTP_ISSUER}:{}", url_encode_component(account_email));
+        format!(
+            "otpauth://totp/{label}?secret={secret_base32}&issuer={TOTP_ISSUER}&digits={TOTP_DIGITS}&period={TOTP_PERIOD_SECS}"
+        )
+    }
+
+    /// Computes the current 6-digit code for `now_secs`.
+    pub fn generate_code(&self, secret_base32: &str, now_secs: i64) -> DomainResult<String> {
+        let step = u64::try_from(now_secs.div_euclid(TOTP_PERIOD_SECS)).unwrap_or(0);
+        self.code_for_step(secret_base32, step)
+    }
+
+    /// Computes the 6-digit code for a specific TOTP time step.
+    pub fn code_for_step(&self, secret_base32: &str, step: u64) -> DomainResult<String> {
+        let key = base32_decode(secret_base32)?;
+        let mut mac = <Hmac<Sha1> as hmac::KeyInit>::new_from_slice(&key)
+            .map_err(|_| DomainError::InvalidInput("invalid TOTP secret key".to_owned()))?;
+        mac.update(&step.to_be_bytes());
+        let digest = mac.finalize().into_bytes();
+        let last = digest.last().copied().unwrap_or(0);
+        let offset = usize::from(last & 0x0f);
+        let slice = digest
+            .get(offset..offset.saturating_add(4))
+            .ok_or_else(|| DomainError::InvalidInput("invalid TOTP digest".to_owned()))?;
+        let binary = (u32::from(slice[0] & 0x7f) << 24)
+            | (u32::from(slice[1]) << 16)
+            | (u32::from(slice[2]) << 8)
+            | u32::from(slice[3]);
+        let code = binary % 1_000_000;
+        Ok(format!("{code:06}"))
+    }
+
+    /// Verifies a 6-digit code with ±1 time-step tolerance using constant-time
+    /// comparison, returning the matched `time_step` on success.
+    pub fn verify_code(
+        &self,
+        secret_base32: &str,
+        code: &str,
+        now_secs: i64,
+    ) -> DomainResult<Option<u64>> {
+        if code.len() != usize::try_from(TOTP_DIGITS).unwrap_or(6)
+            || !code.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Ok(None);
+        }
+        let step_signed = now_secs.div_euclid(TOTP_PERIOD_SECS);
+        if step_signed < 0 {
+            return Ok(None);
+        }
+        let step = u64::try_from(step_signed).unwrap_or(0);
+        let candidates = [step.saturating_sub(1), step, step.saturating_add(1)];
+        for candidate in candidates {
+            let expected = self.code_for_step(secret_base32, candidate)?;
+            if ct_eq_str(&expected, code) {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Verifies `code` and atomically consumes `(admin_id, time_step)` in the
+    /// `StateStore` so the same TOTP code cannot be replayed within its window.
+    pub async fn verify_and_consume(
+        &self,
+        state: &Arc<dyn StateStore>,
+        admin_id: Uuid,
+        secret_base32: &str,
+        code: &str,
+        now_secs: i64,
+    ) -> DomainResult<u64> {
+        let Some(step) = self.verify_code(secret_base32, code, now_secs)? else {
+            return Err(DomainError::InvalidTwoFactorCode);
+        };
+        // Injective 16-byte encoding of `time_step`; `admin_id` is the app key
+        // component of the nonce tuple `(admin_id, time_step)`.
+        let mut nonce = [0_u8; 16];
+        nonce[8..].copy_from_slice(&step.to_be_bytes());
+        let accepted = state
+            .check_and_record_nonce(admin_id, &nonce, TOTP_REPLAY_TTL)
+            .await?;
+        if !accepted {
+            return Err(DomainError::ReplayDetected);
+        }
+        Ok(step)
+    }
+}
+
+fn base32_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in data {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let index = ((buffer >> bits) & 0x1f) as usize;
+            out.push(char::from(BASE32_ALPHABET[index]));
+        }
+    }
+    if bits > 0 {
+        let index = ((buffer << (5 - bits)) & 0x1f) as usize;
+        out.push(char::from(BASE32_ALPHABET[index]));
+    }
+    out
+}
+
+fn base32_decode(input: &str) -> DomainResult<Vec<u8>> {
+    let trimmed = input.trim().trim_end_matches('=').to_ascii_uppercase();
+    let mut out = Vec::with_capacity(trimmed.len().saturating_mul(5) / 8);
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for ch in trimmed.chars() {
+        let value = match ch {
+            'A'..='Z' => u32::from(ch as u8 - b'A'),
+            '2'..='7' => u32::from(ch as u8 - b'2') + 26,
+            _ => {
+                return Err(DomainError::InvalidInput(
+                    "invalid Base32 character in TOTP secret".to_owned(),
+                ));
+            }
+        };
+        buffer = (buffer << 5) | value;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(u8::try_from((buffer >> bits) & 0xff).unwrap_or(0));
+        }
+    }
+    Ok(out)
+}
+
+fn url_encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
+/// Input for `lizen init`-style administrator bootstrap.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapAdminInput {
+    /// Optional workspace slug (defaults to [`DEFAULT_WORKSPACE_SLUG`]).
+    pub workspace_slug: Option<String>,
+    /// Optional workspace display name.
+    pub workspace_name: Option<String>,
+    /// Administrator login email.
+    pub email: String,
+    /// Initial plaintext password (hashed with Argon2id, never persisted).
+    pub password: String,
+}
+
+impl std::fmt::Debug for BootstrapAdminInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BootstrapAdminInput")
+            .field("workspace_slug", &self.workspace_slug)
+            .field("workspace_name", &self.workspace_name)
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl BootstrapAdminInput {
+    /// Creates bootstrap input for the default self-hosted workspace.
+    #[must_use]
+    pub fn new(email: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            workspace_slug: None,
+            workspace_name: None,
+            email: email.into(),
+            password: password.into(),
+        }
+    }
+}
+
+/// Outcome of the password step of administrator login.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum AdminLoginStep {
+    /// No second factor is enrolled yet; the administrator must confirm the
+    /// returned pending TOTP secret before any console access is granted.
+    RequiresTwoFactorEnrollment {
+        /// Administrator id.
+        admin_id: Uuid,
+        /// Pending Base32 TOTP secret (not yet persisted).
+        totp_secret: String,
+        /// `otpauth://` provisioning URI for the pending secret.
+        otpauth_uri: String,
+    },
+    /// A second factor is enrolled; the caller must now submit a TOTP code.
+    RequiresTwoFactorVerification {
+        /// Administrator id.
+        admin_id: Uuid,
+        /// Whether a TOTP secret is enrolled.
+        has_totp: bool,
+        /// Whether at least one passkey credential is enrolled.
+        has_passkey: bool,
+    },
+}
+
+impl std::fmt::Debug for AdminLoginStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RequiresTwoFactorEnrollment {
+                admin_id,
+                totp_secret: _,
+                otpauth_uri,
+            } => f
+                .debug_struct("RequiresTwoFactorEnrollment")
+                .field("admin_id", admin_id)
+                .field("totp_secret", &"[REDACTED]")
+                .field("otpauth_uri", otpauth_uri)
+                .finish(),
+            Self::RequiresTwoFactorVerification {
+                admin_id,
+                has_totp,
+                has_passkey,
+            } => f
+                .debug_struct("RequiresTwoFactorVerification")
+                .field("admin_id", admin_id)
+                .field("has_totp", has_totp)
+                .field("has_passkey", has_passkey)
+                .finish(),
+        }
+    }
+}
+
+const ADMIN_LOGIN_IP_MAX: u64 = 30;
+const ADMIN_LOGIN_ACCOUNT_MAX: u64 = 10;
+const ADMIN_LOGIN_WINDOW: Duration = Duration::from_secs(60);
+
+/// Administrator authentication service enforcing mandatory 2FA enrollment.
+#[derive(Clone)]
+pub struct AdminAuthService {
+    workspaces: Arc<dyn WorkspaceRepo>,
+    admins: Arc<dyn AdminRepo>,
+    security: Arc<dyn SecurityRepo>,
+    state: Arc<dyn StateStore>,
+    hasher: PasswordHasher,
+    totp: TotpService,
+}
+
+impl std::fmt::Debug for AdminAuthService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminAuthService").finish_non_exhaustive()
+    }
+}
+
+impl AdminAuthService {
+    /// Creates a service with production Argon2id parameters.
+    #[must_use]
+    pub fn new(
+        workspaces: Arc<dyn WorkspaceRepo>,
+        admins: Arc<dyn AdminRepo>,
+        security: Arc<dyn SecurityRepo>,
+        state: Arc<dyn StateStore>,
+    ) -> Self {
+        Self::with_hasher(
+            workspaces,
+            admins,
+            security,
+            state,
+            PasswordHasher::production(),
+        )
+    }
+
+    /// Creates a service with an injected [`PasswordHasher`].
+    #[must_use]
+    pub fn with_hasher(
+        workspaces: Arc<dyn WorkspaceRepo>,
+        admins: Arc<dyn AdminRepo>,
+        security: Arc<dyn SecurityRepo>,
+        state: Arc<dyn StateStore>,
+        hasher: PasswordHasher,
+    ) -> Self {
+        Self {
+            workspaces,
+            admins,
+            security,
+            state,
+            hasher,
+            totp: TotpService::new(),
+        }
+    }
+
+    /// Ensures the self-hosted default workspace exists (creating it when
+    /// missing), creates a `PlatformAdmin` without 2FA (enrollment is forced at
+    /// first login), and writes an `admin.bootstrap` audit entry.
+    pub async fn bootstrap_admin(
+        &self,
+        input: &BootstrapAdminInput,
+    ) -> DomainResult<crate::AdminUser> {
+        let slug = input
+            .workspace_slug
+            .clone()
+            .unwrap_or_else(|| DEFAULT_WORKSPACE_SLUG.to_owned());
+        let workspace = if let Some(existing) = self.workspaces.get_workspace_by_slug(&slug).await?
+        {
+            existing
+        } else {
+            let name = input
+                .workspace_name
+                .clone()
+                .unwrap_or_else(|| "Default Workspace".to_owned());
+            self.workspaces
+                .create_workspace(&Workspace::new(slug, name, PlanTier::SelfHosted))
+                .await?
+        };
+
+        let password_hash = self.hasher.hash_password(&input.password)?;
+        let new_admin = NewAdminUser {
+            workspace_id: Some(workspace.id),
+            email: input.email.trim().to_ascii_lowercase(),
+            password_hash,
+            role: AdminRole::PlatformAdmin,
+            totp_secret: None,
+            passkey_creds_json: None,
+            status: RecordStatus::Active,
+        };
+        let admin = self.admins.create_admin(&new_admin).await?;
+        record_audit(
+            &self.security,
+            workspace.id,
+            None,
+            AuditActorType::System,
+            Some(admin.id.to_string()),
+            "admin.bootstrap",
+            None,
+            Some(serde_json::json!({"email": admin.email, "role": admin.role.as_str()})),
+        )
+        .await?;
+        Ok(admin)
+    }
+
+    /// Step 1 of administrator login: rate-limit, verify password with dummy
+    /// hash for unknown accounts, check active status, then demand mandatory
+    /// 2FA enrollment or verification.
+    pub async fn start_admin_login(
+        &self,
+        email: &str,
+        password: &str,
+        client_ip: &str,
+    ) -> DomainResult<AdminLoginStep> {
+        let ip_bucket = format!("admin:login:ip:{client_ip}");
+        let ip_decision = self
+            .state
+            .check_rate_limit(&ip_bucket, ADMIN_LOGIN_IP_MAX, ADMIN_LOGIN_WINDOW)
+            .await?;
+        if !ip_decision.allowed {
+            return Err(DomainError::RateLimited {
+                reset_after_ms: ip_decision.reset_after_ms,
+            });
+        }
+        let normalized_email = email.trim().to_ascii_lowercase();
+        let account_bucket = format!("admin:login:account:{normalized_email}");
+        let account_decision = self
+            .state
+            .check_rate_limit(&account_bucket, ADMIN_LOGIN_ACCOUNT_MAX, ADMIN_LOGIN_WINDOW)
+            .await?;
+        if !account_decision.allowed {
+            return Err(DomainError::RateLimited {
+                reset_after_ms: account_decision.reset_after_ms,
+            });
+        }
+
+        let Some(admin) = self.admins.find_admin_by_email(&normalized_email).await? else {
+            // Equalize timing with a real Argon2 verification.
+            let _ = self.hasher.verify_dummy(password);
+            return Err(DomainError::InvalidCredentials);
+        };
+        if !self
+            .hasher
+            .verify_password(password, &admin.password_hash)?
+        {
+            return Err(DomainError::InvalidCredentials);
+        }
+        if admin.status != RecordStatus::Active {
+            return Err(DomainError::InvalidCredentials);
+        }
+
+        let has_totp = admin.totp_secret_enc.is_some();
+        let has_passkey = admin
+            .passkey_creds_json
+            .as_deref()
+            .is_some_and(|json| !json.trim().is_empty() && json.trim() != "[]");
+        if !has_totp && !has_passkey {
+            let secret = self.totp.generate_secret()?;
+            let otpauth_uri = self.totp.otpauth_uri(&admin.email, &secret);
+            return Ok(AdminLoginStep::RequiresTwoFactorEnrollment {
+                admin_id: admin.id,
+                totp_secret: secret,
+                otpauth_uri,
+            });
+        }
+
+        Ok(AdminLoginStep::RequiresTwoFactorVerification {
+            admin_id: admin.id,
+            has_totp,
+            has_passkey,
+        })
+    }
+
+    /// Verifies a code against the pending enrollment secret, consumes the
+    /// time step to prevent replay, persists the TOTP secret (vault-sealed by
+    /// the repository), and writes an `admin.totp_enrolled` audit entry.
+    pub async fn confirm_totp_enrollment(
+        &self,
+        admin_id: Uuid,
+        pending_totp_secret: &str,
+        code: &str,
+        now_secs: i64,
+        client_ip: &str,
+    ) -> DomainResult<crate::AdminUser> {
+        let admin = self
+            .admins
+            .find_admin_by_id(admin_id)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "admin_user",
+            })?;
+        if admin.status != RecordStatus::Active {
+            return Err(DomainError::InvalidCredentials);
+        }
+        let _step = self
+            .totp
+            .verify_and_consume(&self.state, admin_id, pending_totp_secret, code, now_secs)
+            .await?;
+        self.admins
+            .update_admin_totp_secret(admin_id, Some(pending_totp_secret))
+            .await?;
+        record_audit(
+            &self.security,
+            admin.workspace_id.unwrap_or_default(),
+            None,
+            AuditActorType::Admin,
+            Some(admin.id.to_string()),
+            "admin.totp_enrolled",
+            Some(client_ip),
+            None,
+        )
+        .await?;
+        self.admins
+            .find_admin_by_id(admin_id)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "admin_user",
+            })
+    }
+
+    /// Verifies a TOTP code for an administrator that already enrolled 2FA,
+    /// consumes its time step, and writes an `admin.login_success` audit entry.
+    pub async fn verify_admin_totp(
+        &self,
+        admin_id: Uuid,
+        code: &str,
+        now_secs: i64,
+        client_ip: &str,
+    ) -> DomainResult<crate::AdminUser> {
+        let admin = self
+            .admins
+            .find_admin_by_id(admin_id)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "admin_user",
+            })?;
+        if admin.status != RecordStatus::Active {
+            return Err(DomainError::InvalidCredentials);
+        }
+        let Some(secret) = self.admins.load_admin_totp_secret(admin_id).await? else {
+            return Err(DomainError::TwoFactorEnrollmentRequired);
+        };
+        let _step = self
+            .totp
+            .verify_and_consume(&self.state, admin_id, &secret, code, now_secs)
+            .await?;
+        record_audit(
+            &self.security,
+            admin.workspace_id.unwrap_or_default(),
+            None,
+            AuditActorType::Admin,
+            Some(admin.id.to_string()),
+            "admin.login_success",
+            Some(client_ip),
+            None,
+        )
+        .await?;
+        Ok(admin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PasswordHasher, TotpService};
+
+    #[test]
+    fn argon2id_hash_and_verify_round_trip() {
+        let hasher = PasswordHasher::testing();
+        let hash = hasher
+            .hash_password("correct horse battery staple")
+            .expect("hash");
+        assert!(hash.starts_with("$argon2id$"));
+        assert!(hasher
+            .verify_password("correct horse battery staple", &hash)
+            .expect("verify"));
+        assert!(!hasher
+            .verify_password("wrong password", &hash)
+            .expect("verify"));
+        assert!(!hasher
+            .verify_password("anything", "not-a-phc-hash")
+            .expect("malformed"));
+        // Different salts produce different hashes for the same password.
+        let second = hasher
+            .hash_password("correct horse battery staple")
+            .expect("hash");
+        assert_ne!(hash, second);
+        // Dummy verification always fails but performs the same work shape.
+        assert!(hasher.dummy_hash().starts_with("$argon2id$"));
+        assert!(!hasher.verify_dummy("wrong password"));
+    }
+
+    #[test]
+    fn totp_generates_uri_and_verifies_with_plus_minus_one_step() {
+        let totp = TotpService::new();
+        let secret = totp.generate_secret().expect("secret");
+        assert_eq!(secret.len(), 32, "160-bit secret is 32 Base32 chars");
+        assert!(secret
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ('2'..='7').contains(&ch)));
+
+        let uri = totp.otpauth_uri("admin@example.com", &secret);
+        assert!(uri.starts_with("otpauth://totp/Lizen:admin%40example.com?secret="));
+        assert!(uri.contains("&issuer=Lizen&digits=6&period=30"));
+        assert!(uri.contains(&format!("secret={secret}")));
+
+        let now = 1_700_000_000_i64;
+        let code = totp.generate_code(&secret, now).expect("code");
+        assert_eq!(code.len(), 6);
+        assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
+        // Current step accepted.
+        assert!(totp
+            .verify_code(&secret, &code, now)
+            .expect("verify")
+            .is_some());
+        // Previous and next steps accepted (±1 tolerance).
+        let previous_code = totp.generate_code(&secret, now - 30).expect("code");
+        let next_code = totp.generate_code(&secret, now + 30).expect("code");
+        assert!(totp
+            .verify_code(&secret, &previous_code, now)
+            .expect("verify")
+            .is_some());
+        assert!(totp
+            .verify_code(&secret, &next_code, now)
+            .expect("verify")
+            .is_some());
+        // Two steps away is rejected.
+        let too_old = totp.generate_code(&secret, now - 60).expect("code");
+        assert_eq!(
+            totp.verify_code(&secret, &too_old, now).expect("verify"),
+            None
+        );
+        // Malformed codes are rejected.
+        assert_eq!(
+            totp.verify_code(&secret, "12345", now).expect("verify"),
+            None
+        );
+        assert_eq!(
+            totp.verify_code(&secret, "abcdef", now).expect("verify"),
+            None
+        );
+        // RFC 6238 SHA1 test vector (secret "12345678901234567890").
+        let rfc_secret = super::base32_encode(b"12345678901234567890");
+        assert_eq!(
+            totp.code_for_step(&rfc_secret, 1).expect("rfc vector"),
+            "287082"
+        );
+    }
+}

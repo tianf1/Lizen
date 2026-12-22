@@ -11,7 +11,7 @@ use lizen_proto::{
     vault_open, vault_seal, AppKexKeypair, AppSignKeypair, HwidMatchMode, ProtoError, VaultContext,
 };
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use uuid::Uuid;
 
 use crate::entities::applications::{ActiveModel, Column, Entity, Model};
@@ -341,5 +341,24 @@ impl ApplicationRepo for SeaOrmStore {
                 entity: "application",
             })?;
         application_from_model(row)
+    }
+
+    async fn find_application_by_id(&self, app_id: Uuid) -> DomainResult<Option<Application>> {
+        let row = Entity::find_by_id(app_id.to_string())
+            .one(self.database())
+            .await
+            .map_err(storage_err)?;
+        row.map(application_from_model).transpose()
+    }
+
+    async fn list_applications(&self, workspace_id: Uuid) -> DomainResult<Vec<Application>> {
+        let rows = Entity::find()
+            .filter(Column::WorkspaceId.eq(workspace_id.to_string()))
+            .order_by_asc(Column::CreatedAtMs)
+            .order_by_asc(Column::Id)
+            .all(self.database())
+            .await
+            .map_err(storage_err)?;
+        rows.into_iter().map(application_from_model).collect()
     }
 }

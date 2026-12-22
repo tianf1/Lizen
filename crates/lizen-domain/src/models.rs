@@ -837,6 +837,47 @@ impl SessionTokenRotation {
     }
 }
 
+/// Input for the atomic device-rebind transaction (`apply_rebind_atomic`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyRebindRequest {
+    /// Caller's workspace (hard isolation boundary).
+    pub workspace_id: Uuid,
+    /// Target application inside the workspace.
+    pub app_id: Uuid,
+    /// Entitlement whose device is being rebound.
+    pub entitlement_id: Uuid,
+    /// Active device to unbind (typically the oldest binding).
+    pub old_device_id: Uuid,
+    /// Hardware-factor hashes of the replacement device.
+    pub new_factor_hashes: HwidFactors,
+    /// Optional human-readable label for the replacement device.
+    pub new_device_label: Option<String>,
+    /// Optional last IP for the replacement device.
+    pub new_last_ip: Option<String>,
+    /// Application's `unbind_max_count`; the transaction requires
+    /// `unbind_used_count < max_unbind_count` before incrementing.
+    pub max_unbind_count: i32,
+    /// Seconds to deduct from duration-based entitlements.
+    pub deduct_sec: i64,
+    /// Transaction timestamp (UTC milliseconds).
+    pub now_ms: i64,
+}
+
+/// Result of a successful atomic rebind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyRebindResult {
+    /// `unbind_used_count` after incrementing.
+    pub unbind_used_count: i32,
+    /// Entitlement after the optional time deduction.
+    pub entitlement: Entitlement,
+    /// The device that was marked `unbound`.
+    pub unbound_device_id: Uuid,
+    /// The newly inserted active device binding.
+    pub new_device: DeviceBinding,
+    /// Sessions of the old device that were marked `kicked`.
+    pub kicked_session_ids: Vec<Uuid>,
+}
+
 // ---------------------------------------------------------------------------
 // 3.6 Blacklist & Audit
 // ---------------------------------------------------------------------------

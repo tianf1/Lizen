@@ -18,11 +18,11 @@ use crate::enums::{
 };
 use crate::error::DomainResult;
 use crate::models::{
-    ActiveSession, AdminUser, Application, ApplicationPolicyUpdate, AuditLog, AuditLogQuery,
-    BlacklistEntry, DeviceBinding, Entitlement, LicenseKey, LicenseKeyQuery, NewActiveSession,
-    NewAdminUser, NewApplication, NewBlacklistEntry, NewDeviceBinding, NewEntitlement,
-    NewLicenseKey, NewSubject, RedeemLicenseKeyRequest, RedeemLicenseKeyResult,
-    SessionTokenRotation, Subject, Workspace,
+    ActiveSession, AdminUser, Application, ApplicationPolicyUpdate, ApplyRebindRequest,
+    ApplyRebindResult, AuditLog, AuditLogQuery, BlacklistEntry, DeviceBinding, Entitlement,
+    LicenseKey, LicenseKeyQuery, NewActiveSession, NewAdminUser, NewApplication, NewBlacklistEntry,
+    NewDeviceBinding, NewEntitlement, NewLicenseKey, NewSubject, RedeemLicenseKeyRequest,
+    RedeemLicenseKeyResult, SessionTokenRotation, Subject, Workspace,
 };
 use crate::state::{OnlineSessionSnapshot, RateLimitDecision, SessionPushEvent};
 
@@ -106,6 +106,16 @@ pub trait AdminRepo: Send + Sync {
 
     /// Loads and decrypts an administrator's `TOTP` secret, if enrolled.
     async fn load_admin_totp_secret(&self, admin_id: Uuid) -> DomainResult<Option<String>>;
+
+    /// Looks up an administrator by id.
+    async fn find_admin_by_id(&self, admin_id: Uuid) -> DomainResult<Option<AdminUser>>;
+
+    /// Replaces (or clears) an administrator's passkey credential JSON.
+    async fn update_admin_passkeys(
+        &self,
+        admin_id: Uuid,
+        passkey_creds_json: Option<&str>,
+    ) -> DomainResult<()>;
 }
 
 /// Application repository (key generation, envelope-encrypted private keys and
@@ -143,6 +153,16 @@ pub trait ApplicationRepo: Send + Sync {
         app_id: Uuid,
         update: &ApplicationPolicyUpdate,
     ) -> DomainResult<Application>;
+
+    /// Resolves an application solely by its public `app_id`.
+    ///
+    /// Intended only for the Wire v1 public client entry, where `app_id` comes
+    /// from the authenticated envelope and the owning `workspace_id` must be
+    /// derived before any tenant-scoped operation.
+    async fn find_application_by_id(&self, app_id: Uuid) -> DomainResult<Option<Application>>;
+
+    /// Lists all applications of a workspace (for the future Admin API).
+    async fn list_applications(&self, workspace_id: Uuid) -> DomainResult<Vec<Application>>;
 }
 
 /// Licensing repository: license keys, subjects, and entitlements.
@@ -260,6 +280,55 @@ pub trait LicensingRepo: Send + Sync {
         app_id: Uuid,
         entitlement_id: Uuid,
     ) -> DomainResult<bool>;
+    /// Finds a license key by its salted hash inside `(workspace_id, app_id)`.
+    async fn find_license_key_by_hash(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        key_hash: &str,
+    ) -> DomainResult<Option<LicenseKey>>;
+
+    /// Lists subjects of an application with limit/offset pagination.
+    async fn list_subjects(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        limit: u64,
+        offset: u64,
+    ) -> DomainResult<Vec<Subject>>;
+
+    /// Updates a subject's `last_login_at_ms`.
+    async fn update_subject_last_login(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        subject_id: Uuid,
+        now_ms: i64,
+    ) -> DomainResult<()>;
+
+    /// Atomically deducts `amount` uses from a usage-count entitlement.
+    ///
+    /// Performed as a single conditional `UPDATE` guarded by
+    /// `remaining_uses >= amount AND status = 'active'`, so concurrent
+    /// consumers can never overdraw the quota below zero.
+    async fn consume_entitlement_usage(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        entitlement_id: Uuid,
+        amount: i64,
+        now_ms: i64,
+    ) -> DomainResult<Entitlement>;
+
+    /// Atomically performs a device rebind in one database transaction:
+    /// enforces `unbind_used_count < max_unbind_count`, increments the counter,
+    /// deducts `deduct_sec` from duration entitlements, marks the old device
+    /// `Unbound`, inserts the new binding, and kicks the old device's online
+    /// sessions.
+    async fn apply_rebind_atomic(
+        &self,
+        req: &ApplyRebindRequest,
+    ) -> DomainResult<ApplyRebindResult>;
 }
 
 /// Device binding and active session repository.
@@ -313,7 +382,8 @@ pub trait SessionRepo: Send + Sync {
         rotation: &SessionTokenRotation,
     ) -> DomainResult<ActiveSession>;
 
-    /// Marks a session `kicked` or `expired` (or back to `online`).
+    /// Marks an online session `kicked` or `expired` (kicked/expired sessions
+    /// can never be resurrected back to `online`).
     async fn update_session_state(
         &self,
         workspace_id: Uuid,
@@ -328,6 +398,34 @@ pub trait SessionRepo: Send + Sync {
         workspace_id: Uuid,
         app_id: Uuid,
     ) -> DomainResult<Vec<ActiveSession>>;
+
+    /// Lists online sessions of one entitlement ordered oldest-first
+    /// (`id` ascending, which for `UUIDv7` is creation order).
+    async fn list_active_sessions_by_entitlement(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        entitlement_id: Uuid,
+    ) -> DomainResult<Vec<ActiveSession>>;
+
+    /// Updates a device binding's `last_seen_at_ms` and optional `last_ip`.
+    async fn update_device_last_seen(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        device_id: Uuid,
+        last_ip: Option<&str>,
+        now_ms: i64,
+    ) -> DomainResult<()>;
+
+    /// Marks every online session of an entitlement as `kicked` and returns
+    /// their session ids (for `StateStore` cleanup and `Kick` broadcasts).
+    async fn kick_sessions_by_entitlement(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        entitlement_id: Uuid,
+    ) -> DomainResult<Vec<Uuid>>;
 }
 
 /// Blacklist and append-only audit log repository.

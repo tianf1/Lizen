@@ -8,7 +8,10 @@ use lizen_domain::{
 };
 use lizen_proto::ct_eq_str;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ActiveValue::Set, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
+    TransactionTrait,
+};
 use uuid::Uuid;
 
 use crate::entities::active_sessions::{
@@ -423,5 +426,90 @@ impl SessionRepo for SeaOrmStore {
             .await
             .map_err(storage_err)?;
         rows.into_iter().map(active_session_from_model).collect()
+    }
+
+    async fn list_active_sessions_by_entitlement(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        entitlement_id: Uuid,
+    ) -> DomainResult<Vec<ActiveSession>> {
+        let rows = Sessions::find()
+            .filter(SessionColumn::WorkspaceId.eq(workspace_id.to_string()))
+            .filter(SessionColumn::AppId.eq(app_id.to_string()))
+            .filter(SessionColumn::EntitlementId.eq(entitlement_id.to_string()))
+            .filter(SessionColumn::State.eq(SessionState::Online.as_str()))
+            .order_by_asc(SessionColumn::Id)
+            .all(self.database())
+            .await
+            .map_err(storage_err)?;
+        rows.into_iter().map(active_session_from_model).collect()
+    }
+
+    async fn update_device_last_seen(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        device_id: Uuid,
+        last_ip: Option<&str>,
+        now_ms: i64,
+    ) -> DomainResult<()> {
+        let mut update =
+            Devices::update_many().col_expr(DeviceColumn::LastSeenAtMs, Expr::value(now_ms));
+        if let Some(ip) = last_ip {
+            update = update.col_expr(DeviceColumn::LastIp, Expr::value(ip.to_owned()));
+        }
+        let result = update
+            .filter(DeviceColumn::Id.eq(device_id.to_string()))
+            .filter(DeviceColumn::WorkspaceId.eq(workspace_id.to_string()))
+            .filter(DeviceColumn::AppId.eq(app_id.to_string()))
+            .exec(self.database())
+            .await
+            .map_err(storage_err)?;
+        if result.rows_affected != 1 {
+            return Err(DomainError::NotFound {
+                entity: "device_binding",
+            });
+        }
+        Ok(())
+    }
+
+    async fn kick_sessions_by_entitlement(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        entitlement_id: Uuid,
+    ) -> DomainResult<Vec<Uuid>> {
+        let txn: DatabaseTransaction = self.database().begin().await.map_err(storage_err)?;
+        let rows = Sessions::find()
+            .filter(SessionColumn::WorkspaceId.eq(workspace_id.to_string()))
+            .filter(SessionColumn::AppId.eq(app_id.to_string()))
+            .filter(SessionColumn::EntitlementId.eq(entitlement_id.to_string()))
+            .filter(SessionColumn::State.eq(SessionState::Online.as_str()))
+            .order_by_asc(SessionColumn::Id)
+            .all(&txn)
+            .await
+            .map_err(storage_err)?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            let session = active_session_from_model(row)?;
+            ids.push(session.id);
+        }
+        if !ids.is_empty() {
+            Sessions::update_many()
+                .col_expr(
+                    SessionColumn::State,
+                    Expr::value(SessionState::Kicked.as_str().to_owned()),
+                )
+                .filter(SessionColumn::WorkspaceId.eq(workspace_id.to_string()))
+                .filter(SessionColumn::AppId.eq(app_id.to_string()))
+                .filter(SessionColumn::EntitlementId.eq(entitlement_id.to_string()))
+                .filter(SessionColumn::State.eq(SessionState::Online.as_str()))
+                .exec(&txn)
+                .await
+                .map_err(storage_err)?;
+        }
+        txn.commit().await.map_err(storage_err)?;
+        Ok(ids)
     }
 }

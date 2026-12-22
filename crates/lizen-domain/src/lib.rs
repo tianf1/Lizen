@@ -9,6 +9,7 @@ pub mod enums;
 pub mod error;
 pub mod models;
 pub mod ports;
+pub mod services;
 pub mod state;
 
 pub use codec::{
@@ -22,14 +23,21 @@ pub use enums::{
 };
 pub use error::{DomainError, DomainResult};
 pub use models::{
-    ActiveSession, AdminUser, Application, ApplicationPolicyUpdate, AuditLog, AuditLogQuery,
-    BlacklistEntry, DeviceBinding, Entitlement, LicenseKey, LicenseKeyQuery, NewActiveSession,
-    NewAdminUser, NewApplication, NewBlacklistEntry, NewDeviceBinding, NewEntitlement,
-    NewLicenseKey, NewSubject, RedeemLicenseKeyRequest, RedeemLicenseKeyResult,
-    SessionTokenRotation, Subject, Workspace,
+    ActiveSession, AdminUser, Application, ApplicationPolicyUpdate, ApplyRebindRequest,
+    ApplyRebindResult, AuditLog, AuditLogQuery, BlacklistEntry, DeviceBinding, Entitlement,
+    LicenseKey, LicenseKeyQuery, NewActiveSession, NewAdminUser, NewApplication, NewBlacklistEntry,
+    NewDeviceBinding, NewEntitlement, NewLicenseKey, NewSubject, RedeemLicenseKeyRequest,
+    RedeemLicenseKeyResult, SessionTokenRotation, Subject, Workspace,
 };
 pub use ports::{
     AdminRepo, ApplicationRepo, LicensingRepo, SecurityRepo, SessionRepo, StateStore, WorkspaceRepo,
+};
+pub use services::{
+    compare_semver, error_code, ActivateKeyInput, AdminAuthService, AdminLoginStep,
+    BootstrapAdminInput, ClientAuthOutput, ConsumeUsageInput, HeartbeatInput, HeartbeatOutput,
+    IssueOfflineLeaseInput, LicensingService, LoginAccountInput, MintKeyBatchInput,
+    MintKeyBatchOutput, PasswordHasher, RechargeKeyInput, RegisterAccountInput, SessionService,
+    TotpService, WireGateway,
 };
 pub use state::{OnlineSessionSnapshot, RateLimitDecision, SessionPushEvent};
 
