@@ -1,0 +1,13 @@
+[package]
+name = "lizen-payments"
+description = "Unified PaymentProvider trait and Alipay, WeChat Pay V3, Epay, and Stripe gateway drivers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lizen-domain.workspace = true
+
+[lints]
+workspace = true

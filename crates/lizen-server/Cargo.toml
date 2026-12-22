@@ -1,0 +1,21 @@
+[package]
+name = "lizen-server"
+description = "Single-binary Lizen licensing and authentication server, embedded UI, and CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "lizen"
+path = "src/main.rs"
+
+[dependencies]
+lizen-cloudfn.workspace = true
+lizen-domain.workspace = true
+lizen-payments.workspace = true
+lizen-proto.workspace = true
+lizen-storage.workspace = true
+
+[lints]
+workspace = true

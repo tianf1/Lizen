@@ -1,0 +1,53 @@
+# Lizen 协作工作流（Architect ↔ DeepSeek Harness）
+
+本项目采用 **Git 分支 + 契约任务单** 的无监听、零竞态协作协议。
+
+---
+
+## 角色边界
+
+| 角色 | 职责 | 绝对红线 |
+|---|---|---|
+| **总架构师（Antigravity）** | 编写 `docs/tasks/Txx-*.md` 任务书、定义接口契约、只读 Code Review、运行测试与安全验收、提出返工单与 UI 接入方案 | 未经用户明确同意，**不直接编写或修改业务源码** |
+| **执行工程师（DeepSeek Harness）** | 按任务书在独立 Git 分支编码实现、补齐单元测试、自检通过后产出 `docs/tasks/Txx-report.md` | **严禁修改 `web/**`**；严禁越界修改 `Allowed Paths` 之外的文件 |
+
+---
+
+## 标准流转闭环
+
+1. **派发任务**：总架构师在 `docs/tasks/` 下生成 `Txx-<name>.md`（含文件白名单、禁止清单、接口签名、安全红线与验收命令）。
+2. **DeepSeek 施工**：在 DeepSeek Harness 中切出分支并执行（直接复制下方标准指令即可）。
+3. **交付报告**：DeepSeek 完成自检并提交到任务分支，写入 `docs/tasks/Txx-report.md`。
+4. **总架构师验收**：用户通知总架构师「验收 Txx」，架构师执行：
+   - `git diff --name-only main` 核验零越界（尤其确认 `web/` 零改动）；
+   - 逐行审查安全、并发、跨库兼容与 lint 红线；
+   - 实跑全量 `cargo test`、`clippy -D warnings`、`fmt --check`。
+5. **收口或返工**：
+   - 验收通过 → 合并 `main`，进入下一任务（涉及接口上线的里程碑，同步给出后台 UI 接入方案待用户批准）；
+   - 验收未通过 → 输出精确到文件与行号的 `docs/tasks/Txx-fixes.md`，交回 DeepSeek 修复。
+
+---
+
+## 给 DeepSeek Harness 的标准派发口令模板
+
+```text
+请严格阅读并遵守 `AGENTS.md` 与 `docs/tasks/T03-lizen-storage.md` 的全部要求：
+1. 从 `main` 切出新分支 `feat/t03-storage`（不要在 `main` 直接修改）。
+2. 只允许修改任务书 `Allowed Paths` 列出的路径，严禁修改 `web/`、`crates/lizen-proto/` 及任何未授权文件。
+3. 完成实现与全部单元测试后，运行任务书中列出的每一条验收命令，确认零错误、零警告。
+4. 将改动清单、关键设计说明与完整命令验收输出写入 `docs/tasks/T03-report.md`，提交至分支 `feat/t03-storage` 后汇报完成。
+```
+
+## 任务索引（v0.1 里程碑）
+
+| 任务单 | 模块 | 分支 | 状态 | 后台接入点 |
+|---|---|---|---|---|
+| `T01` | 工程底座 & Cargo Workspace | `main` | ✅ 已完成 | — |
+| `T02` | `lizen-proto` Wire v1 密码学与离线租约 | `main` | ✅ 已完成 | — |
+| [T03](./T03-lizen-storage.md) | `lizen-domain` 端口契约 + `lizen-storage` 三库与内存 StateStore | `feat/t03-storage` | 🟡 待执行 | — |
+| `T04` | `lizen-domain` 核心业务服务（激活/登录/换绑/心跳/踢人/黑名单/审计） | `feat/t04-domain` | ⬜ 待规划 | — |
+| `T05` | `lizen-server` CLI + Wire v1 `/v1/rpc` `/v1/ws` + Admin REST API | `feat/t05-server` | ⬜ 待规划 | **→ 触发 UI 接入审查点（`web/` 接真接口）** |
+| `T06` | `web/` 接入真实 Admin API（严格沿用 `satnaing/shadcn-admin`） | `feat/t06-web-wire` | ⬜ 待批准 | 需用户批准后执行 |
+| `T07` | `lizen-sdk-core` C ABI + 跨平台 HWID + `cbindgen` | `feat/t07-sdk-core` | ⬜ 待规划 | — |
+| `T08` | C/C++、C#、Python、易语言薄封装 SDK + 端到端联调 | `feat/t08-sdks` | ⬜ 待规划 | — |
+| `T09` | Docker / 宝塔脚本 + 三库 CI 矩阵 + `rust-embed` 单文件打包 | `feat/t09-release` | ⬜ 待规划 | — |

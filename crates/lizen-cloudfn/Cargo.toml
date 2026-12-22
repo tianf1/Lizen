@@ -1,0 +1,13 @@
+[package]
+name = "lizen-cloudfn"
+description = "Isolated QuickJS cloud function sandbox with bounded worker pool and controlled host APIs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+lizen-domain.workspace = true
+
+[lints]
+workspace = true

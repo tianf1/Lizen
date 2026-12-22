@@ -1,0 +1,16 @@
+[package]
+name = "lizen-sdk-core"
+description = "Cross-platform Rust client SDK core exposing a standard C ABI for C/C++, C#, Python, and EPL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+lizen-proto.workspace = true
+
+[lints]
+workspace = true
