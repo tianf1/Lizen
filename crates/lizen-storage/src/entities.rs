@@ -15,6 +15,7 @@ pub mod workspaces {
     #[sea_orm(table_name = "workspaces")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
         pub slug: String,
         pub name: String,
@@ -39,7 +40,9 @@ pub mod admin_users {
     #[sea_orm(table_name = "admin_users")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: Option<String>,
         pub email: String,
         pub password_hash: String,
@@ -67,7 +70,9 @@ pub mod applications {
     #[sea_orm(table_name = "applications")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: String,
         pub name: String,
         pub slug: String,
@@ -110,8 +115,11 @@ pub mod subjects {
     #[sea_orm(table_name = "subjects")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub app_id: String,
         pub subject_type: String,
         pub username: Option<String>,
@@ -137,9 +145,13 @@ pub mod entitlements {
     #[sea_orm(table_name = "entitlements")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub app_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub subject_id: String,
         pub plan_code: String,
         pub kind: String,
@@ -169,11 +181,16 @@ pub mod license_keys {
     #[sea_orm(table_name = "license_keys")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub app_id: String,
+        #[sea_orm(column_type = "Char(Some(64))")]
         pub key_hash: String,
         pub key_prefix: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub batch_id: String,
         pub kind: String,
         pub grant_duration_sec: i64,
@@ -181,8 +198,10 @@ pub mod license_keys {
         pub plan_code: String,
         pub max_devices: i32,
         pub max_concurrent: i32,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub agent_id: Option<String>,
         pub status: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub redeemed_by_subject_id: Option<String>,
         pub redeemed_at_ms: Option<i64>,
         pub created_at_ms: i64,
@@ -202,9 +221,13 @@ pub mod device_bindings {
     #[sea_orm(table_name = "device_bindings")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub app_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub entitlement_id: String,
         #[sea_orm(column_type = "Text")]
         pub factor_hashes_json: String,
@@ -229,12 +252,18 @@ pub mod active_sessions {
     #[sea_orm(table_name = "active_sessions")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub app_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub entitlement_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub device_id: String,
         pub transport: String,
+        #[sea_orm(column_type = "Char(Some(64))")]
         pub token_hash: String,
         pub rotation_seq: i32,
         pub client_ip: Option<String>,
@@ -259,8 +288,11 @@ pub mod blacklist_entries {
     #[sea_orm(table_name = "blacklist_entries")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub app_id: Option<String>,
         pub target_type: String,
         pub target_value: String,
@@ -283,8 +315,11 @@ pub mod audit_logs {
     #[sea_orm(table_name = "audit_logs")]
     pub struct Model {
         #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
         pub app_id: Option<String>,
         pub actor_type: String,
         pub actor_id: Option<String>,

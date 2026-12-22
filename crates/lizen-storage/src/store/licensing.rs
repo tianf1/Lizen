@@ -2,7 +2,7 @@
 //! anti-double-spend redemption, subjects, and entitlements.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use lizen_domain::{
@@ -12,8 +12,8 @@ use lizen_domain::{
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, DatabaseTransaction, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, TransactionTrait,
+    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -82,6 +82,9 @@ impl From<DomainError> for RedeemError {
     }
 }
 
+const REDEEM_MAX_ATTEMPTS: usize = 80;
+const REDEEM_RETRY_BUDGET: Duration = Duration::from_secs(10);
+
 fn is_retryable_db_error(error: &sea_orm::DbErr) -> bool {
     let message = error.to_string().to_ascii_lowercase();
     message.contains("locked")
@@ -89,6 +92,9 @@ fn is_retryable_db_error(error: &sea_orm::DbErr) -> bool {
         || message.contains("deadlock")
         || message.contains("serialization")
         || message.contains("could not serialize")
+        || message.contains("lock wait timeout")
+        || message.contains("lock timeout")
+        || message.contains("try again")
 }
 
 fn new_anonymous_subject(
@@ -219,9 +225,17 @@ async fn apply_redemption(
     // 4) Create a new entitlement or stack the grant onto an existing one.
     // ------------------------------------------------------------------
     let entitlement = if let Some(existing_entitlement_id) = request.existing_entitlement_id {
-        let row = Entitlements::find_by_id(existing_entitlement_id.to_string())
+        // Lock the entitlement row for PostgreSQL/MySQL so concurrent stacking
+        // (and concurrent freezes/deletes) serialize instead of losing updates.
+        // SQLite ignores FOR UPDATE; its WAL write-lock upgrade plus the outer
+        // retry loop provides the equivalent serializability.
+        let mut select = Entitlements::find_by_id(existing_entitlement_id.to_string())
             .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.clone()))
-            .filter(EntitlementColumn::AppId.eq(app_id.clone()))
+            .filter(EntitlementColumn::AppId.eq(app_id.clone()));
+        if txn.get_database_backend() != DbBackend::Sqlite {
+            select = select.lock_exclusive();
+        }
+        let row = select
             .one(txn)
             .await
             .map_err(RedeemError::Db)?
@@ -234,15 +248,37 @@ async fn apply_redemption(
                 "entitlement does not belong to the redeeming subject".to_owned(),
             )));
         }
-        if entitlement.status == EntitlementStatus::Revoked {
-            return Err(RedeemError::Domain(DomainError::InvalidInput(
-                "revoked entitlement cannot be extended".to_owned(),
-            )));
+        match entitlement.status {
+            EntitlementStatus::Revoked => {
+                return Err(RedeemError::Domain(DomainError::InvalidInput(
+                    "revoked entitlement cannot be extended".to_owned(),
+                )));
+            }
+            EntitlementStatus::Frozen => {
+                return Err(RedeemError::Domain(DomainError::InvalidInput(
+                    "frozen entitlement cannot be extended".to_owned(),
+                )));
+            }
+            EntitlementStatus::Active | EntitlementStatus::Expired => {}
         }
-        if entitlement.status == EntitlementStatus::Frozen {
-            return Err(RedeemError::Domain(DomainError::InvalidInput(
-                "frozen entitlement cannot be extended".to_owned(),
-            )));
+
+        // Only compatible grant kinds may be stacked; incompatible
+        // combinations are rejected before any mutation, so the transaction
+        // rolls back and the license key remains `unused`.
+        let compatible = matches!(
+            (entitlement.kind, key.kind),
+            (
+                EntitlementKind::Duration | EntitlementKind::Subscription,
+                EntitlementKind::Duration | EntitlementKind::Subscription
+            ) | (EntitlementKind::Permanent, EntitlementKind::Permanent)
+                | (EntitlementKind::UsageCount, EntitlementKind::UsageCount)
+        );
+        if !compatible {
+            return Err(RedeemError::Domain(DomainError::InvalidInput(format!(
+                "license key kind {} cannot extend entitlement kind {}",
+                lizen_domain::entitlement_kind_to_db(key.kind),
+                lizen_domain::entitlement_kind_to_db(entitlement.kind)
+            ))));
         }
 
         match key.kind {
@@ -270,11 +306,7 @@ async fn apply_redemption(
         entitlement.max_concurrent = entitlement.max_concurrent.max(key.max_concurrent);
         entitlement.updated_at_ms = request.now_ms;
 
-        Entitlements::update_many()
-            .col_expr(
-                EntitlementColumn::Kind,
-                Expr::value(lizen_domain::entitlement_kind_to_db(entitlement.kind).to_owned()),
-            )
+        let stacked = Entitlements::update_many()
             .col_expr(
                 EntitlementColumn::ExpiresAtMs,
                 Expr::value(entitlement.expires_at_ms),
@@ -303,9 +335,18 @@ async fn apply_redemption(
             .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.clone()))
             .filter(EntitlementColumn::AppId.eq(app_id.clone()))
             .filter(EntitlementColumn::SubjectId.eq(subject.id.to_string()))
+            .filter(EntitlementColumn::Status.is_in([
+                EntitlementStatus::Active.as_str(),
+                EntitlementStatus::Expired.as_str(),
+            ]))
             .exec(txn)
             .await
             .map_err(RedeemError::Db)?;
+        if stacked.rows_affected != 1 {
+            return Err(RedeemError::Domain(DomainError::ConcurrentModification {
+                entity: "entitlement",
+            }));
+        }
 
         entitlement
     } else {
@@ -377,6 +418,15 @@ impl LicensingRepo for SeaOrmStore {
             if key.key_hash.is_empty() || key.key_prefix.is_empty() {
                 return Err(DomainError::InvalidInput(
                     "license key hash and prefix must not be empty".to_owned(),
+                ));
+            }
+            if key.grant_duration_sec < 0
+                || key.grant_uses < 0
+                || key.max_devices < 0
+                || key.max_concurrent < 0
+            {
+                return Err(DomainError::InvalidInput(
+                    "license key grants and limits must not be negative".to_owned(),
                 ));
             }
             if !seen_hashes.insert(key.key_hash.as_str()) {
@@ -569,13 +619,18 @@ impl LicensingRepo for SeaOrmStore {
         // SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT; retrying re-reads the freshly
         // committed state and makes the conditional UPDATE observe
         // `status = 'redeemed'` (rows_affected == 0).
-        const MAX_ATTEMPTS: usize = 80;
+        let started = Instant::now();
+        let mut last_error: Option<String> = None;
 
-        for attempt in 0..MAX_ATTEMPTS {
+        for attempt in 0..REDEEM_MAX_ATTEMPTS {
+            if started.elapsed() >= REDEEM_RETRY_BUDGET {
+                break;
+            }
             let txn = match self.database().begin().await {
                 Ok(txn) => txn,
                 Err(error) if is_retryable_db_error(&error) => {
-                    sleep_backoff(attempt).await;
+                    last_error = Some(error.to_string());
+                    sleep_backoff(attempt, started).await;
                     continue;
                 }
                 Err(error) => return Err(storage_err(error)),
@@ -585,7 +640,8 @@ impl LicensingRepo for SeaOrmStore {
                 Ok(ApplyOutcome::Redeemed(result)) => match txn.commit().await {
                     Ok(()) => return Ok(*result),
                     Err(error) if is_retryable_db_error(&error) => {
-                        sleep_backoff(attempt).await;
+                        last_error = Some(error.to_string());
+                        sleep_backoff(attempt, started).await;
                     }
                     Err(error) => return Err(storage_err(error)),
                 },
@@ -601,7 +657,8 @@ impl LicensingRepo for SeaOrmStore {
                 }
                 Err(RedeemError::Db(error)) if is_retryable_db_error(&error) => {
                     let _ = txn.rollback().await;
-                    sleep_backoff(attempt).await;
+                    last_error = Some(error.to_string());
+                    sleep_backoff(attempt, started).await;
                 }
                 Err(RedeemError::Db(error)) => {
                     let _ = txn.rollback().await;
@@ -610,9 +667,11 @@ impl LicensingRepo for SeaOrmStore {
             }
         }
 
-        Err(DomainError::Storage(
-            "license key redemption exceeded its transaction retry budget".to_owned(),
-        ))
+        let detail = last_error
+            .unwrap_or_else(|| "retry deadline reached before an attempt completed".to_owned());
+        Err(DomainError::Storage(format!(
+            "license key redemption exceeded its retry budget (last error: {detail})"
+        )))
     }
 
     async fn create_subject(&self, new: &NewSubject) -> DomainResult<Subject> {
@@ -636,6 +695,17 @@ impl LicensingRepo for SeaOrmStore {
                     ));
                 }
             }
+        }
+
+        let application = Applications::find_by_id(new.app_id.to_string())
+            .filter(ApplicationColumn::WorkspaceId.eq(new.workspace_id.to_string()))
+            .one(self.database())
+            .await
+            .map_err(storage_err)?;
+        if application.is_none() {
+            return Err(DomainError::NotFound {
+                entity: "application",
+            });
         }
 
         let subject = Subject {
@@ -753,6 +823,11 @@ impl LicensingRepo for SeaOrmStore {
     }
 
     async fn create_entitlement(&self, new: &NewEntitlement) -> DomainResult<Entitlement> {
+        if new.remaining_uses < 0 || new.max_devices < 0 || new.max_concurrent < 0 {
+            return Err(DomainError::InvalidInput(
+                "entitlement limits and remaining uses must not be negative".to_owned(),
+            ));
+        }
         let subject = self
             .get_subject(new.workspace_id, new.app_id, new.subject_id)
             .await?
@@ -916,7 +991,13 @@ impl SeaOrmStore {
     }
 }
 
-async fn sleep_backoff(attempt: usize) {
-    let millis = 1 + u64::try_from(attempt % 7).unwrap_or(0);
-    tokio::time::sleep(Duration::from_millis(millis)).await;
+async fn sleep_backoff(attempt: usize, started: Instant) {
+    let shift = u32::try_from(attempt.min(4)).unwrap_or(4);
+    let base_ms = 1_u64 << shift;
+    let jitter = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::from(d.subsec_nanos() % 5));
+    let delay = Duration::from_millis(base_ms + jitter);
+    let remaining = REDEEM_RETRY_BUDGET.saturating_sub(started.elapsed());
+    tokio::time::sleep(delay.min(remaining)).await;
 }

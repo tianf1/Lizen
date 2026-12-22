@@ -180,6 +180,20 @@ async fn test_migrations_idempotent_and_sqlite_wal() {
     let foreign_keys: i64 = fk_row.try_get_by_index(0).expect("decode foreign_keys");
     assert_eq!(foreign_keys, 1);
 
+    for (pragma, expected) in [("synchronous", 1_i64), ("busy_timeout", 5_000_i64)] {
+        let row = store
+            .database()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!("PRAGMA {pragma}"),
+            ))
+            .await
+            .expect("query sqlite pragma")
+            .expect("pragma row");
+        let value: i64 = row.try_get_by_index(0).expect("decode pragma value");
+        assert_eq!(value, expected, "unexpected value for PRAGMA {pragma}");
+    }
+
     // All ten core tables exist.
     for table in [
         "workspaces",
@@ -208,23 +222,33 @@ async fn test_migrations_idempotent_and_sqlite_wal() {
         assert_eq!(count, 1, "table {table} must exist");
     }
 
-    // Unique and composite indexes are present.
-    for index in [
+    // All 23 unique and composite indexes are present.
+    let expected_indexes = [
         "idx_workspaces_slug",
         "idx_admin_users_email",
+        "idx_admin_users_workspace",
         "idx_applications_workspace_slug",
         "idx_subjects_app_username",
+        "idx_subjects_workspace_app",
         "idx_entitlements_app_subject",
         "idx_entitlements_app_status_expires",
+        "idx_entitlements_workspace_app",
         "idx_license_keys_key_hash",
         "idx_license_keys_app_batch",
         "idx_license_keys_app_status",
         "idx_license_keys_agent_status",
+        "idx_license_keys_workspace_app",
         "idx_device_bindings_entitlement_status",
+        "idx_device_bindings_workspace_app",
         "idx_active_sessions_app_state",
         "idx_active_sessions_entitlement_state",
+        "idx_active_sessions_workspace_app",
+        "idx_blacklist_workspace_target",
+        "idx_blacklist_app_target",
         "idx_audit_logs_workspace_created",
-    ] {
+        "idx_audit_logs_app_created",
+    ];
+    for index in expected_indexes {
         let row = store
             .database()
             .query_one(Statement::from_string(
@@ -238,6 +262,56 @@ async fn test_migrations_idempotent_and_sqlite_wal() {
             .expect("index count row");
         let count: i64 = row.try_get_by_index(0).expect("decode count");
         assert_eq!(count, 1, "index {index} must exist");
+    }
+    // Unique indexes must actually be marked unique, and column order must
+    // match the specification.
+    for (table, index, expected_unique, expected_columns) in [
+        (
+            "applications",
+            "idx_applications_workspace_slug",
+            true,
+            vec!["workspace_id", "slug"],
+        ),
+        (
+            "license_keys",
+            "idx_license_keys_app_status",
+            false,
+            vec!["app_id", "status"],
+        ),
+        (
+            "active_sessions",
+            "idx_active_sessions_entitlement_state",
+            false,
+            vec!["entitlement_id", "state"],
+        ),
+    ] {
+        let index_list = store
+            .database()
+            .query_all(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!("PRAGMA index_list('{table}')"),
+            ))
+            .await
+            .expect("pragma index_list");
+        let matched = index_list
+            .iter()
+            .find(|row| row.try_get_by_index::<String>(1).expect("index name") == index)
+            .expect("index present in pragma index_list");
+        let unique_flag: i64 = matched.try_get_by_index(2).expect("unique flag");
+        assert_eq!(unique_flag == 1, expected_unique, "uniqueness for {index}");
+        let info = store
+            .database()
+            .query_all(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!("PRAGMA index_info('{index}')"),
+            ))
+            .await
+            .expect("pragma index_info");
+        let columns: Vec<String> = info
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(2).expect("column name"))
+            .collect();
+        assert_eq!(columns, expected_columns, "column order for {index}");
     }
 
     store.close().await.expect("close store");
@@ -364,6 +438,9 @@ async fn test_application_keys_envelope_encrypted_at_rest() {
     let mut new_admin = NewAdminUser::new("owner@example.com", "argon2id-hash", AdminRole::Owner);
     new_admin.workspace_id = Some(workspace.id);
     new_admin.totp_secret = Some("JBSWY3DPEHPK3PXP".to_owned());
+    let admin_debug = format!("{new_admin:?}");
+    assert!(!admin_debug.contains("JBSWY3DPEHPK3PXP"));
+    assert!(admin_debug.contains("[REDACTED]"));
     let admin = store.create_admin(&new_admin).await.expect("create admin");
     let admin_row = admin_users::Entity::find_by_id(admin.id.to_string())
         .one(store.database())
@@ -392,6 +469,52 @@ async fn test_application_keys_envelope_encrypted_at_rest() {
             .expect("load rotated totp"),
         Some("NEWTOTPSECRET234".to_owned())
     );
+
+    // Application policy updates resolve exactly one fuzzy threshold (PostgreSQL
+    // rejects duplicate assignments to the same column in a single UPDATE).
+    let explicit_wins = ApplicationPolicyUpdate {
+        hwid_match_mode: Some(HwidMatchMode::Fuzzy { threshold_pct: 75 }),
+        hwid_fuzzy_threshold: Some(80),
+        ..ApplicationPolicyUpdate::default()
+    };
+    let updated = store
+        .update_application_policy(workspace.id, app.id, &explicit_wins)
+        .await
+        .expect("policy update with fuzzy mode and explicit threshold");
+    assert_eq!(updated.hwid_fuzzy_threshold, 80);
+    assert_eq!(
+        updated.hwid_match_mode,
+        HwidMatchMode::Fuzzy { threshold_pct: 80 }
+    );
+    let embedded_only = ApplicationPolicyUpdate {
+        hwid_match_mode: Some(HwidMatchMode::Fuzzy { threshold_pct: 66 }),
+        ..ApplicationPolicyUpdate::default()
+    };
+    let updated = store
+        .update_application_policy(workspace.id, app.id, &embedded_only)
+        .await
+        .expect("embedded fuzzy threshold");
+    assert_eq!(updated.hwid_fuzzy_threshold, 66);
+    assert_eq!(
+        updated.hwid_match_mode,
+        HwidMatchMode::Fuzzy { threshold_pct: 66 }
+    );
+    let invalid_embedded = ApplicationPolicyUpdate {
+        hwid_match_mode: Some(HwidMatchMode::Fuzzy { threshold_pct: 0 }),
+        ..ApplicationPolicyUpdate::default()
+    };
+    let err = store
+        .update_application_policy(workspace.id, app.id, &invalid_embedded)
+        .await
+        .expect_err("embedded threshold 0 must be rejected");
+    assert!(matches!(err, DomainError::InvalidInput(_)));
+    let mut invalid_create = NewApplication::new(workspace.id, "Bad Fuzzy", "bad-fuzzy");
+    invalid_create.hwid_match_mode = HwidMatchMode::Fuzzy { threshold_pct: 250 };
+    let err = store
+        .create_application(&invalid_create)
+        .await
+        .expect_err("embedded creation threshold must be validated");
+    assert!(matches!(err, DomainError::InvalidInput(_)));
 
     // Wrong vault context or cross-row substitution must fail decryption.
     let ring = test_key_ring();
@@ -1586,4 +1709,662 @@ async fn test_blacklist_and_append_only_audit_logs() {
     assert_eq!(timestamps, sorted, "audit logs must be newest-first");
 
     store.close().await.expect("close store");
+}
+
+// ---------------------------------------------------------------------------
+// 9. Concurrent stacking of distinct license keys onto one entitlement
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_concurrent_stacking_of_distinct_keys_is_atomic() {
+    let (_db, store) = setup("stacking").await;
+    let store = Arc::new(store);
+    let (workspace, app) = seed_workspace_app(&store, "ws-stack", "app-stack").await;
+
+    const GRANT_SEC: i64 = 7 * 24 * 60 * 60;
+    let grant_ms = GRANT_SEC * 1_000;
+    let initial_key =
+        issue_duration_key(&store, workspace.id, app.id, "LZN-STACK-INITIAL", GRANT_SEC).await;
+    let base_now = lizen_domain::now_ms();
+    let initial = store
+        .redeem_license_key_atomic(&RedeemLicenseKeyRequest {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            license_key_id: initial_key.id,
+            existing_subject_id: None,
+            existing_entitlement_id: None,
+            now_ms: base_now,
+        })
+        .await
+        .expect("initial redemption");
+    let base_expiry = initial.entitlement.expires_at_ms.expect("initial expiry");
+    assert_eq!(base_expiry, base_now + grant_ms);
+
+    let contenders = 16_usize;
+    let batch_id = Uuid::now_v7();
+    let mut new_keys = Vec::new();
+    for index in 0..contenders {
+        let mut new_key = NewLicenseKey::new(
+            workspace.id,
+            app.id,
+            hash_license_key(app.id, &format!("LZN-STACK-{index}")),
+            format!("LZN-STK-{index:02}"),
+            batch_id,
+            EntitlementKind::Duration,
+        );
+        new_key.grant_duration_sec = GRANT_SEC;
+        "pro_duration".clone_into(&mut new_key.plan_code);
+        new_keys.push(new_key);
+    }
+    let created = store
+        .create_license_keys_batch(&new_keys)
+        .await
+        .expect("create stacking batch");
+    let key_ids: Vec<Uuid> = created.iter().map(|key| key.id).collect();
+
+    let barrier = Arc::new(Barrier::new(contenders));
+    let mut handles = Vec::with_capacity(contenders);
+    for (index, key_id) in key_ids.into_iter().enumerate() {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let subject_id = initial.subject.id;
+        let entitlement_id = initial.entitlement.id;
+        handles.push(tokio::spawn(async move {
+            let request = RedeemLicenseKeyRequest {
+                workspace_id: workspace.id,
+                app_id: app.id,
+                license_key_id: key_id,
+                existing_subject_id: Some(subject_id),
+                existing_entitlement_id: Some(entitlement_id),
+                now_ms: base_now + 5_000 + i64::try_from(index).expect("small index"),
+            };
+            barrier.wait().await;
+            store.redeem_license_key_atomic(&request).await
+        }));
+    }
+
+    let mut successes = 0_usize;
+    let mut failures = Vec::new();
+    for handle in handles {
+        match handle.await.expect("join contender") {
+            Ok(_) => successes += 1,
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    assert!(failures.is_empty(), "stacking failures: {failures:?}");
+    assert_eq!(successes, contenders);
+
+    let entitlement = store
+        .get_entitlement(workspace.id, app.id, initial.entitlement.id)
+        .await
+        .expect("get entitlement")
+        .expect("entitlement exists");
+    assert_eq!(
+        entitlement.expires_at_ms,
+        Some(base_expiry + grant_ms * i64::try_from(contenders).expect("small contender count")),
+        "every redeemed card must add its full grant exactly once"
+    );
+
+    let keys = store
+        .list_license_keys(workspace.id, app.id, &LicenseKeyQuery::default())
+        .await
+        .expect("list keys");
+    assert_eq!(keys.len(), 1 + contenders);
+    assert!(keys
+        .iter()
+        .all(|key| key.status == LicenseKeyStatus::Redeemed));
+    let entitlements = store
+        .list_entitlements_by_subject(workspace.id, app.id, initial.subject.id)
+        .await
+        .expect("list entitlements");
+    assert_eq!(entitlements.len(), 1, "stacking must reuse the entitlement");
+
+    store.close().await.expect("close store");
+}
+
+// ---------------------------------------------------------------------------
+// 10. Stacking compatibility rules, grant validation and parent scoping
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_entitlement_stacking_rules_and_grant_validation() {
+    let (_db, store) = setup("stack-rules").await;
+    let (workspace, app) = seed_workspace_app(&store, "ws-rules", "app-rules").await;
+    let (other_workspace, other_app) =
+        seed_workspace_app(&store, "ws-rules-other", "app-rules-other").await;
+
+    let duration_key =
+        issue_duration_key(&store, workspace.id, app.id, "LZN-RULES-DUR", 3_600).await;
+    let redeemed = store
+        .redeem_license_key_atomic(&RedeemLicenseKeyRequest::new(
+            workspace.id,
+            app.id,
+            duration_key.id,
+        ))
+        .await
+        .expect("redeem duration key");
+    let subject_id = redeemed.subject.id;
+    let entitlement_id = redeemed.entitlement.id;
+    let original_expiry = redeemed.entitlement.expires_at_ms.expect("expiry");
+
+    // A usage-count card must not be stacked onto a duration entitlement.
+    let mut usage_key = NewLicenseKey::new(
+        workspace.id,
+        app.id,
+        hash_license_key(app.id, "LZN-RULES-USES"),
+        "LZN-RULE-U...",
+        Uuid::now_v7(),
+        EntitlementKind::UsageCount,
+    );
+    usage_key.grant_uses = 50;
+    let usage_key = store
+        .create_license_keys_batch(&[usage_key])
+        .await
+        .expect("create usage key")
+        .remove(0);
+    let incompatible = RedeemLicenseKeyRequest {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        license_key_id: usage_key.id,
+        existing_subject_id: Some(subject_id),
+        existing_entitlement_id: Some(entitlement_id),
+        now_ms: lizen_domain::now_ms() + 1_000,
+    };
+    let err = store
+        .redeem_license_key_atomic(&incompatible)
+        .await
+        .expect_err("cross-kind stacking must be rejected");
+    assert!(matches!(err, DomainError::InvalidInput(_)));
+    let usage_after = store
+        .get_license_key(workspace.id, app.id, usage_key.id)
+        .await
+        .expect("get usage key")
+        .expect("usage key exists");
+    assert_eq!(usage_after.status, LicenseKeyStatus::Unused);
+    let entitlement_after = store
+        .get_entitlement(workspace.id, app.id, entitlement_id)
+        .await
+        .expect("get entitlement")
+        .expect("entitlement exists");
+    assert_eq!(entitlement_after.expires_at_ms, Some(original_expiry));
+    assert_eq!(entitlement_after.remaining_uses, 0);
+
+    // Negative grants and limits are rejected at issuance.
+    let mut negative = NewLicenseKey::new(
+        workspace.id,
+        app.id,
+        hash_license_key(app.id, "LZN-RULES-NEG"),
+        "LZN-RULE-N...",
+        Uuid::now_v7(),
+        EntitlementKind::Duration,
+    );
+    negative.grant_duration_sec = -60;
+    let err = store
+        .create_license_keys_batch(&[negative])
+        .await
+        .expect_err("negative grant must be rejected");
+    assert!(matches!(err, DomainError::InvalidInput(_)));
+    let mut negative_uses = NewLicenseKey::new(
+        workspace.id,
+        app.id,
+        hash_license_key(app.id, "LZN-RULES-NEG-USES"),
+        "LZN-RULE-N2",
+        Uuid::now_v7(),
+        EntitlementKind::UsageCount,
+    );
+    negative_uses.grant_uses = -1;
+    let err = store
+        .create_license_keys_batch(&[negative_uses])
+        .await
+        .expect_err("negative uses must be rejected");
+    assert!(matches!(err, DomainError::InvalidInput(_)));
+    let mut negative_entitlement = NewEntitlement::new(
+        workspace.id,
+        app.id,
+        subject_id,
+        "bad",
+        EntitlementKind::UsageCount,
+    );
+    negative_entitlement.remaining_uses = -1;
+    let err = store
+        .create_entitlement(&negative_entitlement)
+        .await
+        .expect_err("negative remaining uses must be rejected");
+    assert!(matches!(err, DomainError::InvalidInput(_)));
+
+    // Cross-workspace parent references are rejected on write paths.
+    let cross_subject =
+        NewSubject::registered(other_workspace.id, app.id, "cross-user", None, None);
+    let err = store
+        .create_subject(&cross_subject)
+        .await
+        .expect_err("foreign app subject must be rejected");
+    assert!(matches!(err, DomainError::NotFound { .. }));
+    let cross_blacklist = NewBlacklistEntry::new(
+        workspace.id,
+        Some(other_app.id),
+        BlacklistTargetType::Ip,
+        "198.51.100.7",
+    );
+    let err = store
+        .add_blacklist_entry(&cross_blacklist)
+        .await
+        .expect_err("foreign app blacklist entry must be rejected");
+    assert!(matches!(err, DomainError::NotFound { .. }));
+    let cross_binding = NewDeviceBinding::new(
+        other_workspace.id,
+        other_app.id,
+        entitlement_id,
+        sample_factors(),
+    );
+    let err = store
+        .create_device_binding(&cross_binding)
+        .await
+        .expect_err("foreign entitlement binding must be rejected");
+    assert!(matches!(err, DomainError::NotFound { .. }));
+
+    store.close().await.expect("close store");
+}
+
+// ---------------------------------------------------------------------------
+// 11. Session expiry is enforced and concurrent rotation has one winner
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_session_expiry_and_concurrent_rotation() {
+    let (_db, store) = setup("session-expiry").await;
+    let store = Arc::new(store);
+    let (workspace, app) = seed_workspace_app(&store, "ws-sess-exp", "app-sess-exp").await;
+    let key = issue_duration_key(&store, workspace.id, app.id, "LZN-SESS-EXP", 7_200).await;
+    let redeemed = store
+        .redeem_license_key_atomic(&RedeemLicenseKeyRequest::new(workspace.id, app.id, key.id))
+        .await
+        .expect("redeem key");
+    let entitlement = redeemed.entitlement;
+    let binding = store
+        .create_device_binding(&NewDeviceBinding::new(
+            workspace.id,
+            app.id,
+            entitlement.id,
+            sample_factors(),
+        ))
+        .await
+        .expect("create binding");
+    let now = lizen_domain::now_ms();
+
+    let past_expiry = store
+        .create_active_session(&NewActiveSession::new(
+            workspace.id,
+            app.id,
+            entitlement.id,
+            binding.id,
+            TransportMode::HttpHeartbeat,
+            hash_token("expired-before-create"),
+            now - 1,
+        ))
+        .await
+        .expect_err("past expiry must be rejected");
+    assert!(matches!(past_expiry, DomainError::InvalidInput(_)));
+
+    let token_0 = hash_token("expiry-token-0");
+    let session = store
+        .create_active_session(&NewActiveSession::new(
+            workspace.id,
+            app.id,
+            entitlement.id,
+            binding.id,
+            TransportMode::HttpHeartbeat,
+            token_0.clone(),
+            now + 60_000,
+        ))
+        .await
+        .expect("create session");
+
+    // The row still says `online`, but its expiry timestamp has passed.
+    let expired_rotation = SessionTokenRotation::new(
+        workspace.id,
+        app.id,
+        session.id,
+        token_0.clone(),
+        0,
+        hash_token("expiry-token-expired"),
+        now + 120_000,
+        now + 60_001,
+    );
+    let err = store
+        .rotate_session_token(&expired_rotation)
+        .await
+        .expect_err("time-expired session must not rotate");
+    assert!(matches!(err, DomainError::SessionRotationConflict));
+
+    let non_future_expiry = SessionTokenRotation::new(
+        workspace.id,
+        app.id,
+        session.id,
+        token_0.clone(),
+        0,
+        hash_token("expiry-token-nonfuture"),
+        now + 10_000,
+        now + 10_000,
+    );
+    let err = store
+        .rotate_session_token(&non_future_expiry)
+        .await
+        .expect_err("new expiry must be in the future");
+    assert!(matches!(err, DomainError::InvalidInput(_)));
+
+    // An already-expired online row must not be listed as active.
+    let short_expiry = lizen_domain::now_ms() + 40;
+    let short_session = store
+        .create_active_session(&NewActiveSession::new(
+            workspace.id,
+            app.id,
+            entitlement.id,
+            binding.id,
+            TransportMode::HttpHeartbeat,
+            hash_token("expiry-token-short"),
+            short_expiry,
+        ))
+        .await
+        .expect("create short session");
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let active = store
+        .list_active_sessions(workspace.id, app.id)
+        .await
+        .expect("list active sessions");
+    assert!(
+        active.iter().all(|item| item.id != short_session.id),
+        "time-expired session must not be listed as active"
+    );
+
+    // Concurrent rotation using the same old token/sequence: one winner only.
+    let contenders = 16_usize;
+    let barrier = Arc::new(Barrier::new(contenders));
+    let mut handles = Vec::with_capacity(contenders);
+    for index in 0..contenders {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let session_id = session.id;
+        let old_token = token_0.clone();
+        handles.push(tokio::spawn(async move {
+            let rotation = SessionTokenRotation::new(
+                workspace.id,
+                app.id,
+                session_id,
+                old_token,
+                0,
+                hash_token(&format!("expiry-rotated-{index}")),
+                now + 120_000,
+                now + 1_000,
+            );
+            barrier.wait().await;
+            store.rotate_session_token(&rotation).await
+        }));
+    }
+    let mut winners = 0_usize;
+    let mut conflicts = 0_usize;
+    let mut unexpected = Vec::new();
+    for handle in handles {
+        match handle.await.expect("join contender") {
+            Ok(rotated) => {
+                winners += 1;
+                assert_eq!(rotated.rotation_seq, 1);
+            }
+            Err(DomainError::SessionRotationConflict) => conflicts += 1,
+            Err(error) => unexpected.push(error.to_string()),
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected rotation errors: {unexpected:?}"
+    );
+    assert_eq!(winners, 1, "exactly one concurrent rotation may win");
+    assert_eq!(conflicts, contenders - 1);
+    let final_session = store
+        .get_active_session(workspace.id, app.id, session.id)
+        .await
+        .expect("get session")
+        .expect("session exists");
+    assert_eq!(final_session.rotation_seq, 1);
+
+    // A kicked session can never be resurrected to `online`.
+    let kicked = store
+        .update_session_state(workspace.id, app.id, session.id, SessionState::Kicked)
+        .await
+        .expect("kick session");
+    assert_eq!(kicked.state, SessionState::Kicked);
+    let resurrect = store
+        .update_session_state(workspace.id, app.id, session.id, SessionState::Online)
+        .await
+        .expect_err("kicked session must not return online");
+    assert!(matches!(
+        resurrect,
+        DomainError::InvalidStatusTransition { .. }
+    ));
+
+    store.close().await.expect("close store");
+}
+
+// ---------------------------------------------------------------------------
+// 12. Optional cross-database contract test (PostgreSQL / MySQL)
+// ---------------------------------------------------------------------------
+
+/// Runs the same contract against real PostgreSQL/MySQL servers when
+/// `LIZEN_TEST_POSTGRES_URL` / `LIZEN_TEST_MYSQL_URL` are set. Without those
+/// environment variables the test is a no-op, so the default SQLite-only
+/// acceptance run stays self-contained.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_external_database_backends_when_configured() {
+    for variable in ["LIZEN_TEST_POSTGRES_URL", "LIZEN_TEST_MYSQL_URL"] {
+        let Ok(url) = std::env::var(variable) else {
+            continue;
+        };
+        run_external_backend_contract(variable, &url).await;
+    }
+}
+
+async fn run_external_backend_contract(label: &str, url: &str) {
+    const GRANT_SEC: i64 = 7 * 24 * 60 * 60;
+    let grant_ms = GRANT_SEC * 1_000;
+
+    let store = Arc::new(
+        SeaOrmStore::connect_and_migrate(url, test_key_ring())
+            .await
+            .unwrap_or_else(|error| panic!("{label}: first migrate failed: {error}")),
+    );
+    let second = SeaOrmStore::connect_and_migrate(url, test_key_ring())
+        .await
+        .unwrap_or_else(|error| panic!("{label}: second migrate failed: {error}"));
+    second
+        .close()
+        .await
+        .unwrap_or_else(|error| panic!("{label}: close second store failed: {error}"));
+
+    // Migration replay after losing the ledger must not fail on duplicate
+    // index names (MySQL lacks CREATE INDEX IF NOT EXISTS).
+    store
+        .database()
+        .execute_unprepared("DELETE FROM seaql_migrations")
+        .await
+        .unwrap_or_else(|error| panic!("{label}: clear ledger failed: {error}"));
+    store.run_migrations().await.unwrap_or_else(|error| {
+        panic!("{label}: migration replay after ledger loss failed: {error}")
+    });
+
+    let suffix = Uuid::now_v7().simple().to_string();
+
+    // Case-sensitive slug uniqueness and lookup must match SQLite semantics.
+    let slug_upper = format!("CaseSlug{suffix}");
+    let slug_lower = format!("caseslug{suffix}");
+    let workspace = Workspace::new(slug_upper.clone(), "External Upper", PlanTier::Free);
+    let lower_workspace = Workspace::new(slug_lower.clone(), "External Lower", PlanTier::Free);
+    store
+        .create_workspace(&workspace)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create upper-case slug failed: {error}"));
+    store
+        .create_workspace(&lower_workspace)
+        .await
+        .unwrap_or_else(|error| {
+            panic!("{label}: lower-case slug must not collide with upper-case slug: {error}")
+        });
+    assert!(store
+        .get_workspace_by_slug(&slug_upper)
+        .await
+        .expect("lookup upper slug")
+        .is_some());
+
+    // Policy update with both a Fuzzy mode and an explicit threshold must
+    // emit a single column assignment (PostgreSQL rejects duplicates).
+    let app = store
+        .create_application(&NewApplication::new(
+            workspace.id,
+            "External Policy App",
+            format!("policy-app-{suffix}"),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create application failed: {error}"));
+    let policy = ApplicationPolicyUpdate {
+        hwid_match_mode: Some(HwidMatchMode::Fuzzy { threshold_pct: 75 }),
+        hwid_fuzzy_threshold: Some(80),
+        ..ApplicationPolicyUpdate::default()
+    };
+    let updated = store
+        .update_application_policy(workspace.id, app.id, &policy)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: fuzzy policy update failed: {error}"));
+    assert_eq!(
+        updated.hwid_fuzzy_threshold, 80,
+        "{label}: explicit threshold wins"
+    );
+    assert_eq!(
+        updated.hwid_match_mode,
+        HwidMatchMode::Fuzzy { threshold_pct: 80 },
+        "{label}: stored mode must use the effective threshold"
+    );
+
+    // Blacklist target comparison must be byte/case-sensitive.
+    let target = format!("CaseTarget{suffix}");
+    store
+        .add_blacklist_entry(&NewBlacklistEntry::new(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::HwidFactor,
+            target.clone(),
+        ))
+        .await
+        .unwrap_or_else(|error| panic!("{label}: add blacklist entry failed: {error}"));
+    let lower_target = target.to_ascii_lowercase();
+    assert!(
+        store
+            .find_blacklist_match(
+                workspace.id,
+                Some(app.id),
+                BlacklistTargetType::HwidFactor,
+                &lower_target,
+                lizen_domain::now_ms(),
+            )
+            .await
+            .expect("match lower target")
+            .is_none(),
+        "{label}: blacklist matching must be case-sensitive"
+    );
+
+    // 16 distinct cards concurrently stacked onto one entitlement must all be
+    // counted exactly once (row lock / serialized update, no lost updates).
+    let initial_key = issue_duration_key(
+        &store,
+        workspace.id,
+        app.id,
+        &format!("LZN-EXT-INIT-{suffix}"),
+        GRANT_SEC,
+    )
+    .await;
+    let base_now = lizen_domain::now_ms();
+    let initial = store
+        .redeem_license_key_atomic(&RedeemLicenseKeyRequest {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            license_key_id: initial_key.id,
+            existing_subject_id: None,
+            existing_entitlement_id: None,
+            now_ms: base_now,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{label}: initial redeem failed: {error}"));
+    let base_expiry = initial.entitlement.expires_at_ms.expect("initial expiry");
+
+    let contenders = 16_usize;
+    let batch_id = Uuid::now_v7();
+    let mut keys = Vec::new();
+    for index in 0..contenders {
+        let mut new_key = NewLicenseKey::new(
+            workspace.id,
+            app.id,
+            hash_license_key(app.id, &format!("LZN-EXT-{suffix}-{index}")),
+            format!("LZN-EXT-{index:02}"),
+            batch_id,
+            EntitlementKind::Duration,
+        );
+        new_key.grant_duration_sec = GRANT_SEC;
+        "pro_duration".clone_into(&mut new_key.plan_code);
+        keys.push(new_key);
+    }
+    let created = store
+        .create_license_keys_batch(&keys)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create stacking keys failed: {error}"));
+
+    let barrier = Arc::new(Barrier::new(contenders));
+    let mut handles = Vec::with_capacity(contenders);
+    for (index, key) in created.iter().enumerate() {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let key_id = key.id;
+        let subject_id = initial.subject.id;
+        let entitlement_id = initial.entitlement.id;
+        handles.push(tokio::spawn(async move {
+            let request = RedeemLicenseKeyRequest {
+                workspace_id: workspace.id,
+                app_id: app.id,
+                license_key_id: key_id,
+                existing_subject_id: Some(subject_id),
+                existing_entitlement_id: Some(entitlement_id),
+                now_ms: base_now + 5_000 + i64::try_from(index).expect("small index"),
+            };
+            barrier.wait().await;
+            store.redeem_license_key_atomic(&request).await
+        }));
+    }
+    let mut successes = 0_usize;
+    let mut failures = Vec::new();
+    for handle in handles {
+        match handle.await.expect("join contender") {
+            Ok(_) => successes += 1,
+            Err(error) => failures.push(error.to_string()),
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{label}: concurrent stacking failures: {failures:?}"
+    );
+    assert_eq!(
+        successes, contenders,
+        "{label}: all card redemptions succeed"
+    );
+    let entitlement = store
+        .get_entitlement(workspace.id, app.id, initial.entitlement.id)
+        .await
+        .expect("get entitlement")
+        .expect("entitlement exists");
+    assert_eq!(
+        entitlement.expires_at_ms,
+        Some(base_expiry + grant_ms * i64::try_from(contenders).expect("small contenders")),
+        "{label}: concurrent stacking must not lose any grant"
+    );
+
+    store
+        .close()
+        .await
+        .unwrap_or_else(|error| panic!("{label}: close store failed: {error}"));
 }

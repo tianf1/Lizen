@@ -59,6 +59,13 @@ pub enum DomainError {
     #[error("session token rotation conflict")]
     SessionRotationConflict,
 
+    /// A conditional/locked update found the target row changed or missing.
+    #[error("concurrent modification of {entity}")]
+    ConcurrentModification {
+        /// Logical entity name.
+        entity: &'static str,
+    },
+
     /// An administrative status transition is not allowed.
     #[error("invalid status transition for {entity}: {from} -> {to}")]
     InvalidStatusTransition {

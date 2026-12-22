@@ -20,7 +20,7 @@ pub const fn auth_mode_to_db(mode: AuthMode) -> &'static str {
 #[must_use]
 pub fn auth_mode_from_db(value: &str) -> Option<AuthMode> {
     match value {
-        "license_key" => Some(AuthMode::LicenseKey),
+        "license_key" | "key_only" => Some(AuthMode::LicenseKey),
         "account" => Some(AuthMode::Account),
         "hybrid" => Some(AuthMode::Hybrid),
         "offline_lease" => Some(AuthMode::OfflineLease),
@@ -65,7 +65,7 @@ pub const fn entitlement_kind_to_db(kind: EntitlementKind) -> &'static str {
 pub fn entitlement_kind_from_db(value: &str) -> Option<EntitlementKind> {
     match value {
         "duration" => Some(EntitlementKind::Duration),
-        "permanent" => Some(EntitlementKind::Permanent),
+        "permanent" | "lifetime" => Some(EntitlementKind::Permanent),
         "usage_count" | "quota_count" => Some(EntitlementKind::UsageCount),
         "subscription" => Some(EntitlementKind::Subscription),
         _ => None,

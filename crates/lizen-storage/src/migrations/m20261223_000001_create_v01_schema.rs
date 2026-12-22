@@ -9,6 +9,8 @@
 #![allow(elided_lifetimes_in_paths)]
 
 use sea_orm_migration::prelude::*;
+use sea_orm_migration::sea_orm::sea_query::Value;
+use sea_orm_migration::sea_orm::DbBackend;
 
 #[derive(DeriveMigrationName)]
 pub(super) struct Migration;
@@ -17,133 +19,161 @@ pub(super) struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        manager.create_table(table_workspaces()).await?;
-        manager.create_table(table_admin_users()).await?;
-        manager.create_table(table_applications()).await?;
-        manager.create_table(table_subjects()).await?;
-        manager.create_table(table_entitlements()).await?;
-        manager.create_table(table_license_keys()).await?;
-        manager.create_table(table_device_bindings()).await?;
-        manager.create_table(table_active_sessions()).await?;
-        manager.create_table(table_blacklist_entries()).await?;
-        manager.create_table(table_audit_logs()).await?;
+        let backend = manager.get_database_backend();
+        manager.create_table(table_workspaces(backend)).await?;
+        manager.create_table(table_admin_users(backend)).await?;
+        manager.create_table(table_applications(backend)).await?;
+        manager.create_table(table_subjects(backend)).await?;
+        manager.create_table(table_entitlements(backend)).await?;
+        manager.create_table(table_license_keys(backend)).await?;
+        manager.create_table(table_device_bindings(backend)).await?;
+        manager.create_table(table_active_sessions(backend)).await?;
+        manager
+            .create_table(table_blacklist_entries(backend))
+            .await?;
+        manager.create_table(table_audit_logs(backend)).await?;
 
-        for index in vec![
-            // workspaces
-            unique_index("idx_workspaces_slug", "workspaces", &["slug"]),
-            // admin_users
-            unique_index("idx_admin_users_email", "admin_users", &["email"]),
-            plain_index(
-                "idx_admin_users_workspace",
+        // Index creation is guarded by a catalog lookup instead of relying on
+        // `CREATE INDEX IF NOT EXISTS`, which MySQL does not support. This
+        // keeps migration replay safe after a partially failed MySQL DDL run.
+        let index_specs: [(&str, &str, &[&str], bool); 23] = [
+            ("workspaces", "idx_workspaces_slug", &["slug"], true),
+            ("admin_users", "idx_admin_users_email", &["email"], true),
+            (
                 "admin_users",
+                "idx_admin_users_workspace",
                 &["workspace_id"],
+                false,
             ),
-            // applications
-            unique_index(
-                "idx_applications_workspace_slug",
+            (
                 "applications",
+                "idx_applications_workspace_slug",
                 &["workspace_id", "slug"],
+                true,
             ),
-            // subjects
-            unique_index(
+            (
+                "subjects",
                 "idx_subjects_app_username",
-                "subjects",
                 &["app_id", "username"],
+                true,
             ),
-            plain_index(
-                "idx_subjects_workspace_app",
+            (
                 "subjects",
+                "idx_subjects_workspace_app",
                 &["workspace_id", "app_id"],
+                false,
             ),
-            // entitlements
-            plain_index(
+            (
+                "entitlements",
                 "idx_entitlements_app_subject",
-                "entitlements",
                 &["app_id", "subject_id"],
+                false,
             ),
-            plain_index(
+            (
+                "entitlements",
                 "idx_entitlements_app_status_expires",
-                "entitlements",
                 &["app_id", "status", "expires_at_ms"],
+                false,
             ),
-            plain_index(
-                "idx_entitlements_workspace_app",
+            (
                 "entitlements",
+                "idx_entitlements_workspace_app",
                 &["workspace_id", "app_id"],
+                false,
             ),
-            // license_keys
-            unique_index("idx_license_keys_key_hash", "license_keys", &["key_hash"]),
-            plain_index(
+            (
+                "license_keys",
+                "idx_license_keys_key_hash",
+                &["key_hash"],
+                true,
+            ),
+            (
+                "license_keys",
                 "idx_license_keys_app_batch",
-                "license_keys",
                 &["app_id", "batch_id"],
+                false,
             ),
-            plain_index(
+            (
+                "license_keys",
                 "idx_license_keys_app_status",
-                "license_keys",
                 &["app_id", "status"],
+                false,
             ),
-            plain_index(
+            (
+                "license_keys",
                 "idx_license_keys_agent_status",
-                "license_keys",
                 &["agent_id", "status"],
+                false,
             ),
-            plain_index(
-                "idx_license_keys_workspace_app",
+            (
                 "license_keys",
+                "idx_license_keys_workspace_app",
                 &["workspace_id", "app_id"],
+                false,
             ),
-            // device_bindings
-            plain_index(
+            (
+                "device_bindings",
                 "idx_device_bindings_entitlement_status",
-                "device_bindings",
                 &["entitlement_id", "status"],
+                false,
             ),
-            plain_index(
-                "idx_device_bindings_workspace_app",
+            (
                 "device_bindings",
+                "idx_device_bindings_workspace_app",
                 &["workspace_id", "app_id"],
+                false,
             ),
-            // active_sessions
-            plain_index(
+            (
+                "active_sessions",
                 "idx_active_sessions_app_state",
-                "active_sessions",
                 &["app_id", "state"],
+                false,
             ),
-            plain_index(
+            (
+                "active_sessions",
                 "idx_active_sessions_entitlement_state",
-                "active_sessions",
                 &["entitlement_id", "state"],
+                false,
             ),
-            plain_index(
-                "idx_active_sessions_workspace_app",
+            (
                 "active_sessions",
+                "idx_active_sessions_workspace_app",
                 &["workspace_id", "app_id"],
+                false,
             ),
-            // blacklist_entries
-            plain_index(
+            (
+                "blacklist_entries",
                 "idx_blacklist_workspace_target",
-                "blacklist_entries",
                 &["workspace_id", "target_type", "target_value"],
+                false,
             ),
-            plain_index(
-                "idx_blacklist_app_target",
+            (
                 "blacklist_entries",
+                "idx_blacklist_app_target",
                 &["app_id", "target_type", "target_value"],
+                false,
             ),
-            // audit_logs
-            plain_index(
+            (
+                "audit_logs",
                 "idx_audit_logs_workspace_created",
-                "audit_logs",
                 &["workspace_id", "created_at_ms"],
+                false,
             ),
-            plain_index(
-                "idx_audit_logs_app_created",
+            (
                 "audit_logs",
+                "idx_audit_logs_app_created",
                 &["app_id", "created_at_ms"],
+                false,
             ),
-        ] {
-            manager.create_index(index).await?;
+        ];
+
+        for (table, name, columns, unique) in index_specs {
+            if manager.has_index(table, name).await? {
+                continue;
+            }
+            manager
+                .create_index(build_index(name, table, columns, unique))
+                .await?;
         }
 
         Ok(())
@@ -197,30 +227,17 @@ fn timestamp_ms(name: &'static str) -> ColumnDef {
     c
 }
 
-fn plain_index(
+fn build_index(
     name: &'static str,
     table: &'static str,
     cols: &[&'static str],
+    unique: bool,
 ) -> IndexCreateStatement {
     let mut index = Index::create();
     index.name(name).table(Alias::new(table)).if_not_exists();
-    for column in cols {
-        index.col(Alias::new(*column));
+    if unique {
+        index.unique();
     }
-    index.clone()
-}
-
-fn unique_index(
-    name: &'static str,
-    table: &'static str,
-    cols: &[&'static str],
-) -> IndexCreateStatement {
-    let mut index = Index::create();
-    index
-        .name(name)
-        .table(Alias::new(table))
-        .if_not_exists()
-        .unique();
     for column in cols {
         index.col(Alias::new(*column));
     }
@@ -242,8 +259,8 @@ fn fk(
         .to_owned()
 }
 
-fn table_workspaces() -> TableCreateStatement {
-    Table::create()
+fn table_workspaces(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("workspaces"))
         .if_not_exists()
         .col(pk_id())
@@ -253,11 +270,12 @@ fn table_workspaces() -> TableCreateStatement {
         .col(col("quota_json").text().not_null())
         .col(col("status").string_len(32).not_null())
         .col(timestamp_ms("created_at_ms").not_null())
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_admin_users() -> TableCreateStatement {
-    Table::create()
+fn table_admin_users(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("admin_users"))
         .if_not_exists()
         .col(pk_id())
@@ -276,11 +294,12 @@ fn table_admin_users() -> TableCreateStatement {
             "workspaces",
             ForeignKeyAction::Cascade,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_applications() -> TableCreateStatement {
-    Table::create()
+fn table_applications(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("applications"))
         .if_not_exists()
         .col(pk_id())
@@ -290,9 +309,19 @@ fn table_applications() -> TableCreateStatement {
         .col(col("status").string_len(32).not_null())
         .col(col("auth_mode").string_len(32).not_null())
         .col(col("heartbeat_mode").string_len(32).not_null())
-        .col(col("heartbeat_interval_sec").integer().not_null())
+        .col(
+            col("heartbeat_interval_sec")
+                .integer()
+                .not_null()
+                .default(Value::Int(Some(45))),
+        )
         .col(col("hwid_match_mode").string_len(16).not_null())
-        .col(col("hwid_fuzzy_threshold").small_integer().not_null())
+        .col(
+            col("hwid_fuzzy_threshold")
+                .small_integer()
+                .not_null()
+                .default(Value::Int(Some(70))),
+        )
         .col(col("concurrency_policy").string_len(32).not_null())
         .col(col("unbind_max_count").integer().not_null())
         .col(col("unbind_deduct_sec").big_integer().not_null())
@@ -314,11 +343,12 @@ fn table_applications() -> TableCreateStatement {
             "workspaces",
             ForeignKeyAction::Cascade,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_subjects() -> TableCreateStatement {
-    Table::create()
+fn table_subjects(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("subjects"))
         .if_not_exists()
         .col(pk_id())
@@ -346,11 +376,12 @@ fn table_subjects() -> TableCreateStatement {
             "applications",
             ForeignKeyAction::Cascade,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_entitlements() -> TableCreateStatement {
-    Table::create()
+fn table_entitlements(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("entitlements"))
         .if_not_exists()
         .col(pk_id())
@@ -361,9 +392,24 @@ fn table_entitlements() -> TableCreateStatement {
         .col(col("kind").string_len(32).not_null())
         .col(timestamp_ms("expires_at_ms").null())
         .col(col("remaining_uses").big_integer().not_null())
-        .col(col("max_devices").integer().not_null())
-        .col(col("max_concurrent").integer().not_null())
-        .col(col("unbind_used_count").integer().not_null())
+        .col(
+            col("max_devices")
+                .integer()
+                .not_null()
+                .default(Value::Int(Some(1))),
+        )
+        .col(
+            col("max_concurrent")
+                .integer()
+                .not_null()
+                .default(Value::Int(Some(1))),
+        )
+        .col(
+            col("unbind_used_count")
+                .integer()
+                .not_null()
+                .default(Value::Int(Some(0))),
+        )
         .col(col("status").string_len(32).not_null())
         .col(col("custom_meta_json").text().null())
         .col(timestamp_ms("created_at_ms").not_null())
@@ -389,11 +435,12 @@ fn table_entitlements() -> TableCreateStatement {
             "subjects",
             ForeignKeyAction::Cascade,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_license_keys() -> TableCreateStatement {
-    Table::create()
+fn table_license_keys(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("license_keys"))
         .if_not_exists()
         .col(pk_id())
@@ -434,11 +481,12 @@ fn table_license_keys() -> TableCreateStatement {
             "subjects",
             ForeignKeyAction::SetNull,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_device_bindings() -> TableCreateStatement {
-    Table::create()
+fn table_device_bindings(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("device_bindings"))
         .if_not_exists()
         .col(pk_id())
@@ -472,11 +520,12 @@ fn table_device_bindings() -> TableCreateStatement {
             "entitlements",
             ForeignKeyAction::Cascade,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_active_sessions() -> TableCreateStatement {
-    Table::create()
+fn table_active_sessions(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("active_sessions"))
         .if_not_exists()
         .col(pk_id())
@@ -521,11 +570,12 @@ fn table_active_sessions() -> TableCreateStatement {
             "device_bindings",
             ForeignKeyAction::Cascade,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_blacklist_entries() -> TableCreateStatement {
-    Table::create()
+fn table_blacklist_entries(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("blacklist_entries"))
         .if_not_exists()
         .col(pk_id())
@@ -543,11 +593,12 @@ fn table_blacklist_entries() -> TableCreateStatement {
             "workspaces",
             ForeignKeyAction::Cascade,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
 }
 
-fn table_audit_logs() -> TableCreateStatement {
-    Table::create()
+fn table_audit_logs(backend: DbBackend) -> TableCreateStatement {
+    let table = Table::create()
         .table(Alias::new("audit_logs"))
         .if_not_exists()
         .col(pk_id())
@@ -567,5 +618,16 @@ fn table_audit_logs() -> TableCreateStatement {
             "workspaces",
             ForeignKeyAction::Cascade,
         ))
-        .to_owned()
+        .to_owned();
+    finish_table(table, backend)
+}
+
+fn finish_table(mut table: TableCreateStatement, backend: DbBackend) -> TableCreateStatement {
+    if backend == DbBackend::MySql {
+        // Explicit binary collation keeps unique constraints and equality
+        // comparisons case-sensitive on MySQL, matching SQLite and PostgreSQL
+        // (MySQL 8 defaults to a case-insensitive utf8mb4 collation).
+        table.character_set("utf8mb4").collate("utf8mb4_bin");
+    }
+    table
 }

@@ -6,6 +6,7 @@ use lizen_domain::{
     now_ms, ActiveSession, DeviceBinding, DeviceStatus, DomainError, DomainResult,
     NewActiveSession, NewDeviceBinding, SessionRepo, SessionState, SessionTokenRotation,
 };
+use lizen_proto::ct_eq_str;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use uuid::Uuid;
@@ -21,9 +22,35 @@ use crate::entities::entitlements::{Column as EntitlementColumn, Entity as Entit
 use super::convert::{active_session_from_model, device_binding_from_model};
 use super::{storage_err, SeaOrmStore};
 
+/// Allowed session state transitions. A kicked or expired session can never be
+/// resurrected back to `online` through this repository.
+fn session_state_transition_allowed(from: SessionState, to: SessionState) -> bool {
+    if from == to {
+        return true;
+    }
+    matches!(
+        (from, to),
+        (
+            SessionState::Online,
+            SessionState::Kicked | SessionState::Expired
+        )
+    )
+}
+
 #[async_trait]
 impl SessionRepo for SeaOrmStore {
     async fn create_device_binding(&self, new: &NewDeviceBinding) -> DomainResult<DeviceBinding> {
+        let entitlement = Entitlements::find_by_id(new.entitlement_id.to_string())
+            .filter(EntitlementColumn::WorkspaceId.eq(new.workspace_id.to_string()))
+            .filter(EntitlementColumn::AppId.eq(new.app_id.to_string()))
+            .one(self.database())
+            .await
+            .map_err(storage_err)?;
+        if entitlement.is_none() {
+            return Err(DomainError::NotFound {
+                entity: "entitlement",
+            });
+        }
         let timestamp = now_ms();
         let factor_hashes_json = serde_json::to_string(&new.factor_hashes).map_err(storage_err)?;
         let binding = DeviceBinding {
@@ -93,20 +120,26 @@ impl SessionRepo for SeaOrmStore {
                 entity: "device_binding",
             })?;
         let mut binding = device_binding_from_model(current)?;
-        Devices::update_many()
+        let updated_at = now_ms();
+        let updated = Devices::update_many()
             .col_expr(
                 DeviceColumn::Status,
                 Expr::value(status.as_str().to_owned()),
             )
-            .col_expr(DeviceColumn::LastSeenAtMs, Expr::value(now_ms()))
+            .col_expr(DeviceColumn::LastSeenAtMs, Expr::value(updated_at))
             .filter(DeviceColumn::Id.eq(device_id.to_string()))
             .filter(DeviceColumn::WorkspaceId.eq(workspace_id.to_string()))
             .filter(DeviceColumn::AppId.eq(app_id.to_string()))
             .exec(self.database())
             .await
             .map_err(storage_err)?;
+        if updated.rows_affected != 1 {
+            return Err(DomainError::NotFound {
+                entity: "device_binding",
+            });
+        }
         binding.status = status;
-        binding.last_seen_at_ms = now_ms();
+        binding.last_seen_at_ms = updated_at;
         Ok(binding)
     }
 
@@ -152,6 +185,36 @@ impl SessionRepo for SeaOrmStore {
             ));
         }
         let timestamp = now_ms();
+        if new.expires_at_ms <= timestamp {
+            return Err(DomainError::InvalidInput(
+                "session expires_at_ms must be in the future".to_owned(),
+            ));
+        }
+        let entitlement = Entitlements::find_by_id(new.entitlement_id.to_string())
+            .filter(EntitlementColumn::WorkspaceId.eq(new.workspace_id.to_string()))
+            .filter(EntitlementColumn::AppId.eq(new.app_id.to_string()))
+            .one(self.database())
+            .await
+            .map_err(storage_err)?;
+        if entitlement.is_none() {
+            return Err(DomainError::NotFound {
+                entity: "entitlement",
+            });
+        }
+        let device = Devices::find_by_id(new.device_id.to_string())
+            .filter(DeviceColumn::WorkspaceId.eq(new.workspace_id.to_string()))
+            .filter(DeviceColumn::AppId.eq(new.app_id.to_string()))
+            .one(self.database())
+            .await
+            .map_err(storage_err)?
+            .ok_or(DomainError::NotFound {
+                entity: "device_binding",
+            })?;
+        if device.entitlement_id != new.entitlement_id.to_string() {
+            return Err(DomainError::InvalidInput(
+                "device binding does not belong to entitlement".to_owned(),
+            ));
+        }
         let session = ActiveSession {
             id: Uuid::now_v7(),
             workspace_id: new.workspace_id,
@@ -219,9 +282,14 @@ impl SessionRepo for SeaOrmStore {
                 "new token_hash must not be empty".to_owned(),
             ));
         }
-        if rotation.new_token_hash == rotation.expected_token_hash {
+        if ct_eq_str(&rotation.new_token_hash, &rotation.expected_token_hash) {
             return Err(DomainError::InvalidInput(
                 "rotated token hash must differ from the previous hash".to_owned(),
+            ));
+        }
+        if rotation.new_expires_at_ms <= rotation.now_ms {
+            return Err(DomainError::InvalidInput(
+                "new session expiry must be after rotation time".to_owned(),
             ));
         }
         let next_seq = expected_rotation_seq
@@ -251,6 +319,7 @@ impl SessionRepo for SeaOrmStore {
             .filter(SessionColumn::TokenHash.eq(rotation.expected_token_hash.clone()))
             .filter(SessionColumn::RotationSeq.eq(expected_rotation_seq))
             .filter(SessionColumn::State.eq(SessionState::Online.as_str()))
+            .filter(SessionColumn::ExpiresAtMs.gt(rotation.now_ms))
             .exec(self.database())
             .await
             .map_err(storage_err)?;
@@ -272,15 +341,17 @@ impl SessionRepo for SeaOrmStore {
             };
         }
 
+        // Read back only the exact generation written by this rotation; a
+        // concurrent later rotation must not leak its token hash to this caller.
         let row = Sessions::find_by_id(session_id.to_string())
             .filter(SessionColumn::WorkspaceId.eq(workspace_id.to_string()))
             .filter(SessionColumn::AppId.eq(app_id.to_string()))
+            .filter(SessionColumn::TokenHash.eq(rotation.new_token_hash.clone()))
+            .filter(SessionColumn::RotationSeq.eq(next_seq))
             .one(self.database())
             .await
             .map_err(storage_err)?
-            .ok_or(DomainError::NotFound {
-                entity: "active_session",
-            })?;
+            .ok_or(DomainError::SessionRotationConflict)?;
         active_session_from_model(row)
     }
 
@@ -301,14 +372,38 @@ impl SessionRepo for SeaOrmStore {
                 entity: "active_session",
             })?;
         let mut session = active_session_from_model(current)?;
-        Sessions::update_many()
+        if !session_state_transition_allowed(session.state, state) {
+            return Err(DomainError::InvalidStatusTransition {
+                entity: "active_session",
+                from: session.state.as_str(),
+                to: state.as_str(),
+            });
+        }
+        let updated = Sessions::update_many()
             .col_expr(SessionColumn::State, Expr::value(state.as_str().to_owned()))
             .filter(SessionColumn::Id.eq(session_id.to_string()))
             .filter(SessionColumn::WorkspaceId.eq(workspace_id.to_string()))
             .filter(SessionColumn::AppId.eq(app_id.to_string()))
+            .filter(SessionColumn::State.eq(session.state.as_str()))
             .exec(self.database())
             .await
             .map_err(storage_err)?;
+        if updated.rows_affected != 1 {
+            let latest = self
+                .get_active_session(workspace_id, app_id, session_id)
+                .await?
+                .ok_or(DomainError::NotFound {
+                    entity: "active_session",
+                })?;
+            if latest.state != state {
+                return Err(DomainError::InvalidStatusTransition {
+                    entity: "active_session",
+                    from: latest.state.as_str(),
+                    to: state.as_str(),
+                });
+            }
+            return Ok(latest);
+        }
         session.state = state;
         Ok(session)
     }
@@ -322,6 +417,7 @@ impl SessionRepo for SeaOrmStore {
             .filter(SessionColumn::WorkspaceId.eq(workspace_id.to_string()))
             .filter(SessionColumn::AppId.eq(app_id.to_string()))
             .filter(SessionColumn::State.eq(SessionState::Online.as_str()))
+            .filter(SessionColumn::ExpiresAtMs.gt(now_ms()))
             .order_by_asc(SessionColumn::Id)
             .all(self.database())
             .await

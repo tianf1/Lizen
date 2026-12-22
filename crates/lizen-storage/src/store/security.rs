@@ -10,6 +10,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
+use crate::entities::applications::{Column as ApplicationColumn, Entity as Applications};
 use crate::entities::audit_logs::{
     ActiveModel as AuditActiveModel, Column as AuditColumn, Entity as AuditLogs,
 };
@@ -20,6 +21,24 @@ use crate::entities::blacklist_entries::{
 use super::convert::{audit_log_from_model, blacklist_from_model};
 use super::{map_unique_violation, storage_err, SeaOrmStore};
 
+async fn ensure_application_in_workspace(
+    store: &SeaOrmStore,
+    workspace_id: Uuid,
+    app_id: Uuid,
+) -> DomainResult<()> {
+    let application = Applications::find_by_id(app_id.to_string())
+        .filter(ApplicationColumn::WorkspaceId.eq(workspace_id.to_string()))
+        .one(store.database())
+        .await
+        .map_err(storage_err)?;
+    if application.is_none() {
+        return Err(DomainError::NotFound {
+            entity: "application",
+        });
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl SecurityRepo for SeaOrmStore {
     async fn add_blacklist_entry(&self, new: &NewBlacklistEntry) -> DomainResult<BlacklistEntry> {
@@ -27,6 +46,9 @@ impl SecurityRepo for SeaOrmStore {
             return Err(DomainError::InvalidInput(
                 "blacklist target_value must not be empty".to_owned(),
             ));
+        }
+        if let Some(app_id) = new.app_id {
+            ensure_application_in_workspace(self, new.workspace_id, app_id).await?;
         }
         let entry = BlacklistEntry {
             id: Uuid::now_v7(),
@@ -129,6 +151,9 @@ impl SecurityRepo for SeaOrmStore {
     }
 
     async fn append_audit_log(&self, entry: &AuditLog) -> DomainResult<AuditLog> {
+        if let Some(app_id) = entry.app_id {
+            ensure_application_in_workspace(self, entry.workspace_id, app_id).await?;
+        }
         let active = AuditActiveModel {
             id: Set(entry.id.to_string()),
             workspace_id: Set(entry.workspace_id.to_string()),

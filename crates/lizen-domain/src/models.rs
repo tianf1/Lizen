@@ -82,7 +82,10 @@ pub struct AdminUser {
 
 /// Input for creating an administrator; the plaintext `TOTP` secret is sealed by
 /// the repository before it reaches the database.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` is implemented manually so the plaintext `totp_secret` is never
+/// rendered in logs or error messages.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewAdminUser {
     /// Owning workspace; `None` for platform super-admins.
     pub workspace_id: Option<Uuid>,
@@ -98,6 +101,23 @@ pub struct NewAdminUser {
     pub passkey_creds_json: Option<String>,
     /// Lifecycle status.
     pub status: RecordStatus,
+}
+
+impl std::fmt::Debug for NewAdminUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAdminUser")
+            .field("workspace_id", &self.workspace_id)
+            .field("email", &self.email)
+            .field("password_hash", &"[REDACTED]")
+            .field("role", &self.role)
+            .field(
+                "totp_secret",
+                &self.totp_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("passkey_creds_json", &self.passkey_creds_json)
+            .field("status", &self.status)
+            .finish()
+    }
 }
 
 impl NewAdminUser {

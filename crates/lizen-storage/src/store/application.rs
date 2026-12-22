@@ -27,6 +27,29 @@ fn kex_context(app_id: &str) -> VaultContext<'_> {
     VaultContext::new("applications", app_id, "kex_priv_key_enc")
 }
 
+/// Computes the single authoritative fuzzy threshold persisted in
+/// `applications.hwid_fuzzy_threshold` and validates both the embedded and the
+/// explicit threshold so an invalid value can never bypass validation.
+fn effective_hwid_threshold(mode: HwidMatchMode, explicit: i16) -> DomainResult<i16> {
+    if !(1..=100).contains(&explicit) {
+        return Err(DomainError::InvalidInput(
+            "hwid_fuzzy_threshold must be within 1..=100".to_owned(),
+        ));
+    }
+    match mode {
+        HwidMatchMode::Strict => Ok(explicit),
+        HwidMatchMode::Fuzzy { threshold_pct } => {
+            let embedded = i16::from(threshold_pct);
+            if !(1..=100).contains(&embedded) {
+                return Err(DomainError::InvalidInput(
+                    "hwid_match_mode fuzzy threshold_pct must be within 1..=100".to_owned(),
+                ));
+            }
+            Ok(embedded)
+        }
+    }
+}
+
 #[async_trait]
 impl ApplicationRepo for SeaOrmStore {
     async fn create_application(&self, new: &NewApplication) -> DomainResult<Application> {
@@ -58,7 +81,8 @@ impl ApplicationRepo for SeaOrmStore {
         let kex_pub_key = kex_keypair.public_key().to_base64url();
 
         let timestamp = now_ms();
-        let hwid_fuzzy_threshold = new.hwid_fuzzy_threshold;
+        let hwid_fuzzy_threshold =
+            effective_hwid_threshold(new.hwid_match_mode, new.hwid_fuzzy_threshold)?;
 
         let active = ActiveModel {
             id: Set(app_id_str),
@@ -204,7 +228,27 @@ impl ApplicationRepo for SeaOrmStore {
                 ));
             }
         }
-        if let Some(threshold) = update.hwid_fuzzy_threshold {
+
+        // Resolve a single effective threshold update up front. Only one
+        // `hwid_fuzzy_threshold = ?` assignment is ever emitted (PostgreSQL
+        // rejects duplicate assignments to the same column in one UPDATE).
+        let mut hwid_mode_col: Option<&'static str> = None;
+        let mut hwid_threshold_update: Option<i16> = update.hwid_fuzzy_threshold;
+        if let Some(mode) = update.hwid_match_mode {
+            hwid_mode_col = Some(hwid_match_mode_to_db(mode));
+            if let HwidMatchMode::Fuzzy { threshold_pct } = mode {
+                let embedded = i16::from(threshold_pct);
+                if !(1..=100).contains(&embedded) {
+                    return Err(DomainError::InvalidInput(
+                        "hwid_match_mode fuzzy threshold_pct must be within 1..=100".to_owned(),
+                    ));
+                }
+                if hwid_threshold_update.is_none() {
+                    hwid_threshold_update = Some(embedded);
+                }
+            }
+        }
+        if let Some(threshold) = hwid_threshold_update {
             if !(1..=100).contains(&threshold) {
                 return Err(DomainError::InvalidInput(
                     "hwid_fuzzy_threshold must be within 1..=100".to_owned(),
@@ -228,19 +272,10 @@ impl ApplicationRepo for SeaOrmStore {
         if let Some(interval) = update.heartbeat_interval_sec {
             statement = statement.col_expr(Column::HeartbeatIntervalSec, Expr::value(interval));
         }
-        if let Some(mode) = update.hwid_match_mode {
-            statement = statement.col_expr(
-                Column::HwidMatchMode,
-                Expr::value(hwid_match_mode_to_db(mode).to_owned()),
-            );
-            if let HwidMatchMode::Fuzzy { threshold_pct } = mode {
-                statement = statement.col_expr(
-                    Column::HwidFuzzyThreshold,
-                    Expr::value(i16::from(threshold_pct)),
-                );
-            }
+        if let Some(mode) = hwid_mode_col {
+            statement = statement.col_expr(Column::HwidMatchMode, Expr::value(mode.to_owned()));
         }
-        if let Some(threshold) = update.hwid_fuzzy_threshold {
+        if let Some(threshold) = hwid_threshold_update {
             statement = statement.col_expr(Column::HwidFuzzyThreshold, Expr::value(threshold));
         }
         if let Some(policy) = update.concurrency_policy {
