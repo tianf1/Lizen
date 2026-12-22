@@ -44,8 +44,8 @@
 |---|---|---|---|---|
 | `T01` | 工程底座 & Cargo Workspace | `main` | ✅ 已完成 | — |
 | `T02` | `lizen-proto` Wire v1 密码学与离线租约 | `main` | ✅ 已完成 | — |
-| [T03](./T03-lizen-storage.md) | `lizen-domain` 端口契约 + `lizen-storage` 三库与内存 StateStore | `feat/t03-storage` | 🟡 待执行 | — |
-| `T04` | `lizen-domain` 核心业务服务（激活/登录/换绑/心跳/踢人/黑名单/审计） | `feat/t04-domain` | ⬜ 待规划 | — |
+| [T03](./T03-lizen-storage.md) | `lizen-domain` 端口契约 + `lizen-storage` 三库与内存 StateStore | `main` (`3c6d0b2`) | ✅ 已验收合并 | — |
+| [T04](./T04-lizen-domain.md) | `lizen-domain` 核心业务服务（激活/登录/换绑/心跳/强制2FA/Wire网关） | `feat/t04-domain` | 🟡 待执行 | — |
 | `T05` | `lizen-server` CLI + Wire v1 `/v1/rpc` `/v1/ws` + Admin REST API | `feat/t05-server` | ⬜ 待规划 | **→ 触发 UI 接入审查点（`web/` 接真接口）** |
 | `T06` | `web/` 接入真实 Admin API（严格沿用 `satnaing/shadcn-admin`） | `feat/t06-web-wire` | ⬜ 待批准 | 需用户批准后执行 |
 | `T07` | `lizen-sdk-core` C ABI + 跨平台 HWID + `cbindgen` | `feat/t07-sdk-core` | ⬜ 待规划 | — |
