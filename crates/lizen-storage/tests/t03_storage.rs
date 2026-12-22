@@ -1,0 +1,1589 @@
+//! T03 integration tests: migrations, envelope encryption, atomic license
+//! redemption, workspace isolation, session rotation, in-memory state store,
+//! blacklist, and append-only audit logs.
+
+#![allow(clippy::wildcard_imports)]
+#![allow(clippy::too_many_lines)]
+#![allow(clippy::expect_used)]
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::panic)]
+#![allow(clippy::items_after_statements)]
+#![allow(clippy::match_same_arms)]
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use lizen_domain::*;
+use lizen_proto::{
+    compute_factor_digest, decode_base64url, encode_base64url, hash_license_key, hash_token,
+    open_request, seal_request, AppKexPublicKey, AppSignPublicKey, MasterKey, MasterKeyRing,
+};
+use lizen_storage::entities::{admin_users, applications};
+use lizen_storage::{InMemoryStateStore, SeaOrmStore};
+use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
+use tokio::sync::Barrier;
+use uuid::Uuid;
+
+// ---------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------
+
+struct TempDb {
+    path: PathBuf,
+}
+
+impl TempDb {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "lizen-t03-{name}-{}-{}.sqlite",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        Self { path }
+    }
+
+    fn url(&self) -> String {
+        format!("sqlite://{}?mode=rwc", self.path.display())
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+        }
+    }
+}
+
+fn test_key_ring() -> Arc<MasterKeyRing> {
+    let key = MasterKey::generate("k1").expect("generate master key");
+    Arc::new(MasterKeyRing::new(key))
+}
+
+async fn setup(name: &str) -> (TempDb, SeaOrmStore) {
+    let db = TempDb::new(name);
+    let store = SeaOrmStore::connect_and_migrate(&db.url(), test_key_ring())
+        .await
+        .expect("connect and migrate");
+    (db, store)
+}
+
+async fn seed_workspace(store: &SeaOrmStore, slug: &str) -> Workspace {
+    let workspace = Workspace::new(slug, format!("Workspace {slug}"), PlanTier::Free);
+    store
+        .create_workspace(&workspace)
+        .await
+        .expect("create workspace")
+}
+
+async fn seed_app(store: &SeaOrmStore, workspace: &Workspace, slug: &str) -> Application {
+    let new_app = NewApplication::new(workspace.id, format!("App {slug}"), slug);
+    store
+        .create_application(&new_app)
+        .await
+        .expect("create app")
+}
+
+async fn seed_workspace_app(
+    store: &SeaOrmStore,
+    workspace_slug: &str,
+    app_slug: &str,
+) -> (Workspace, Application) {
+    let workspace = seed_workspace(store, workspace_slug).await;
+    let app = seed_app(store, &workspace, app_slug).await;
+    (workspace, app)
+}
+
+async fn issue_duration_key(
+    store: &SeaOrmStore,
+    workspace_id: Uuid,
+    app_id: Uuid,
+    plaintext: &str,
+    duration_sec: i64,
+) -> LicenseKey {
+    let batch_id = Uuid::now_v7();
+    let key_hash = hash_license_key(app_id, plaintext);
+    let mut new_key = NewLicenseKey::new(
+        workspace_id,
+        app_id,
+        key_hash,
+        "LZN-TEST-...",
+        batch_id,
+        EntitlementKind::Duration,
+    );
+    new_key.grant_duration_sec = duration_sec;
+    "pro_duration".clone_into(&mut new_key.plan_code);
+    let mut created = store
+        .create_license_keys_batch(&[new_key])
+        .await
+        .expect("create license batch");
+    created.remove(0)
+}
+
+fn sample_factors() -> HwidFactors {
+    let mut factors = BTreeMap::new();
+    factors.insert(
+        "board_uuid".to_owned(),
+        compute_factor_digest(Uuid::nil(), "board_uuid", "BOARD-1"),
+    );
+    factors.insert(
+        "disk_serial".to_owned(),
+        compute_factor_digest(Uuid::nil(), "disk_serial", "DISK-1"),
+    );
+    factors
+}
+
+// ---------------------------------------------------------------------------
+// 1. Migrations are idempotent and SQLite runs in WAL mode
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_migrations_idempotent_and_sqlite_wal() {
+    let db = TempDb::new("migrations");
+    let url = db.url();
+
+    let first = SeaOrmStore::connect_and_migrate(&url, test_key_ring())
+        .await
+        .expect("first connect_and_migrate");
+    first.close().await.expect("close first store");
+
+    let store = SeaOrmStore::connect_and_migrate(&url, test_key_ring())
+        .await
+        .expect("second connect_and_migrate must be idempotent");
+
+    let journal_row = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA journal_mode".to_owned(),
+        ))
+        .await
+        .expect("query journal_mode")
+        .expect("journal_mode row");
+    let journal_mode: String = journal_row
+        .try_get_by_index(0)
+        .expect("decode journal_mode");
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+    let fk_row = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_keys".to_owned(),
+        ))
+        .await
+        .expect("query foreign_keys")
+        .expect("foreign_keys row");
+    let foreign_keys: i64 = fk_row.try_get_by_index(0).expect("decode foreign_keys");
+    assert_eq!(foreign_keys, 1);
+
+    // All ten core tables exist.
+    for table in [
+        "workspaces",
+        "admin_users",
+        "applications",
+        "subjects",
+        "entitlements",
+        "license_keys",
+        "device_bindings",
+        "active_sessions",
+        "blacklist_entries",
+        "audit_logs",
+    ] {
+        let row = store
+            .database()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{table}'"
+                ),
+            ))
+            .await
+            .expect("query sqlite_master")
+            .expect("count row");
+        let count: i64 = row.try_get_by_index(0).expect("decode count");
+        assert_eq!(count, 1, "table {table} must exist");
+    }
+
+    // Unique and composite indexes are present.
+    for index in [
+        "idx_workspaces_slug",
+        "idx_admin_users_email",
+        "idx_applications_workspace_slug",
+        "idx_subjects_app_username",
+        "idx_entitlements_app_subject",
+        "idx_entitlements_app_status_expires",
+        "idx_license_keys_key_hash",
+        "idx_license_keys_app_batch",
+        "idx_license_keys_app_status",
+        "idx_license_keys_agent_status",
+        "idx_device_bindings_entitlement_status",
+        "idx_active_sessions_app_state",
+        "idx_active_sessions_entitlement_state",
+        "idx_audit_logs_workspace_created",
+    ] {
+        let row = store
+            .database()
+            .query_one(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                format!(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = '{index}'"
+                ),
+            ))
+            .await
+            .expect("query sqlite_master indexes")
+            .expect("index count row");
+        let count: i64 = row.try_get_by_index(0).expect("decode count");
+        assert_eq!(count, 1, "index {index} must exist");
+    }
+
+    store.close().await.expect("close store");
+}
+
+#[tokio::test]
+async fn test_sqlite_memory_mode_connects_without_wal_error() {
+    // `:memory:` databases cannot use WAL; initialization must still succeed
+    // (SQLite reports "memory" instead of erroring) and enforce foreign keys.
+    let store = SeaOrmStore::connect_and_migrate("sqlite::memory:", test_key_ring())
+        .await
+        .expect("in-memory SQLite must connect and migrate");
+    let row = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA journal_mode".to_owned(),
+        ))
+        .await
+        .expect("query journal_mode")
+        .expect("journal_mode row");
+    let journal_mode: String = row.try_get_by_index(0).expect("decode journal_mode");
+    assert_eq!(journal_mode.to_ascii_lowercase(), "memory");
+    let fk_row = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "PRAGMA foreign_keys".to_owned(),
+        ))
+        .await
+        .expect("query foreign_keys")
+        .expect("foreign_keys row");
+    let foreign_keys: i64 = fk_row.try_get_by_index(0).expect("decode foreign_keys");
+    assert_eq!(foreign_keys, 1);
+    let workspace = seed_workspace(&store, "ws-memory").await;
+    assert!(store
+        .get_workspace(workspace.id)
+        .await
+        .expect("get workspace")
+        .is_some());
+}
+
+// ---------------------------------------------------------------------------
+// 2. Application private keys are envelope encrypted at rest
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_application_keys_envelope_encrypted_at_rest() {
+    let (_db, store) = setup("envelope").await;
+    let workspace = seed_workspace(&store, "ws-envelope").await;
+    let app = seed_app(&store, &workspace, "app-envelope").await;
+
+    // Raw database columns, bypassing the repository conversion layer.
+    let raw_row = applications::Entity::find_by_id(app.id.to_string())
+        .one(store.database())
+        .await
+        .expect("raw application query")
+        .expect("application row");
+    let sign_enc = raw_row.sign_priv_key_enc.clone();
+    let kex_enc = raw_row.kex_priv_key_enc.clone();
+
+    assert!(
+        sign_enc.starts_with("v1:k1:"),
+        "sign key must be vault ciphertext"
+    );
+    assert!(
+        kex_enc.starts_with("v1:k1:"),
+        "kex key must be vault ciphertext"
+    );
+    assert_ne!(sign_enc, kex_enc);
+
+    let (sign_keypair, kex_keypair) = store
+        .load_app_keypairs(app.id)
+        .await
+        .expect("load decrypted keypairs");
+    assert_eq!(sign_keypair.public_key().to_base64url(), app.sign_pub_key);
+    assert_eq!(kex_keypair.public_key().to_base64url(), app.kex_pub_key);
+
+    // Neither the Base64URL secret nor the raw secret bytes appear anywhere in
+    // the stored ciphertext payload.
+    let sign_secret = sign_keypair.to_secret_bytes();
+    let kex_secret = kex_keypair.to_secret_bytes();
+    for (column, enc, secret) in [
+        ("sign_priv_key_enc", &sign_enc, &sign_secret[..]),
+        ("kex_priv_key_enc", &kex_enc, &kex_secret[..]),
+    ] {
+        assert!(
+            !enc.contains(&encode_base64url(secret)),
+            "{column} leaked b64 secret"
+        );
+        let payload = enc.splitn(3, ':').nth(2).expect("vault payload segment");
+        let decoded = decode_base64url(payload).expect("decode vault payload");
+        assert!(
+            !decoded.windows(secret.len()).any(|window| window == secret),
+            "{column} leaked raw secret bytes"
+        );
+    }
+    assert_eq!(format!("{sign_keypair:?}"), "AppSignKeypair([REDACTED])");
+    assert_eq!(format!("{kex_keypair:?}"), "AppKexKeypair([REDACTED])");
+
+    // Full wire-protocol round trip using the decrypted server keypairs.
+    let sign_pub = AppSignPublicKey::from_base64url(&app.sign_pub_key).expect("sign public key");
+    let kex_pub = AppKexPublicKey::from_base64url(&app.kex_pub_key).expect("kex public key");
+    let timestamp = 1_800_000_000_i64;
+    let request_plaintext = br#"{"op":"activate","payload":{"license_key":"LZN-TEST"}}"#;
+    let (request_envelope, client_session) =
+        seal_request(app.id, &kex_pub, sign_pub, timestamp, request_plaintext)
+            .expect("client seal_request");
+    let opened =
+        open_request(&request_envelope, &kex_keypair, timestamp).expect("server open_request");
+    assert_eq!(opened.app_id, app.id);
+    assert_eq!(opened.payload, request_plaintext);
+
+    let response_plaintext = br#"{"ok":true,"commands":["ok"]}"#;
+    let response_envelope = opened
+        .seal_response(&sign_keypair, timestamp, response_plaintext)
+        .expect("server seal_response");
+    let opened_response = client_session
+        .open_response(&response_envelope)
+        .expect("client open_response");
+    assert_eq!(opened_response, response_plaintext);
+
+    // TOTP secrets follow the same vault-at-rest rule for admin users.
+    let mut new_admin = NewAdminUser::new("owner@example.com", "argon2id-hash", AdminRole::Owner);
+    new_admin.workspace_id = Some(workspace.id);
+    new_admin.totp_secret = Some("JBSWY3DPEHPK3PXP".to_owned());
+    let admin = store.create_admin(&new_admin).await.expect("create admin");
+    let admin_row = admin_users::Entity::find_by_id(admin.id.to_string())
+        .one(store.database())
+        .await
+        .expect("raw admin query")
+        .expect("admin row");
+    let totp_enc = admin_row.totp_secret_enc.expect("sealed TOTP column");
+    assert!(totp_enc.starts_with("v1:k1:"));
+    assert!(!totp_enc.contains("JBSWY3DPEHPK3PXP"));
+    assert_eq!(
+        store
+            .load_admin_totp_secret(admin.id)
+            .await
+            .expect("load totp"),
+        Some("JBSWY3DPEHPK3PXP".to_owned())
+    );
+
+    store
+        .update_admin_totp_secret(admin.id, Some("NEWTOTPSECRET234"))
+        .await
+        .expect("rotate totp");
+    assert_eq!(
+        store
+            .load_admin_totp_secret(admin.id)
+            .await
+            .expect("load rotated totp"),
+        Some("NEWTOTPSECRET234".to_owned())
+    );
+
+    // Wrong vault context or cross-row substitution must fail decryption.
+    let ring = test_key_ring();
+    let wrong_id = Uuid::nil().to_string();
+    let wrong_ctx = lizen_proto::VaultContext::new("applications", &wrong_id, "sign_priv_key_enc");
+    assert!(lizen_proto::vault_open(&ring, &wrong_ctx, &sign_enc).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 3. Concurrent redemption prevents double spend (core security red line)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_license_key_concurrent_redemption_prevents_double_spend() {
+    let (_db, store) = setup("double-spend").await;
+    let store = Arc::new(store);
+    let (workspace, app) = seed_workspace_app(&store, "ws-spend", "app-spend").await;
+
+    const GRANT_SEC: i64 = 30 * 24 * 60 * 60;
+    let grant_ms = GRANT_SEC * 1_000;
+    let key = issue_duration_key(&store, workspace.id, app.id, "LZN-30DAY-CARD", GRANT_SEC).await;
+    assert_eq!(key.status, LicenseKeyStatus::Unused);
+
+    let base_now = lizen_domain::now_ms();
+    let contenders = 50_usize;
+    let barrier = Arc::new(Barrier::new(contenders));
+    let mut handles = Vec::with_capacity(contenders);
+
+    for index in 0..contenders {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            let request = RedeemLicenseKeyRequest {
+                workspace_id: workspace.id,
+                app_id: app.id,
+                license_key_id: key.id,
+                existing_subject_id: None,
+                existing_entitlement_id: None,
+                now_ms: base_now + i64::try_from(index % 2).expect("small index"),
+            };
+            barrier.wait().await;
+            (
+                request.now_ms,
+                store.redeem_license_key_atomic(&request).await,
+            )
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut already_redeemed = 0_usize;
+    let mut unexpected_errors = Vec::new();
+    for handle in handles {
+        let (requested_at, result) = handle.await.expect("join contender");
+        match result {
+            Ok(result) => winners.push((requested_at, result)),
+            Err(DomainError::LicenseKeyAlreadyRedeemed) => already_redeemed += 1,
+            Err(DomainError::LicenseKeyNotRedeemable { .. }) => already_redeemed += 1,
+            Err(other) => unexpected_errors.push(other.to_string()),
+        }
+    }
+
+    assert!(
+        unexpected_errors.is_empty(),
+        "unexpected redemption errors: {unexpected_errors:?}"
+    );
+    assert_eq!(
+        winners.len(),
+        1,
+        "exactly one contender must redeem the key"
+    );
+    assert_eq!(already_redeemed, contenders - 1, "all 49 others must fail");
+    let (winner_requested_at, winner) = &winners[0];
+
+    // Final database state: key redeemed exactly once, bound to the winner.
+    let stored_key = store
+        .get_license_key(workspace.id, app.id, key.id)
+        .await
+        .expect("get key")
+        .expect("key exists");
+    assert_eq!(stored_key.status, LicenseKeyStatus::Redeemed);
+    assert_eq!(stored_key.redeemed_by_subject_id, Some(winner.subject.id));
+    assert_eq!(stored_key.redeemed_at_ms, Some(*winner_requested_at));
+
+    // Exactly one entitlement was created for the winning anonymous subject.
+    let entitlements = store
+        .list_entitlements_by_subject(workspace.id, app.id, winner.subject.id)
+        .await
+        .expect("list entitlements");
+    assert_eq!(entitlements.len(), 1);
+    assert_eq!(entitlements[0].id, winner.entitlement.id);
+    assert_eq!(entitlements[0].kind, EntitlementKind::Duration);
+    assert_eq!(entitlements[0].status, EntitlementStatus::Active);
+    let expires_at = entitlements[0].expires_at_ms.expect("duration expiry");
+    assert_eq!(expires_at, *winner_requested_at + grant_ms);
+
+    let count_row = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "SELECT COUNT(*) FROM entitlements WHERE workspace_id = '{}' AND app_id = '{}'",
+                workspace.id, app.id
+            ),
+        ))
+        .await
+        .expect("count entitlements")
+        .expect("count row");
+    let entitlement_count: i64 = count_row.try_get_by_index(0).expect("decode count");
+    assert_eq!(
+        entitlement_count, 1,
+        "entitlement must be created only once"
+    );
+
+    // Account-recharge mode stacks onto the existing entitlement exactly once.
+    let second_key =
+        issue_duration_key(&store, workspace.id, app.id, "LZN-30DAY-RENEW", GRANT_SEC).await;
+    let renew_at = base_now + 5_000;
+    let renew_request = RedeemLicenseKeyRequest {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        license_key_id: second_key.id,
+        existing_subject_id: Some(winner.subject.id),
+        existing_entitlement_id: Some(winner.entitlement.id),
+        now_ms: renew_at,
+    };
+    let renewed = store
+        .redeem_license_key_atomic(&renew_request)
+        .await
+        .expect("stack renewal onto existing entitlement");
+    assert_eq!(renewed.entitlement.id, winner.entitlement.id);
+    assert_eq!(
+        renewed.entitlement.expires_at_ms,
+        Some(expires_at + grant_ms)
+    );
+    assert_eq!(renewed.subject.id, winner.subject.id);
+
+    // Replaying the first key through the stacking path must not extend again.
+    let replay_request = RedeemLicenseKeyRequest {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        license_key_id: key.id,
+        existing_subject_id: Some(winner.subject.id),
+        existing_entitlement_id: Some(winner.entitlement.id),
+        now_ms: renew_at + 1_000,
+    };
+    let replay_err = store
+        .redeem_license_key_atomic(&replay_request)
+        .await
+        .expect_err("already redeemed key must fail");
+    assert!(matches!(replay_err, DomainError::LicenseKeyAlreadyRedeemed));
+    let after_replay = store
+        .get_entitlement(workspace.id, app.id, winner.entitlement.id)
+        .await
+        .expect("get entitlement")
+        .expect("entitlement exists");
+    assert_eq!(after_replay.expires_at_ms, Some(expires_at + grant_ms));
+
+    // Usage-count stacking.
+    let mut uses_key = NewLicenseKey::new(
+        workspace.id,
+        app.id,
+        hash_license_key(app.id, "LZN-USES-100"),
+        "LZN-USES-...",
+        Uuid::now_v7(),
+        EntitlementKind::UsageCount,
+    );
+    uses_key.grant_uses = 100;
+    let uses_key = store
+        .create_license_keys_batch(&[uses_key])
+        .await
+        .expect("create usage key")
+        .remove(0);
+    let uses_result = store
+        .redeem_license_key_atomic(&RedeemLicenseKeyRequest::new(
+            workspace.id,
+            app.id,
+            uses_key.id,
+        ))
+        .await
+        .expect("redeem usage key");
+    assert_eq!(uses_result.entitlement.remaining_uses, 100);
+    assert_eq!(uses_result.entitlement.expires_at_ms, None);
+
+    store.close().await.expect("close store");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Workspace isolation is enforced on every scoped query and mutation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_workspace_isolation_enforced() {
+    let (_db, store) = setup("isolation").await;
+    let (workspace_a, app_a) = seed_workspace_app(&store, "ws-iso-a", "app-iso-a").await;
+    let (workspace_b, app_b) = seed_workspace_app(&store, "ws-iso-b", "app-iso-b").await;
+
+    let key_a = issue_duration_key(&store, workspace_a.id, app_a.id, "LZN-ISO-A", 3_600).await;
+    let key_b = issue_duration_key(&store, workspace_b.id, app_b.id, "LZN-ISO-B", 3_600).await;
+
+    // Application lookups are tenant-scoped.
+    assert!(store
+        .find_application(workspace_a.id, app_b.id)
+        .await
+        .expect("find app cross")
+        .is_none());
+    assert!(store
+        .find_application_by_slug(workspace_a.id, "app-iso-b")
+        .await
+        .expect("find slug cross")
+        .is_none());
+    assert!(store
+        .find_application(workspace_b.id, app_b.id)
+        .await
+        .expect("find own app")
+        .is_some());
+
+    // License key listings never reveal another workspace's keys.
+    assert!(store
+        .list_license_keys(workspace_a.id, app_b.id, &LicenseKeyQuery::default())
+        .await
+        .expect("list cross")
+        .is_empty());
+    let list_a = store
+        .list_license_keys(workspace_a.id, app_a.id, &LicenseKeyQuery::default())
+        .await
+        .expect("list own");
+    assert_eq!(list_a.len(), 1);
+    assert_eq!(list_a[0].id, key_a.id);
+    assert!(store
+        .get_license_key(workspace_a.id, app_b.id, key_b.id)
+        .await
+        .expect("get key cross")
+        .is_none());
+    assert!(store
+        .get_license_key(workspace_a.id, app_a.id, key_b.id)
+        .await
+        .expect("get key mismatched app")
+        .is_none());
+
+    // Cross-workspace freeze/revoke must fail and leave the key untouched.
+    let freeze_err = store
+        .update_license_key_status(workspace_a.id, app_b.id, key_b.id, LicenseKeyStatus::Frozen)
+        .await
+        .expect_err("cross-workspace freeze must fail");
+    assert!(matches!(freeze_err, DomainError::NotFound { .. }));
+    let revoke_err = store
+        .update_license_key_status(
+            workspace_a.id,
+            app_a.id,
+            key_b.id,
+            LicenseKeyStatus::Revoked,
+        )
+        .await
+        .expect_err("cross-workspace revoke must fail");
+    assert!(matches!(revoke_err, DomainError::NotFound { .. }));
+    let untouched = store
+        .get_license_key(workspace_b.id, app_b.id, key_b.id)
+        .await
+        .expect("get key b")
+        .expect("key b exists");
+    assert_eq!(untouched.status, LicenseKeyStatus::Unused);
+
+    // Cross-workspace redemption must fail for every mismatched scope tuple.
+    for (ws, app) in [
+        (workspace_a.id, app_b.id),
+        (workspace_a.id, app_a.id),
+        (workspace_b.id, app_a.id),
+    ] {
+        let request = RedeemLicenseKeyRequest::new(ws, app, key_b.id);
+        let err = store
+            .redeem_license_key_atomic(&request)
+            .await
+            .expect_err("cross-workspace redeem must fail");
+        assert!(
+            matches!(err, DomainError::NotFound { .. }),
+            "expected NotFound, got {err:?}"
+        );
+    }
+    let still_unused = store
+        .get_license_key(workspace_b.id, app_b.id, key_b.id)
+        .await
+        .expect("get key b")
+        .expect("key b exists");
+    assert_eq!(still_unused.status, LicenseKeyStatus::Unused);
+    assert!(store
+        .list_license_keys(workspace_b.id, app_b.id, &LicenseKeyQuery::default())
+        .await
+        .expect("list b")
+        .iter()
+        .all(|key| key.redeemed_by_subject_id.is_none()));
+
+    // Cross-workspace batch issuance with a mismatched app fails up front.
+    let mismatched = NewLicenseKey::new(
+        workspace_a.id,
+        app_b.id,
+        hash_license_key(app_b.id, "LZN-MISMATCH"),
+        "LZN-MISM-...",
+        Uuid::now_v7(),
+        EntitlementKind::Duration,
+    );
+    let batch_err = store
+        .create_license_keys_batch(&[mismatched])
+        .await
+        .expect_err("mismatched workspace/app batch must fail");
+    assert!(matches!(batch_err, DomainError::NotFound { .. }));
+    assert!(store
+        .list_license_keys(workspace_b.id, app_b.id, &LicenseKeyQuery::default())
+        .await
+        .expect("list b")
+        .iter()
+        .all(|key| key.key_hash != hash_license_key(app_b.id, "LZN-MISMATCH")));
+
+    // Only workspace B can redeem its own key successfully.
+    let redeemed = store
+        .redeem_license_key_atomic(&RedeemLicenseKeyRequest::new(
+            workspace_b.id,
+            app_b.id,
+            key_b.id,
+        ))
+        .await
+        .expect("owner workspace redeems own key");
+    assert_eq!(redeemed.entitlement.workspace_id, workspace_b.id);
+    assert_eq!(redeemed.entitlement.app_id, app_b.id);
+    assert!(store
+        .list_license_keys(workspace_a.id, app_a.id, &LicenseKeyQuery::default())
+        .await
+        .expect("list a")
+        .iter()
+        .all(|key| key.id != key_b.id));
+
+    store.close().await.expect("close store");
+}
+
+// ---------------------------------------------------------------------------
+// 5. Session token rotation and forced kick
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_session_token_rotation_and_kick() {
+    let (_db, store) = setup("sessions").await;
+    let (workspace, app) = seed_workspace_app(&store, "ws-session", "app-session").await;
+    let key = issue_duration_key(&store, workspace.id, app.id, "LZN-SESSION", 7_200).await;
+    let redeemed = store
+        .redeem_license_key_atomic(&RedeemLicenseKeyRequest::new(workspace.id, app.id, key.id))
+        .await
+        .expect("redeem key");
+    let entitlement = redeemed.entitlement;
+    let now = lizen_domain::now_ms();
+
+    // Device binding.
+    let binding = store
+        .create_device_binding(&NewDeviceBinding::new(
+            workspace.id,
+            app.id,
+            entitlement.id,
+            sample_factors(),
+        ))
+        .await
+        .expect("create device binding");
+    assert_eq!(binding.status, DeviceStatus::Active);
+    let active_devices = store
+        .list_active_devices(workspace.id, app.id, entitlement.id)
+        .await
+        .expect("list active devices");
+    assert_eq!(active_devices.len(), 1);
+    assert_eq!(active_devices[0].id, binding.id);
+    assert_eq!(active_devices[0].factor_hashes, sample_factors());
+
+    // Unbind counter increments atomically.
+    assert_eq!(
+        store
+            .increment_unbind_count(workspace.id, app.id, entitlement.id)
+            .await
+            .expect("increment unbind"),
+        1
+    );
+    assert_eq!(
+        store
+            .increment_unbind_count(workspace.id, app.id, entitlement.id)
+            .await
+            .expect("increment unbind"),
+        2
+    );
+    let entitlement_after = store
+        .get_entitlement(workspace.id, app.id, entitlement.id)
+        .await
+        .expect("get entitlement")
+        .expect("entitlement exists");
+    assert_eq!(entitlement_after.unbind_used_count, 2);
+
+    // Active session starts at rotation_seq 0 with an online state.
+    let token_0 = hash_token("session-token-0");
+    let token_1 = hash_token("session-token-1");
+    let token_2 = hash_token("session-token-2");
+    let token_evil = hash_token("session-token-evil");
+    let session = store
+        .create_active_session(&NewActiveSession::new(
+            workspace.id,
+            app.id,
+            entitlement.id,
+            binding.id,
+            TransportMode::HttpHeartbeat,
+            token_0.clone(),
+            now + 3_600_000,
+        ))
+        .await
+        .expect("create session");
+    assert_eq!(session.rotation_seq, 0);
+    assert_eq!(session.state, SessionState::Online);
+
+    // Rotation #1 succeeds and strictly increments rotation_seq.
+    let rotated_1 = store
+        .rotate_session_token(&SessionTokenRotation::new(
+            workspace.id,
+            app.id,
+            session.id,
+            &token_0,
+            0,
+            &token_1,
+            now + 7_200_000,
+            now + 1_000,
+        ))
+        .await
+        .expect("first rotation");
+    assert_eq!(rotated_1.rotation_seq, 1);
+    assert_eq!(rotated_1.token_hash, token_1);
+    assert_eq!(rotated_1.expires_at_ms, now + 7_200_000);
+    assert_eq!(rotated_1.last_heartbeat_at_ms, now + 1_000);
+
+    // Old token or old sequence numbers are rejected.
+    let stale_token = store
+        .rotate_session_token(&SessionTokenRotation::new(
+            workspace.id,
+            app.id,
+            session.id,
+            &token_0,
+            0,
+            &token_evil,
+            now + 8_000_000,
+            now + 2_000,
+        ))
+        .await
+        .expect_err("old token must be rejected");
+    assert!(matches!(stale_token, DomainError::SessionRotationConflict));
+
+    let stale_seq = store
+        .rotate_session_token(&SessionTokenRotation::new(
+            workspace.id,
+            app.id,
+            session.id,
+            &token_1,
+            0,
+            &token_evil,
+            now + 8_000_000,
+            now + 2_000,
+        ))
+        .await
+        .expect_err("stale sequence must be rejected");
+    assert!(matches!(stale_seq, DomainError::SessionRotationConflict));
+
+    let wrong_token = store
+        .rotate_session_token(&SessionTokenRotation::new(
+            workspace.id,
+            app.id,
+            session.id,
+            &token_evil,
+            1,
+            &token_0,
+            now + 8_000_000,
+            now + 2_000,
+        ))
+        .await
+        .expect_err("unknown token must be rejected");
+    assert!(matches!(wrong_token, DomainError::SessionRotationConflict));
+
+    // The rejected attempts did not alter the session.
+    let after_rejections = store
+        .get_active_session(workspace.id, app.id, session.id)
+        .await
+        .expect("get session")
+        .expect("session exists");
+    assert_eq!(after_rejections.rotation_seq, 1);
+    assert_eq!(after_rejections.token_hash, token_1);
+
+    // Rotation #2 with the current token + seq succeeds.
+    let rotated_2 = store
+        .rotate_session_token(&SessionTokenRotation::new(
+            workspace.id,
+            app.id,
+            session.id,
+            &token_1,
+            1,
+            &token_2,
+            now + 9_000_000,
+            now + 3_000,
+        ))
+        .await
+        .expect("second rotation");
+    assert_eq!(rotated_2.rotation_seq, 2);
+    assert_eq!(rotated_2.token_hash, token_2);
+
+    // Forced kick (admin action): state changes and the session leaves the
+    // active list; further rotation is rejected.
+    let kicked = store
+        .update_session_state(workspace.id, app.id, session.id, SessionState::Kicked)
+        .await
+        .expect("kick session");
+    assert_eq!(kicked.state, SessionState::Kicked);
+    let rotate_after_kick = store
+        .rotate_session_token(&SessionTokenRotation::new(
+            workspace.id,
+            app.id,
+            session.id,
+            &token_2,
+            2,
+            &token_evil,
+            now + 10_000_000,
+            now + 4_000,
+        ))
+        .await
+        .expect_err("kicked session cannot rotate");
+    assert!(matches!(
+        rotate_after_kick,
+        DomainError::SessionRotationConflict
+    ));
+    assert!(store
+        .list_active_sessions(workspace.id, app.id)
+        .await
+        .expect("list active sessions")
+        .is_empty());
+
+    // Device unbind removes it from the active device list.
+    let unbound = store
+        .update_device_status(workspace.id, app.id, binding.id, DeviceStatus::Unbound)
+        .await
+        .expect("unbind device");
+    assert_eq!(unbound.status, DeviceStatus::Unbound);
+    assert!(store
+        .list_active_devices(workspace.id, app.id, entitlement.id)
+        .await
+        .expect("list active devices")
+        .is_empty());
+
+    store.close().await.expect("close store");
+}
+
+// ---------------------------------------------------------------------------
+// 6. In-memory nonce anti-replay is atomic under 50-way concurrency
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_in_memory_state_store_concurrent_nonce_replay() {
+    let store = Arc::new(InMemoryStateStore::new());
+    let app_id = Uuid::now_v7();
+    let nonce = [0x42_u8; 16];
+    let contenders = 50_usize;
+    let barrier = Arc::new(Barrier::new(contenders));
+    let ttl = Duration::from_secs(5);
+
+    let mut handles = Vec::with_capacity(contenders);
+    for _ in 0..contenders {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            store.check_and_record_nonce(app_id, &nonce, ttl).await
+        }));
+    }
+
+    let mut accepted = 0_usize;
+    let mut rejected = 0_usize;
+    for handle in handles {
+        let accepted_first = handle
+            .await
+            .expect("join contender")
+            .expect("nonce check succeeds");
+        if accepted_first {
+            accepted += 1;
+        } else {
+            rejected += 1;
+        }
+    }
+    assert_eq!(accepted, 1, "strictly one contender may record the nonce");
+    assert_eq!(rejected, contenders - 1, "the other 49 must be replays");
+
+    // Later replay with the same (app_id, nonce) is still rejected.
+    assert!(!store
+        .check_and_record_nonce(app_id, &nonce, ttl)
+        .await
+        .expect("later replay check"));
+
+    // The same nonce bytes under a different app_id are independent.
+    let other_app = Uuid::now_v7();
+    assert!(store
+        .check_and_record_nonce(other_app, &nonce, ttl)
+        .await
+        .expect("different app nonce"));
+
+    // A different nonce for the same app is independent.
+    let other_nonce = [0x24_u8; 16];
+    assert!(store
+        .check_and_record_nonce(app_id, &other_nonce, ttl)
+        .await
+        .expect("different nonce for same app"));
+
+    // TTL expiry releases the nonce again.
+    let expiring_nonce = [0x99_u8; 16];
+    let short_ttl = Duration::from_millis(80);
+    assert!(store
+        .check_and_record_nonce(app_id, &expiring_nonce, short_ttl)
+        .await
+        .expect("first short-ttl nonce"));
+    assert!(!store
+        .check_and_record_nonce(app_id, &expiring_nonce, short_ttl)
+        .await
+        .expect("immediate replay of short-ttl nonce"));
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert!(store
+        .check_and_record_nonce(app_id, &expiring_nonce, short_ttl)
+        .await
+        .expect("expired nonce may be recorded again"));
+    assert!(!store
+        .check_and_record_nonce(app_id, &expiring_nonce, short_ttl)
+        .await
+        .expect("replay after re-record is rejected"));
+}
+
+// ---------------------------------------------------------------------------
+// 7. In-memory rate limiting and per-app pub/sub kick isolation
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_in_memory_state_store_rate_limit_and_pubsub_kick() {
+    let store = InMemoryStateStore::new();
+
+    // Rate limiting: exactly `max_requests` requests pass, then denials.
+    let bucket = "login:203.0.113.10";
+    let window = Duration::from_secs(60);
+    let first = store
+        .check_rate_limit(bucket, 3, window)
+        .await
+        .expect("rate limit 1");
+    assert!(first.allowed);
+    assert_eq!(first.remaining, 2);
+    assert!(first.reset_after_ms > 0 && first.reset_after_ms <= 60_000);
+
+    let second = store
+        .check_rate_limit(bucket, 3, window)
+        .await
+        .expect("rate limit 2");
+    assert!(second.allowed);
+    assert_eq!(second.remaining, 1);
+
+    let third = store
+        .check_rate_limit(bucket, 3, window)
+        .await
+        .expect("rate limit 3");
+    assert!(third.allowed);
+    assert_eq!(third.remaining, 0);
+
+    for _ in 0..3 {
+        let denied = store
+            .check_rate_limit(bucket, 3, window)
+            .await
+            .expect("rate limit denied");
+        assert!(!denied.allowed);
+        assert_eq!(denied.remaining, 0);
+        assert!(denied.reset_after_ms > 0);
+    }
+
+    // Independent buckets do not share quota.
+    let other_bucket = store
+        .check_rate_limit("login:203.0.113.11", 1, window)
+        .await
+        .expect("other bucket");
+    assert!(other_bucket.allowed);
+    assert_eq!(other_bucket.remaining, 0);
+
+    // Window rolls over automatically.
+    let short_bucket = "short-window";
+    let short_window = Duration::from_millis(70);
+    assert!(
+        store
+            .check_rate_limit(short_bucket, 1, short_window)
+            .await
+            .expect("short window first")
+            .allowed
+    );
+    assert!(
+        !store
+            .check_rate_limit(short_bucket, 1, short_window)
+            .await
+            .expect("short window second")
+            .allowed
+    );
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    assert!(
+        store
+            .check_rate_limit(short_bucket, 1, short_window)
+            .await
+            .expect("short window reset")
+            .allowed
+    );
+
+    // Online session cache with app isolation and TTL eviction.
+    let app_a = Uuid::now_v7();
+    let app_b = Uuid::now_v7();
+    let session_id = Uuid::now_v7();
+    let snapshot = OnlineSessionSnapshot::new(
+        app_a,
+        session_id,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        lizen_domain::now_ms() + 60_000,
+    );
+    store
+        .upsert_online_session(snapshot.clone(), Duration::from_secs(30))
+        .await
+        .expect("upsert session");
+    assert_eq!(
+        store
+            .get_online_session(app_a, session_id)
+            .await
+            .expect("get session"),
+        Some(snapshot.clone())
+    );
+    assert!(store
+        .get_online_session(app_b, session_id)
+        .await
+        .expect("cross-app session lookup")
+        .is_none());
+    assert_eq!(
+        store
+            .list_online_sessions(app_a)
+            .await
+            .expect("list sessions a"),
+        vec![snapshot.clone()]
+    );
+    assert!(store
+        .list_online_sessions(app_b)
+        .await
+        .expect("list sessions b")
+        .is_empty());
+    store
+        .remove_online_session(app_a, session_id)
+        .await
+        .expect("remove session");
+    assert!(store
+        .get_online_session(app_a, session_id)
+        .await
+        .expect("get removed session")
+        .is_none());
+
+    let expiring = OnlineSessionSnapshot::new(
+        app_a,
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        lizen_domain::now_ms() + 60_000,
+    );
+    store
+        .upsert_online_session(expiring.clone(), Duration::from_millis(50))
+        .await
+        .expect("upsert expiring session");
+    tokio::time::sleep(Duration::from_millis(110)).await;
+    assert!(store
+        .get_online_session(app_a, expiring.session_id)
+        .await
+        .expect("get expired session")
+        .is_none());
+    assert!(store
+        .list_online_sessions(app_a)
+        .await
+        .expect("list expired sessions")
+        .is_empty());
+
+    // Pub/sub: multiple subscribers on app_a receive the Kick in milliseconds.
+    let mut sub_a_1 = store.subscribe_session_commands(app_a);
+    let mut sub_a_2 = store.subscribe_session_commands(app_a);
+    let mut sub_b = store.subscribe_session_commands(app_b);
+
+    let kick = SessionPushEvent::kick(app_a, session_id, lizen_domain::now_ms());
+    store
+        .publish_session_command(kick.clone())
+        .await
+        .expect("publish kick");
+
+    let received_1 = tokio::time::timeout(Duration::from_millis(200), sub_a_1.recv())
+        .await
+        .expect("subscriber 1 timeout")
+        .expect("subscriber 1 recv");
+    let received_2 = tokio::time::timeout(Duration::from_millis(200), sub_a_2.recv())
+        .await
+        .expect("subscriber 2 timeout")
+        .expect("subscriber 2 recv");
+    assert_eq!(received_1, kick);
+    assert_eq!(received_2, kick);
+    assert_eq!(received_1.command, HeartbeatCommand::Kick);
+    assert_eq!(received_1.session_id, Some(session_id));
+
+    // app_b strictly does not see app_a's event.
+    let leaked = tokio::time::timeout(Duration::from_millis(80), sub_b.recv()).await;
+    assert!(leaked.is_err(), "app_b must not receive app_a kick events");
+
+    // Announcement on app_b reaches only app_b subscribers.
+    let announcement =
+        SessionPushEvent::announcement(app_b, "maintenance window", 1_800_000_000_000);
+    store
+        .publish_session_command(announcement.clone())
+        .await
+        .expect("publish announcement");
+    let received_b = tokio::time::timeout(Duration::from_millis(200), sub_b.recv())
+        .await
+        .expect("subscriber b timeout")
+        .expect("subscriber b recv");
+    assert_eq!(received_b, announcement);
+    assert_eq!(received_b.command, HeartbeatCommand::Announcement);
+    let leaked_to_a = tokio::time::timeout(Duration::from_millis(80), sub_a_1.recv()).await;
+    assert!(leaked_to_a.is_err(), "app_a must not receive app_b events");
+}
+
+// ---------------------------------------------------------------------------
+// 8. Blacklist CRUD and append-only descending audit log pagination
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_blacklist_and_append_only_audit_logs() {
+    let (_db, store) = setup("security").await;
+    let (workspace, app) = seed_workspace_app(&store, "ws-sec", "app-sec").await;
+    let (other_workspace, other_app) =
+        seed_workspace_app(&store, "ws-sec-other", "app-sec-other").await;
+    let now = lizen_domain::now_ms();
+
+    // IP (app-scoped), HWID factor (workspace-global), subject (app-scoped).
+    let ip_entry = store
+        .add_blacklist_entry(&NewBlacklistEntry::new(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Ip,
+            "203.0.113.9",
+        ))
+        .await
+        .expect("add ip blacklist");
+
+    let factor_digest = compute_factor_digest(app.id, "board_uuid", "RAW-BOARD-UUID");
+    let mut factor_input = NewBlacklistEntry::new(
+        workspace.id,
+        None,
+        BlacklistTargetType::HwidFactor,
+        factor_digest.clone(),
+    );
+    factor_input.reason = Some("shared hardware factor".to_owned());
+    let factor_entry = store
+        .add_blacklist_entry(&factor_input)
+        .await
+        .expect("add hwid factor blacklist");
+
+    let subject_target = Uuid::now_v7().to_string();
+    let subject_entry = store
+        .add_blacklist_entry(&NewBlacklistEntry::new(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Subject,
+            subject_target.clone(),
+        ))
+        .await
+        .expect("add subject blacklist");
+
+    // All three types match in their own scope.
+    assert_eq!(
+        store
+            .find_blacklist_match(
+                workspace.id,
+                Some(app.id),
+                BlacklistTargetType::Ip,
+                "203.0.113.9",
+                now
+            )
+            .await
+            .expect("match ip"),
+        Some(ip_entry.clone())
+    );
+    assert_eq!(
+        store
+            .find_blacklist_match(
+                workspace.id,
+                Some(app.id),
+                BlacklistTargetType::HwidFactor,
+                &factor_digest,
+                now
+            )
+            .await
+            .expect("match hwid factor"),
+        Some(factor_entry.clone())
+    );
+    assert_eq!(
+        store
+            .find_blacklist_match(
+                workspace.id,
+                Some(app.id),
+                BlacklistTargetType::Subject,
+                &subject_target,
+                now
+            )
+            .await
+            .expect("match subject"),
+        Some(subject_entry.clone())
+    );
+    // Workspace-global entries also match when querying with `app_id = None`.
+    assert_eq!(
+        store
+            .find_blacklist_match(
+                workspace.id,
+                None,
+                BlacklistTargetType::HwidFactor,
+                &factor_digest,
+                now
+            )
+            .await
+            .expect("match global"),
+        Some(factor_entry.clone())
+    );
+    // App-scoped entries do not match a different app or global scope.
+    assert!(store
+        .find_blacklist_match(
+            workspace.id,
+            Some(other_app.id),
+            BlacklistTargetType::Ip,
+            "203.0.113.9",
+            now
+        )
+        .await
+        .expect("match other app")
+        .is_none());
+    assert!(store
+        .find_blacklist_match(
+            workspace.id,
+            None,
+            BlacklistTargetType::Ip,
+            "203.0.113.9",
+            now
+        )
+        .await
+        .expect("match global ip")
+        .is_none());
+
+    // Another workspace cannot observe or remove the entries.
+    assert!(store
+        .find_blacklist_match(
+            other_workspace.id,
+            Some(other_app.id),
+            BlacklistTargetType::HwidFactor,
+            &factor_digest,
+            now
+        )
+        .await
+        .expect("cross-workspace match")
+        .is_none());
+    assert!(!store
+        .remove_blacklist_entry(other_workspace.id, ip_entry.id)
+        .await
+        .expect("cross-workspace remove"));
+
+    // Listing honours scope.
+    let all_in_ws = store
+        .list_blacklist_entries(workspace.id, None, true)
+        .await
+        .expect("list all");
+    assert_eq!(all_in_ws.len(), 3);
+    let for_app = store
+        .list_blacklist_entries(workspace.id, Some(app.id), true)
+        .await
+        .expect("list for app incl global");
+    assert_eq!(for_app.len(), 3);
+    let app_only = store
+        .list_blacklist_entries(workspace.id, Some(app.id), false)
+        .await
+        .expect("list app only");
+    assert_eq!(app_only.len(), 2);
+    let global_only = store
+        .list_blacklist_entries(workspace.id, None, false)
+        .await
+        .expect("list global only");
+    assert_eq!(global_only.len(), 1);
+    assert_eq!(global_only[0].id, factor_entry.id);
+
+    // Removal is effective and idempotent.
+    assert!(store
+        .remove_blacklist_entry(workspace.id, ip_entry.id)
+        .await
+        .expect("remove ip"));
+    assert!(store
+        .find_blacklist_match(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Ip,
+            "203.0.113.9",
+            now
+        )
+        .await
+        .expect("match removed ip")
+        .is_none());
+    assert!(!store
+        .remove_blacklist_entry(workspace.id, ip_entry.id)
+        .await
+        .expect("remove ip twice"));
+
+    // Expired entries never match.
+    let mut expired_input = NewBlacklistEntry::new(
+        workspace.id,
+        None,
+        BlacklistTargetType::Cidr,
+        "198.51.100.0/24",
+    );
+    expired_input.expires_at_ms = Some(now - 1);
+    let _expired_entry = store
+        .add_blacklist_entry(&expired_input)
+        .await
+        .expect("add expired entry");
+    assert!(store
+        .find_blacklist_match(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Cidr,
+            "198.51.100.0/24",
+            now
+        )
+        .await
+        .expect("match expired")
+        .is_none());
+
+    // Append-only audit logs: newest first, stable offset/limit pagination.
+    let base_ms = 1_800_000_000_000_i64;
+    for index in 0..5_i64 {
+        let mut entry = AuditLog::new(
+            workspace.id,
+            Some(app.id),
+            AuditActorType::Admin,
+            Some("admin-1".to_owned()),
+            format!("event_{index}"),
+        );
+        entry.created_at_ms = base_ms + index * 1_000;
+        entry.ip = Some("203.0.113.20".to_owned());
+        entry.detail_json = Some(format!("{{\"seq\":{index}}}"));
+        let appended = store.append_audit_log(&entry).await.expect("append audit");
+        assert_eq!(appended, entry);
+    }
+    // A workspace-level log from the same workspace plus a foreign workspace log.
+    let mut workspace_level = AuditLog::new(
+        workspace.id,
+        None,
+        AuditActorType::System,
+        None,
+        "workspace_event",
+    );
+    workspace_level.created_at_ms = base_ms + 9_000;
+    store
+        .append_audit_log(&workspace_level)
+        .await
+        .expect("append workspace log");
+    let mut foreign = AuditLog::new(
+        other_workspace.id,
+        Some(other_app.id),
+        AuditActorType::System,
+        None,
+        "foreign_event",
+    );
+    foreign.created_at_ms = base_ms + 99_000;
+    store
+        .append_audit_log(&foreign)
+        .await
+        .expect("append foreign log");
+
+    // Duplicate primary key is rejected: the log is append-only.
+    let mut duplicate = AuditLog::new(
+        workspace.id,
+        Some(app.id),
+        AuditActorType::System,
+        None,
+        "duplicate_event",
+    );
+    duplicate.created_at_ms = base_ms + 9_500;
+    let duplicate_again = AuditLog {
+        id: duplicate.id,
+        ..duplicate.clone()
+    };
+    store
+        .append_audit_log(&duplicate)
+        .await
+        .expect("append first copy");
+    let dup_err = store
+        .append_audit_log(&duplicate_again)
+        .await
+        .expect_err("duplicate audit id must fail");
+    assert!(matches!(dup_err, DomainError::AlreadyExists { .. }));
+
+    // Descending pagination across all workspace logs (6 real logs + duplicate_event at index 6).
+    let page1 = store
+        .list_audit_logs(
+            workspace.id,
+            &AuditLogQuery {
+                app_id: None,
+                limit: 2,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("audit page 1");
+    assert_eq!(page1.len(), 2);
+    assert_eq!(page1[0].event_type, "duplicate_event");
+    assert_eq!(page1[1].event_type, "workspace_event");
+
+    let page2 = store
+        .list_audit_logs(
+            workspace.id,
+            &AuditLogQuery {
+                app_id: None,
+                limit: 2,
+                offset: 2,
+            },
+        )
+        .await
+        .expect("audit page 2");
+    assert_eq!(page2.len(), 2);
+    assert_eq!(page2[0].event_type, "event_4");
+    assert_eq!(page2[1].event_type, "event_3");
+    assert!(page2[0].created_at_ms >= page2[1].created_at_ms);
+
+    let page3 = store
+        .list_audit_logs(
+            workspace.id,
+            &AuditLogQuery {
+                app_id: None,
+                limit: 2,
+                offset: 4,
+            },
+        )
+        .await
+        .expect("audit page 3");
+    assert_eq!(page3.len(), 2);
+    assert_eq!(page3[0].event_type, "event_2");
+    assert_eq!(page3[1].event_type, "event_1");
+
+    let page4 = store
+        .list_audit_logs(
+            workspace.id,
+            &AuditLogQuery {
+                app_id: None,
+                limit: 2,
+                offset: 6,
+            },
+        )
+        .await
+        .expect("audit page 4");
+    assert_eq!(page4.len(), 1);
+    assert_eq!(page4[0].event_type, "event_0");
+
+    let page5 = store
+        .list_audit_logs(
+            workspace.id,
+            &AuditLogQuery {
+                app_id: None,
+                limit: 2,
+                offset: 8,
+            },
+        )
+        .await
+        .expect("audit page 5");
+    assert!(page5.is_empty());
+
+    // App filter excludes workspace-level and foreign logs.
+    let app_logs = store
+        .list_audit_logs(
+            workspace.id,
+            &AuditLogQuery {
+                app_id: Some(app.id),
+                limit: 20,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("audit app filter");
+    assert_eq!(app_logs.len(), 6);
+    assert!(app_logs.iter().all(|log| log.workspace_id == workspace.id));
+    assert!(app_logs.iter().all(|log| log.app_id == Some(app.id)));
+    assert!(app_logs.iter().all(|log| log.event_type != "foreign_event"));
+    let timestamps: Vec<i64> = app_logs.iter().map(|log| log.created_at_ms).collect();
+    let mut sorted = timestamps.clone();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(timestamps, sorted, "audit logs must be newest-first");
+
+    store.close().await.expect("close store");
+}

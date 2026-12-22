@@ -1,7 +1,57 @@
 //! Core business rules, models, and repository/state abstractions for Lizen.
+//!
+//! This crate is deliberately free of database drivers and runtime IO: it owns
+//! the domain value objects, enums, error type, and dyn-safe async port traits
+//! that `lizen-storage` implements.
+
+pub mod codec;
+pub mod enums;
+pub mod error;
+pub mod models;
+pub mod ports;
+pub mod state;
+
+pub use codec::{
+    auth_mode_from_db, auth_mode_to_db, entitlement_kind_from_db, entitlement_kind_to_db,
+    hwid_match_mode_from_db, hwid_match_mode_to_db, transport_mode_from_db, transport_mode_to_db,
+};
+pub use enums::{
+    AdminRole, AuditActorType, BlacklistTargetType, ConcurrencyPolicy, DeviceStatus,
+    EntitlementStatus, LicenseKeyStatus, PlanTier, RecordStatus, SessionState, SubjectStatus,
+    SubjectType,
+};
+pub use error::{DomainError, DomainResult};
+pub use models::{
+    ActiveSession, AdminUser, Application, ApplicationPolicyUpdate, AuditLog, AuditLogQuery,
+    BlacklistEntry, DeviceBinding, Entitlement, LicenseKey, LicenseKeyQuery, NewActiveSession,
+    NewAdminUser, NewApplication, NewBlacklistEntry, NewDeviceBinding, NewEntitlement,
+    NewLicenseKey, NewSubject, RedeemLicenseKeyRequest, RedeemLicenseKeyResult,
+    SessionTokenRotation, Subject, Workspace,
+};
+pub use ports::{
+    AdminRepo, ApplicationRepo, LicensingRepo, SecurityRepo, SessionRepo, StateStore, WorkspaceRepo,
+};
+pub use state::{OnlineSessionSnapshot, RateLimitDecision, SessionPushEvent};
+
+// Protocol enums & hardware-factor types are reused verbatim from `lizen-proto`.
+pub use lizen_proto::{
+    AuthMode, EntitlementKind, HeartbeatCommand, HwidFactors, HwidMatchMode, TransportMode,
+};
 
 /// Wire protocol version supported by the domain layer.
 pub const SUPPORTED_PROTOCOL_VERSION: u8 = lizen_proto::PROTOCOL_VERSION;
+
+/// Returns the current UTC Unix timestamp in milliseconds.
+///
+/// All persisted timestamps in Lizen use UTC milliseconds (`BIGINT`) so that
+/// `SQLite`, `PostgreSQL`, and `MySQL` behave identically and the `MySQL`
+/// `TIMESTAMP` 2038 limit is avoided.
+#[must_use]
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
 
 #[cfg(test)]
 mod tests {

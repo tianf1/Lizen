@@ -43,6 +43,15 @@ serde_json = "1.0"
 thiserror = "2.0"
 uuid = { version = "1.29", features = ["v7", "serde"] }
 
+# Persistence, async traits & ephemeral state (T03; never pulled into lizen-proto)
+async-trait = "0.1"
+tokio = { version = "1", features = ["sync", "time", "macros", "rt-multi-thread"] }
+sea-orm = { version = "1.1.20", default-features = false, features = ["sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "runtime-tokio-rustls", "macros", "with-uuid", "with-json"] }
+sea-orm-migration = { version = "1.1.20", default-features = false, features = ["sqlx-sqlite", "sqlx-postgres", "sqlx-mysql", "runtime-tokio-rustls"] }
+moka = { version = "0.12", features = ["future"] }
+dashmap = "6"
+tracing = "0.1"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
