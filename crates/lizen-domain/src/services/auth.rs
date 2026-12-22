@@ -1,6 +1,7 @@
 //! Cryptographic authentication helpers and the mandatory-2FA admin service.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use argon2::password_hash::{PasswordHasher as _, PasswordVerifier as _};
@@ -364,12 +365,12 @@ impl std::fmt::Debug for AdminLoginStep {
             Self::RequiresTwoFactorEnrollment {
                 admin_id,
                 totp_secret: _,
-                otpauth_uri,
+                otpauth_uri: _,
             } => f
                 .debug_struct("RequiresTwoFactorEnrollment")
                 .field("admin_id", admin_id)
                 .field("totp_secret", &"[REDACTED]")
-                .field("otpauth_uri", otpauth_uri)
+                .field("otpauth_uri", &"[REDACTED]")
                 .finish(),
             Self::RequiresTwoFactorVerification {
                 admin_id,
@@ -388,6 +389,27 @@ impl std::fmt::Debug for AdminLoginStep {
 const ADMIN_LOGIN_IP_MAX: u64 = 30;
 const ADMIN_LOGIN_ACCOUNT_MAX: u64 = 10;
 const ADMIN_LOGIN_WINDOW: Duration = Duration::from_secs(60);
+const ADMIN_TOTP_IP_MAX: u64 = 20;
+const ADMIN_TOTP_ACCOUNT_MAX: u64 = 10;
+const ADMIN_TOTP_WINDOW: Duration = Duration::from_secs(300);
+const PENDING_TTL_MS: i64 = 300_000;
+
+#[derive(Debug, Clone)]
+struct PendingEnrollment {
+    secret: String,
+    expires_at_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct PendingVerification {
+    expires_at_ms: i64,
+}
+
+#[derive(Debug, Default)]
+struct PendingChallenges {
+    enrollments: HashMap<Uuid, PendingEnrollment>,
+    verifications: HashMap<Uuid, PendingVerification>,
+}
 
 /// Administrator authentication service enforcing mandatory 2FA enrollment.
 #[derive(Clone)]
@@ -398,6 +420,7 @@ pub struct AdminAuthService {
     state: Arc<dyn StateStore>,
     hasher: PasswordHasher,
     totp: TotpService,
+    pending: Arc<Mutex<PendingChallenges>>,
 }
 
 impl std::fmt::Debug for AdminAuthService {
@@ -440,7 +463,57 @@ impl AdminAuthService {
             state,
             hasher,
             totp: TotpService::new(),
+            pending: Arc::new(Mutex::new(PendingChallenges::default())),
         }
+    }
+
+    fn pending_lock(&self) -> DomainResult<std::sync::MutexGuard<'_, PendingChallenges>> {
+        self.pending.lock().map_err(|_| {
+            DomainError::Storage("administrator pending-challenge lock poisoned".to_owned())
+        })
+    }
+
+    async fn enforce_totp_rate_limit(&self, admin_id: Uuid, client_ip: &str) -> DomainResult<()> {
+        let ip_bucket = format!("admin:totp:ip:{client_ip}");
+        let ip_decision = self
+            .state
+            .check_rate_limit(&ip_bucket, ADMIN_TOTP_IP_MAX, ADMIN_TOTP_WINDOW)
+            .await?;
+        if !ip_decision.allowed {
+            return Err(DomainError::RateLimited {
+                reset_after_ms: ip_decision.reset_after_ms,
+            });
+        }
+        let account_bucket = format!("admin:totp:account:{admin_id}");
+        let account_decision = self
+            .state
+            .check_rate_limit(&account_bucket, ADMIN_TOTP_ACCOUNT_MAX, ADMIN_TOTP_WINDOW)
+            .await?;
+        if !account_decision.allowed {
+            return Err(DomainError::RateLimited {
+                reset_after_ms: account_decision.reset_after_ms,
+            });
+        }
+        Ok(())
+    }
+
+    async fn audit_totp_failure(
+        &self,
+        admin: &crate::AdminUser,
+        client_ip: &str,
+        stage: &str,
+    ) -> DomainResult<()> {
+        record_audit(
+            &self.security,
+            admin.workspace_id.unwrap_or_default(),
+            None,
+            AuditActorType::Admin,
+            Some(admin.id.to_string()),
+            "admin.totp_failed",
+            Some(client_ip),
+            Some(serde_json::json!({"stage": stage})),
+        )
+        .await
     }
 
     /// Ensures the self-hosted default workspace exists (creating it when
@@ -450,6 +523,23 @@ impl AdminAuthService {
         &self,
         input: &BootstrapAdminInput,
     ) -> DomainResult<crate::AdminUser> {
+        if self.admins.count_admins().await? > 0 {
+            return Err(DomainError::AlreadyExists {
+                entity: "admin_user",
+                field: "bootstrap",
+            });
+        }
+        let password_len = input.password.chars().count();
+        if !(8..=256).contains(&password_len) {
+            return Err(DomainError::InvalidInput(
+                "administrator password must be 8..=256 characters".to_owned(),
+            ));
+        }
+        if !input.email.contains('@') || input.email.trim().is_empty() {
+            return Err(DomainError::InvalidInput(
+                "administrator email is malformed".to_owned(),
+            ));
+        }
         let slug = input
             .workspace_slug
             .clone()
@@ -543,9 +633,24 @@ impl AdminAuthService {
             .passkey_creds_json
             .as_deref()
             .is_some_and(|json| !json.trim().is_empty() && json.trim() != "[]");
-        if !has_totp && !has_passkey {
+        let now_ms = crate::now_ms();
+        if !has_totp {
+            // Passkey verification is not implemented in T04, so every admin
+            // without TOTP (including passkey-only rows) must enroll TOTP.
             let secret = self.totp.generate_secret()?;
             let otpauth_uri = self.totp.otpauth_uri(&admin.email, &secret);
+            let mut pending = self.pending_lock()?;
+            pending
+                .enrollments
+                .retain(|_, entry| entry.expires_at_ms > now_ms);
+            pending.enrollments.insert(
+                admin.id,
+                PendingEnrollment {
+                    secret: secret.clone(),
+                    expires_at_ms: now_ms.saturating_add(PENDING_TTL_MS),
+                },
+            );
+            drop(pending);
             return Ok(AdminLoginStep::RequiresTwoFactorEnrollment {
                 admin_id: admin.id,
                 totp_secret: secret,
@@ -553,6 +658,18 @@ impl AdminAuthService {
             });
         }
 
+        {
+            let mut pending = self.pending_lock()?;
+            pending
+                .verifications
+                .retain(|_, entry| entry.expires_at_ms > now_ms);
+            pending.verifications.insert(
+                admin.id,
+                PendingVerification {
+                    expires_at_ms: now_ms.saturating_add(PENDING_TTL_MS),
+                },
+            );
+        }
         Ok(AdminLoginStep::RequiresTwoFactorVerification {
             admin_id: admin.id,
             has_totp,
@@ -571,6 +688,7 @@ impl AdminAuthService {
         now_secs: i64,
         client_ip: &str,
     ) -> DomainResult<crate::AdminUser> {
+        self.enforce_totp_rate_limit(admin_id, client_ip).await?;
         let admin = self
             .admins
             .find_admin_by_id(admin_id)
@@ -581,13 +699,40 @@ impl AdminAuthService {
         if admin.status != RecordStatus::Active {
             return Err(DomainError::InvalidCredentials);
         }
-        let _step = self
+        if admin.totp_secret_enc.is_some() {
+            return Err(DomainError::TwoFactorRequired);
+        }
+        // The secret must match the server-issued pending enrollment created by
+        // a successful password step, and that pending entry must still be live.
+        let stored_secret = {
+            let pending = self.pending_lock()?;
+            let now_ms = crate::now_ms();
+            match pending.enrollments.get(&admin_id) {
+                Some(entry)
+                    if entry.expires_at_ms > now_ms
+                        && ct_eq_str(&entry.secret, pending_totp_secret) =>
+                {
+                    entry.secret.clone()
+                }
+                _ => return Err(DomainError::TwoFactorEnrollmentRequired),
+            }
+        };
+        if let Err(error) = self
             .totp
-            .verify_and_consume(&self.state, admin_id, pending_totp_secret, code, now_secs)
-            .await?;
+            .verify_and_consume(&self.state, admin_id, &stored_secret, code, now_secs)
+            .await
+        {
+            self.audit_totp_failure(&admin, client_ip, "enrollment")
+                .await?;
+            return Err(error);
+        }
         self.admins
-            .update_admin_totp_secret(admin_id, Some(pending_totp_secret))
+            .update_admin_totp_secret(admin_id, Some(&stored_secret))
             .await?;
+        {
+            let mut pending = self.pending_lock()?;
+            pending.enrollments.remove(&admin_id);
+        }
         record_audit(
             &self.security,
             admin.workspace_id.unwrap_or_default(),
@@ -616,6 +761,7 @@ impl AdminAuthService {
         now_secs: i64,
         client_ip: &str,
     ) -> DomainResult<crate::AdminUser> {
+        self.enforce_totp_rate_limit(admin_id, client_ip).await?;
         let admin = self
             .admins
             .find_admin_by_id(admin_id)
@@ -629,10 +775,29 @@ impl AdminAuthService {
         let Some(secret) = self.admins.load_admin_totp_secret(admin_id).await? else {
             return Err(DomainError::TwoFactorEnrollmentRequired);
         };
-        let _step = self
+        // Second step must follow a successful password step (pending
+        // verification challenge with a short TTL).
+        {
+            let pending = self.pending_lock()?;
+            let now_ms = crate::now_ms();
+            match pending.verifications.get(&admin_id) {
+                Some(entry) if entry.expires_at_ms > now_ms => {}
+                _ => return Err(DomainError::TwoFactorRequired),
+            }
+        }
+        if let Err(error) = self
             .totp
             .verify_and_consume(&self.state, admin_id, &secret, code, now_secs)
-            .await?;
+            .await
+        {
+            self.audit_totp_failure(&admin, client_ip, "verification")
+                .await?;
+            return Err(error);
+        }
+        {
+            let mut pending = self.pending_lock()?;
+            pending.verifications.remove(&admin_id);
+        }
         record_audit(
             &self.security,
             admin.workspace_id.unwrap_or_default(),
@@ -679,6 +844,21 @@ mod tests {
     }
 
     #[test]
+    fn production_argon2id_params_match_protocol() {
+        let hasher = PasswordHasher::production();
+        let hash = hasher
+            .hash_password("production-parameter-check")
+            .expect("hash");
+        assert!(
+            hash.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"),
+            "unexpected PHC header: {hash}"
+        );
+        assert!(hasher
+            .verify_password("production-parameter-check", &hash)
+            .expect("verify"));
+    }
+
+    #[test]
     fn totp_generates_uri_and_verifies_with_plus_minus_one_step() {
         let totp = TotpService::new();
         let secret = totp.generate_secret().expect("secret");
@@ -696,22 +876,24 @@ mod tests {
         let code = totp.generate_code(&secret, now).expect("code");
         assert_eq!(code.len(), 6);
         assert!(code.bytes().all(|byte| byte.is_ascii_digit()));
-        // Current step accepted.
-        assert!(totp
-            .verify_code(&secret, &code, now)
-            .expect("verify")
-            .is_some());
-        // Previous and next steps accepted (±1 tolerance).
+        let current_step = u64::try_from(now.div_euclid(30)).expect("step");
+        // Current step accepted and reports its exact matched time step.
+        assert_eq!(
+            totp.verify_code(&secret, &code, now).expect("verify"),
+            Some(current_step)
+        );
+        // Previous and next steps accepted (±1 tolerance) with exact steps.
         let previous_code = totp.generate_code(&secret, now - 30).expect("code");
         let next_code = totp.generate_code(&secret, now + 30).expect("code");
-        assert!(totp
-            .verify_code(&secret, &previous_code, now)
-            .expect("verify")
-            .is_some());
-        assert!(totp
-            .verify_code(&secret, &next_code, now)
-            .expect("verify")
-            .is_some());
+        assert_eq!(
+            totp.verify_code(&secret, &previous_code, now)
+                .expect("verify"),
+            Some(current_step - 1)
+        );
+        assert_eq!(
+            totp.verify_code(&secret, &next_code, now).expect("verify"),
+            Some(current_step + 1)
+        );
         // Two steps away is rejected.
         let too_old = totp.generate_code(&secret, now - 60).expect("code");
         assert_eq!(

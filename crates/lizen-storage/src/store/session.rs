@@ -496,11 +496,13 @@ impl SessionRepo for SeaOrmStore {
             ids.push(session.id);
         }
         if !ids.is_empty() {
+            let id_strings: Vec<String> = ids.iter().map(ToString::to_string).collect();
             Sessions::update_many()
                 .col_expr(
                     SessionColumn::State,
                     Expr::value(SessionState::Kicked.as_str().to_owned()),
                 )
+                .filter(SessionColumn::Id.is_in(id_strings))
                 .filter(SessionColumn::WorkspaceId.eq(workspace_id.to_string()))
                 .filter(SessionColumn::AppId.eq(app_id.to_string()))
                 .filter(SessionColumn::EntitlementId.eq(entitlement_id.to_string()))

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use lizen_domain::{now_ms, AdminRepo, AdminUser, DomainError, DomainResult, NewAdminUser};
 use lizen_proto::{vault_open, vault_seal, VaultContext};
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ActiveValue::Set, ColumnTrait, EntityTrait, PaginatorTrait as _, QueryFilter};
 use uuid::Uuid;
 
 use crate::entities::admin_users::{ActiveModel, Column, Entity};
@@ -156,5 +156,13 @@ impl AdminRepo for SeaOrmStore {
             }
         }
         Ok(())
+    }
+
+    async fn count_admins(&self) -> DomainResult<u64> {
+        let count = Entity::find()
+            .count(self.database())
+            .await
+            .map_err(storage_err)?;
+        Ok(count)
     }
 }

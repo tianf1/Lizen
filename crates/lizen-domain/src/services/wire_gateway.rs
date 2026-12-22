@@ -33,6 +33,21 @@ struct LogoutPayload {
     session_token: String,
 }
 
+fn sanitized_subject(subject: &crate::Subject) -> Value {
+    serde_json::json!({
+        "id": subject.id,
+        "workspace_id": subject.workspace_id,
+        "app_id": subject.app_id,
+        "subject_type": subject.subject_type,
+        "username": subject.username,
+        "email": subject.email,
+        "status": subject.status,
+        "ban_reason": subject.ban_reason,
+        "created_at_ms": subject.created_at_ms,
+        "last_login_at_ms": subject.last_login_at_ms,
+    })
+}
+
 fn to_json_value<T: Serialize>(value: T) -> DomainResult<Value> {
     serde_json::to_value(value).map_err(|error| DomainError::Storage(error.to_string()))
 }
@@ -150,6 +165,7 @@ impl WireGateway {
         )?)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn dispatch_operation(
         &self,
         op: &str,
@@ -182,7 +198,7 @@ impl WireGateway {
                 client_ip.clone_into(&mut input.client_ip);
                 input.now_ms = now_ms;
                 let output = self.licensing.register_account(&input).await?;
-                Ok(to_json_value(output)?)
+                Ok(sanitized_subject(&output))
             }
             "login" => {
                 let mut input: LoginAccountInput =
@@ -206,7 +222,19 @@ impl WireGateway {
                 client_ip.clone_into(&mut input.client_ip);
                 input.now_ms = now_ms;
                 let output = self.licensing.recharge_account_with_key(&input).await?;
-                Ok(to_json_value(output)?)
+                Ok(serde_json::json!({
+                    "license_key": {
+                        "id": output.license_key.id,
+                        "key_prefix": output.license_key.key_prefix,
+                        "kind": output.license_key.kind,
+                        "plan_code": output.license_key.plan_code,
+                        "status": output.license_key.status,
+                        "redeemed_by_subject_id": output.license_key.redeemed_by_subject_id,
+                        "redeemed_at_ms": output.license_key.redeemed_at_ms,
+                    },
+                    "subject": sanitized_subject(&output.subject),
+                    "entitlement": output.entitlement,
+                }))
             }
             "heartbeat" => {
                 let mut input: HeartbeatInput =
@@ -405,7 +433,14 @@ impl WireGateway {
 
         let response: RpcResponse<Value> = match result {
             Ok(data) => RpcResponse::success(now_secs, data),
-            Err(error) => RpcResponse::error(error_code(&error), error.to_string(), now_secs),
+            Err(error) => {
+                let message = match &error {
+                    // Never leak storage/crypto internals to remote clients.
+                    DomainError::Crypto(_) | DomainError::Storage(_) => "internal error".to_owned(),
+                    other => other.to_string(),
+                };
+                RpcResponse::error(error_code(&error), message, now_secs)
+            }
         };
         self.seal_opened_response(&opened, &sign_keypair, now_secs, &response)
     }

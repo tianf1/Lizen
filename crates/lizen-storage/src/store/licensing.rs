@@ -13,8 +13,8 @@ use lizen_domain::{
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, ConnectionTrait, DatabaseTransaction, DbBackend, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
+    ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, DbBackend,
+    EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -1061,6 +1061,11 @@ impl LicensingRepo for SeaOrmStore {
                 .filter(EntitlementColumn::Status.eq(EntitlementStatus::Active.as_str()))
                 .filter(EntitlementColumn::Kind.eq("usage_count"))
                 .filter(EntitlementColumn::RemainingUses.gte(amount))
+                .filter(
+                    Condition::any()
+                        .add(EntitlementColumn::ExpiresAtMs.is_null())
+                        .add(EntitlementColumn::ExpiresAtMs.gt(now_ms)),
+                )
                 .exec(self.database())
                 .await
             {
@@ -1097,6 +1102,12 @@ impl LicensingRepo for SeaOrmStore {
                 return Err(DomainError::EntitlementInactive {
                     status: entitlement.status,
                 });
+            }
+            if entitlement
+                .expires_at_ms
+                .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+            {
+                return Err(DomainError::EntitlementExpired);
             }
             if entitlement.kind != EntitlementKind::UsageCount {
                 return Err(DomainError::InvalidInput(
@@ -1184,8 +1195,14 @@ async fn apply_rebind_once(
     let workspace_id = req.workspace_id.to_string();
     let app_id = req.app_id.to_string();
     let entitlement_id = req.entitlement_id.to_string();
+    if req.deduct_sec < 0 {
+        return Err(RedeemError::Domain(DomainError::InvalidInput(
+            "unbind_deduct_sec must not be negative".to_owned(),
+        )));
+    }
 
-    // 1) Conditional increment: enforces the rebind limit atomically.
+    // 1) Conditional increment: enforces the rebind limit atomically and
+    //    rejects already-expired entitlements inside the same statement.
     let incremented = Entitlements::update_many()
         .col_expr(
             EntitlementColumn::UnbindUsedCount,
@@ -1197,6 +1214,11 @@ async fn apply_rebind_once(
         .filter(EntitlementColumn::AppId.eq(app_id.clone()))
         .filter(EntitlementColumn::Status.eq(EntitlementStatus::Active.as_str()))
         .filter(EntitlementColumn::UnbindUsedCount.lt(req.max_unbind_count))
+        .filter(
+            Condition::any()
+                .add(EntitlementColumn::ExpiresAtMs.is_null())
+                .add(EntitlementColumn::ExpiresAtMs.gt(req.now_ms)),
+        )
         .exec(txn)
         .await
         .map_err(RedeemError::Db)?;
@@ -1216,6 +1238,12 @@ async fn apply_rebind_once(
             return Err(RedeemError::Domain(DomainError::EntitlementInactive {
                 status: entitlement.status,
             }));
+        }
+        if entitlement
+            .expires_at_ms
+            .is_some_and(|expires_at_ms| expires_at_ms <= req.now_ms)
+        {
+            return Err(RedeemError::Domain(DomainError::EntitlementExpired));
         }
         if entitlement.unbind_used_count >= req.max_unbind_count {
             return Err(RedeemError::Domain(DomainError::RebindLimitExceeded {
@@ -1245,30 +1273,35 @@ async fn apply_rebind_once(
         EntitlementKind::Duration | EntitlementKind::Subscription
     ) {
         if let Some(expires_at_ms) = entitlement.expires_at_ms {
-            let deduct_ms = req.deduct_sec.max(0).checked_mul(1_000).ok_or_else(|| {
+            let deduct_ms = req.deduct_sec.checked_mul(1_000).ok_or_else(|| {
                 RedeemError::Domain(DomainError::InvalidInput(
                     "unbind_deduct_sec overflows milliseconds".to_owned(),
                 ))
             })?;
-            let new_expires_at_ms = expires_at_ms.saturating_sub(deduct_ms).max(req.now_ms);
-            let updated = Entitlements::update_many()
-                .col_expr(
-                    EntitlementColumn::ExpiresAtMs,
-                    Expr::value(Some(new_expires_at_ms)),
-                )
-                .col_expr(EntitlementColumn::UpdatedAtMs, Expr::value(req.now_ms))
-                .filter(EntitlementColumn::Id.eq(entitlement_id.clone()))
-                .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.clone()))
-                .filter(EntitlementColumn::AppId.eq(app_id.clone()))
-                .exec(txn)
-                .await
-                .map_err(RedeemError::Db)?;
-            if updated.rows_affected != 1 {
-                return Err(RedeemError::Domain(DomainError::ConcurrentModification {
-                    entity: "entitlement",
-                }));
+            if deduct_ms > 0 {
+                let new_expires_at_ms = expires_at_ms.saturating_sub(deduct_ms);
+                if new_expires_at_ms <= req.now_ms {
+                    return Err(RedeemError::Domain(DomainError::EntitlementExpired));
+                }
+                let updated = Entitlements::update_many()
+                    .col_expr(
+                        EntitlementColumn::ExpiresAtMs,
+                        Expr::value(Some(new_expires_at_ms)),
+                    )
+                    .col_expr(EntitlementColumn::UpdatedAtMs, Expr::value(req.now_ms))
+                    .filter(EntitlementColumn::Id.eq(entitlement_id.clone()))
+                    .filter(EntitlementColumn::WorkspaceId.eq(workspace_id.clone()))
+                    .filter(EntitlementColumn::AppId.eq(app_id.clone()))
+                    .exec(txn)
+                    .await
+                    .map_err(RedeemError::Db)?;
+                if updated.rows_affected != 1 {
+                    return Err(RedeemError::Domain(DomainError::ConcurrentModification {
+                        entity: "entitlement",
+                    }));
+                }
+                entitlement.expires_at_ms = Some(new_expires_at_ms);
             }
-            entitlement.expires_at_ms = Some(new_expires_at_ms);
         }
     }
 
@@ -1340,15 +1373,17 @@ async fn apply_rebind_once(
         kicked_session_ids.push(active_session_from_model(row)?.id);
     }
     if !kicked_session_ids.is_empty() {
+        let kicked_id_strings: Vec<String> =
+            kicked_session_ids.iter().map(ToString::to_string).collect();
         Sessions::update_many()
             .col_expr(
                 SessionColumn::State,
                 Expr::value(SessionState::Kicked.as_str().to_owned()),
             )
+            .filter(SessionColumn::Id.is_in(kicked_id_strings))
             .filter(SessionColumn::WorkspaceId.eq(workspace_id))
             .filter(SessionColumn::AppId.eq(app_id))
             .filter(SessionColumn::EntitlementId.eq(entitlement_id))
-            .filter(SessionColumn::DeviceId.eq(req.old_device_id.to_string()))
             .filter(SessionColumn::State.eq(SessionState::Online.as_str()))
             .exec(txn)
             .await

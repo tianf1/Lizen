@@ -9,6 +9,7 @@ pub mod licensing;
 pub mod session;
 pub mod wire_gateway;
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -76,6 +77,22 @@ pub(crate) async fn check_ip_and_hwid_blacklist(
             target_type: entry.target_type,
         });
     }
+    // CIDR entries are evaluated in-process for IPv4/IPv6 ranges.
+    let cidr_entries = security
+        .list_blacklist_entries(workspace_id, Some(app_id), true)
+        .await?;
+    for entry in cidr_entries {
+        if entry.target_type == BlacklistTargetType::Cidr
+            && entry
+                .expires_at_ms
+                .is_none_or(|expires_at_ms| expires_at_ms > now_ms)
+            && ip_in_cidr(client_ip, &entry.target_value)
+        {
+            return Err(crate::error::DomainError::Blacklisted {
+                target_type: entry.target_type,
+            });
+        }
+    }
     if let Some(factors) = hwid_factors {
         for digest in factors.values() {
             if let Some(entry) = security
@@ -95,6 +112,43 @@ pub(crate) async fn check_ip_and_hwid_blacklist(
         }
     }
     Ok(())
+}
+
+fn ip_in_cidr(ip: &str, cidr: &str) -> bool {
+    let Ok(address) = ip.trim().parse::<IpAddr>() else {
+        return false;
+    };
+    let Some((network, prefix)) = cidr.trim().split_once('/') else {
+        return false;
+    };
+    let Ok(prefix) = prefix.parse::<u32>() else {
+        return false;
+    };
+    match (address, network.parse::<IpAddr>()) {
+        (IpAddr::V4(address), Ok(IpAddr::V4(network))) => {
+            if prefix > 32 {
+                return false;
+            }
+            let mask = if prefix == 0 {
+                0_u32
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(address) & mask) == (u32::from(network) & mask)
+        }
+        (IpAddr::V6(address), Ok(IpAddr::V6(network))) => {
+            if prefix > 128 {
+                return false;
+            }
+            let mask = if prefix == 0 {
+                0_u128
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(address) & mask) == (u128::from(network) & mask)
+        }
+        _ => false,
+    }
 }
 
 /// Generates `num_bytes` of CSPRNG output encoded as unpadded `Base64URL`.

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use lizen_proto::hash_license_key;
+use lizen_proto::{ct_eq_str, hash_license_key, hash_token};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -34,6 +34,19 @@ const REGISTER_RATE_MAX: u64 = 20;
 const REGISTER_RATE_WINDOW: Duration = Duration::from_secs(300);
 const LOGIN_RATE_MAX: u64 = 20;
 const LOGIN_RATE_WINDOW: Duration = Duration::from_secs(60);
+const LOGIN_ACCOUNT_RATE_MAX: u64 = 10;
+const LOGIN_ACCOUNT_WINDOW: Duration = Duration::from_secs(300);
+const LOGIN_IP_RATE_MAX: u64 = 100;
+
+fn display_prefix(prefix: &str, first_group: &str) -> String {
+    // Keep the "-XXXX-****" mask intact within the 16-char column: at most 6
+    // prefix characters remain visible.
+    let visible_prefix: String = prefix
+        .chars()
+        .take(KEY_PREFIX_COLUMN_LEN.saturating_sub(10))
+        .collect();
+    format!("{visible_prefix}-{first_group}-****")
+}
 
 fn random_license_chars(rng: &mut impl rand::Rng) -> String {
     let mut random_bytes = [0_u8; LICENSE_RANDOM_CHARS];
@@ -298,6 +311,16 @@ pub struct RechargeKeyInput {
     pub subject_id: Uuid,
     /// Plaintext license key.
     pub license_key: String,
+    /// Existing session id used to authenticate ownership of `subject_id`.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
+    /// Existing session token used to authenticate ownership of `subject_id`.
+    #[serde(default)]
+    pub session_token: Option<String>,
+    /// Account password used as an alternative ownership proof (bootstrap
+    /// recharge before the account holds a session/entitlement).
+    #[serde(default)]
+    pub password: Option<String>,
     /// Observed client IP.
     #[serde(default)]
     pub client_ip: String,
@@ -313,6 +336,9 @@ impl std::fmt::Debug for RechargeKeyInput {
             .field("app_id", &self.app_id)
             .field("subject_id", &self.subject_id)
             .field("license_key", &"[REDACTED]")
+            .field("session_id", &self.session_id)
+            .field("session_token", &"[REDACTED]")
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("client_ip", &self.client_ip)
             .field("now_ms", &self.now_ms)
             .finish()
@@ -559,8 +585,7 @@ impl LicensingService {
             let first_group = chars.get(0..4).unwrap_or_default();
             let plaintext = format_license_key(&input.prefix, &chars);
             let key_hash = hash_license_key(input.app_id, &plaintext);
-            let display = format!("{}-{}-****", input.prefix, first_group);
-            let key_prefix: String = display.chars().take(KEY_PREFIX_COLUMN_LEN).collect();
+            let key_prefix = display_prefix(&input.prefix, first_group);
             plaintext_keys.push(plaintext);
             new_keys.push(NewLicenseKey {
                 workspace_id: input.workspace_id,
@@ -635,42 +660,68 @@ impl LicensingService {
             .update_license_key_status(workspace_id, app_id, license_key_id, new_status)
             .await?;
 
-        if new_status == LicenseKeyStatus::Revoked
-            && revoke_entitlement
-            && current.status == LicenseKeyStatus::Redeemed
-        {
+        if new_status == LicenseKeyStatus::Revoked && revoke_entitlement {
             if let Some(subject_id) = current.redeemed_by_subject_id {
+                let subject = self
+                    .licensing
+                    .get_subject(workspace_id, app_id, subject_id)
+                    .await?;
+                let is_anonymous = subject
+                    .as_ref()
+                    .is_some_and(|value| value.subject_type == SubjectType::AnonymousKey);
                 let entitlements = self
                     .licensing
                     .list_entitlements_by_subject(workspace_id, app_id, subject_id)
                     .await?;
+                // Anonymous single-key subjects own exactly the entitlement
+                // created by their key. Registered accounts may hold several
+                // plans; only revoke entitlements matching this key's plan and
+                // compatible kind so unrelated purchases stay active.
                 for entitlement in entitlements {
-                    if entitlement.status != EntitlementStatus::Revoked {
-                        let _ = self
-                            .licensing
-                            .update_entitlement_status(
-                                workspace_id,
-                                app_id,
-                                entitlement.id,
-                                EntitlementStatus::Revoked,
-                            )
-                            .await?;
+                    let linked = is_anonymous
+                        || (entitlement.plan_code == current.plan_code
+                            && matches!(
+                                (entitlement.kind, current.kind),
+                                (
+                                    crate::EntitlementKind::Duration
+                                        | crate::EntitlementKind::Subscription,
+                                    crate::EntitlementKind::Duration
+                                        | crate::EntitlementKind::Subscription,
+                                ) | (
+                                    crate::EntitlementKind::Permanent,
+                                    crate::EntitlementKind::Permanent
+                                ) | (
+                                    crate::EntitlementKind::UsageCount,
+                                    crate::EntitlementKind::UsageCount
+                                )
+                            ));
+                    if !linked || entitlement.status == EntitlementStatus::Revoked {
+                        continue;
                     }
+                    self.licensing
+                        .update_entitlement_status(
+                            workspace_id,
+                            app_id,
+                            entitlement.id,
+                            EntitlementStatus::Revoked,
+                        )
+                        .await?;
                     let kicked = self
                         .sessions
                         .kick_sessions_by_entitlement(workspace_id, app_id, entitlement.id)
                         .await?;
                     let now = crate::now_ms();
                     for session_id in &kicked {
-                        let _ = self.state.remove_online_session(app_id, *session_id).await;
-                        let _ = self
-                            .state
+                        self.state
+                            .remove_online_session(app_id, *session_id)
+                            .await?;
+                        self.state
                             .publish_session_command(crate::SessionPushEvent::kick(
                                 app_id,
                                 *session_id,
                                 now,
                             ))
-                            .await;
+                            .await?;
                         record_audit(
                             &self.security,
                             workspace_id,
@@ -923,20 +974,28 @@ impl LicensingService {
         )
         .await?;
         let username = input.username.trim();
-        let bucket = format!(
-            "login:{}:{}:{}",
-            app.id,
-            input.client_ip,
-            username.to_ascii_lowercase()
-        );
-        let decision = self
-            .state
-            .check_rate_limit(&bucket, LOGIN_RATE_MAX, LOGIN_RATE_WINDOW)
-            .await?;
-        if !decision.allowed {
-            return Err(DomainError::RateLimited {
-                reset_after_ms: decision.reset_after_ms,
-            });
+        let lowered_username = username.to_ascii_lowercase();
+        let ip_bucket = format!("login:ip:{}:{}", app.id, input.client_ip);
+        let account_bucket = format!("login:account:{}:{}", app.id, lowered_username);
+        let combined_bucket = format!("login:{}:{}:{}", app.id, input.client_ip, lowered_username);
+        for (bucket, max_requests, window) in [
+            (ip_bucket.as_str(), LOGIN_IP_RATE_MAX, LOGIN_RATE_WINDOW),
+            (
+                account_bucket.as_str(),
+                LOGIN_ACCOUNT_RATE_MAX,
+                LOGIN_ACCOUNT_WINDOW,
+            ),
+            (combined_bucket.as_str(), LOGIN_RATE_MAX, LOGIN_RATE_WINDOW),
+        ] {
+            let decision = self
+                .state
+                .check_rate_limit(bucket, max_requests, window)
+                .await?;
+            if !decision.allowed {
+                return Err(DomainError::RateLimited {
+                    reset_after_ms: decision.reset_after_ms,
+                });
+            }
         }
 
         let Some(subject) = self
@@ -996,6 +1055,7 @@ impl LicensingService {
     }
 
     /// Recharges an authenticated registered account with a license key.
+    #[allow(clippy::too_many_lines)]
     pub async fn recharge_account_with_key(
         &self,
         input: &RechargeKeyInput,
@@ -1014,11 +1074,62 @@ impl LicensingService {
         )
         .await?;
 
-        let subject = self
-            .licensing
-            .get_subject(input.workspace_id, app.id, input.subject_id)
-            .await?
-            .ok_or(DomainError::NotFound { entity: "subject" })?;
+        // Ownership proof is mandatory: either an active session token bound
+        // to the subject, or the subject's account password. A bare
+        // client-supplied `subject_id` is never sufficient.
+        let subject = if let (Some(session_id), Some(session_token)) =
+            (input.session_id, input.session_token.as_deref())
+        {
+            let session = self
+                .sessions
+                .get_active_session(input.workspace_id, app.id, session_id)
+                .await?
+                .ok_or(DomainError::InvalidCredentials)?;
+            if session.state != crate::SessionState::Online || session.expires_at_ms <= input.now_ms
+            {
+                return Err(DomainError::InvalidCredentials);
+            }
+            if !ct_eq_str(&hash_token(session_token), &session.token_hash) {
+                return Err(DomainError::InvalidCredentials);
+            }
+            let session_entitlement = self
+                .licensing
+                .get_entitlement(input.workspace_id, app.id, session.entitlement_id)
+                .await?
+                .ok_or(DomainError::InvalidCredentials)?;
+            let session_subject = self
+                .licensing
+                .get_subject(input.workspace_id, app.id, session_entitlement.subject_id)
+                .await?
+                .ok_or(DomainError::InvalidCredentials)?;
+            if input.subject_id != Uuid::nil() && input.subject_id != session_subject.id {
+                return Err(DomainError::InvalidCredentials);
+            }
+            session_subject
+        } else if let Some(password) = input.password.as_deref() {
+            let Some(subject) = self
+                .licensing
+                .get_subject(input.workspace_id, app.id, input.subject_id)
+                .await?
+            else {
+                let _ = self.hasher.verify_dummy(password);
+                return Err(DomainError::InvalidCredentials);
+            };
+            if subject.subject_type != SubjectType::RegisteredUser {
+                let _ = self.hasher.verify_dummy(password);
+                return Err(DomainError::InvalidCredentials);
+            }
+            let Some(password_hash) = subject.password_hash.as_deref() else {
+                let _ = self.hasher.verify_dummy(password);
+                return Err(DomainError::InvalidCredentials);
+            };
+            if !self.hasher.verify_password(password, password_hash)? {
+                return Err(DomainError::InvalidCredentials);
+            }
+            subject
+        } else {
+            return Err(DomainError::InvalidCredentials);
+        };
         if subject.subject_type != SubjectType::RegisteredUser {
             return Err(DomainError::InvalidCredentials);
         }
@@ -1127,5 +1238,13 @@ mod tests {
             assert!(seen.insert(chars), "duplicate random key body generated");
         }
         assert_eq!(seen.len(), 1_000);
+        // Long prefixes keep the mask intact and fit the 16-char column.
+        let fixed_chars = "2345678923456789";
+        let long = format_license_key("ABCDEFGHIJKL", fixed_chars);
+        assert!(long.starts_with("ABCDEFGHIJKL-"));
+        let prefix = super::display_prefix("ABCDEFGHIJKL", "2345");
+        assert_eq!(prefix, "ABCDEF-2345-****");
+        assert!(prefix.len() <= 16);
+        assert!(prefix.ends_with("-****"));
     }
 }

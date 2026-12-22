@@ -2,7 +2,7 @@
 //! usage consumption, and offline lease services.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::enums::{
-    AuditActorType, BlacklistTargetType, ConcurrencyPolicy, SessionState, SubjectStatus,
+    AuditActorType, BlacklistTargetType, ConcurrencyPolicy, RecordStatus, SessionState,
+    SubjectStatus,
 };
 use crate::error::{DomainError, DomainResult};
 use crate::models::{
@@ -180,6 +181,10 @@ pub struct ConsumeUsageInput {
     pub session_token: String,
     /// Number of uses to consume (must be positive).
     pub amount: i64,
+    /// Optional client idempotency key; retries with the same key return the
+    /// first successful result without deducting again.
+    #[serde(default)]
+    pub request_id: Option<String>,
     /// Server timestamp (UTC milliseconds).
     #[serde(default = "crate::now_ms")]
     pub now_ms: i64,
@@ -193,6 +198,7 @@ impl std::fmt::Debug for ConsumeUsageInput {
             .field("session_id", &self.session_id)
             .field("session_token", &"[REDACTED]")
             .field("amount", &self.amount)
+            .field("request_id", &self.request_id)
             .field("now_ms", &self.now_ms)
             .finish()
     }
@@ -231,11 +237,14 @@ pub struct IssueOfflineLeaseInput {
 /// Numeric `major.minor.patch` components are compared; missing components are
 /// treated as `0`; pre-release/build suffixes are ignored. A leading `v`/`V`
 /// and any `prefix/` (e.g. `lizen-sdk-rust/0.1.0`) are tolerated. Unparseable
-/// inputs compare as [`Ordering::Equal`].
+/// malformed client-side versions compare as [`Ordering::Less`].
 #[must_use]
 pub fn compare_semver(left: &str, right: &str) -> Ordering {
     match (parse_semver(left), parse_semver(right)) {
         (Some(a), Some(b)) => a.cmp(&b),
+        // Fail closed: an empty or malformed client version is treated as
+        // older than any valid minimum so UpdateRequired is still issued.
+        (None, Some(_)) => Ordering::Less,
         _ => Ordering::Equal,
     }
 }
@@ -284,6 +293,36 @@ fn subject_label(subject: &Subject) -> String {
     format!("anonymous:{}", subject.id)
 }
 
+#[derive(Debug, Default)]
+struct EntitlementLockRegistry {
+    locks: std::sync::Mutex<HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+}
+
+impl EntitlementLockRegistry {
+    fn lock_for(&self, entitlement_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks
+            .get(&entitlement_id)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            return existing;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(entitlement_id, Arc::downgrade(&lock));
+        lock
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedConsumption {
+    entitlement: Entitlement,
+    stored_at_ms: i64,
+}
+
 /// Session / device lifecycle service.
 #[derive(Clone)]
 pub struct SessionService {
@@ -292,6 +331,8 @@ pub struct SessionService {
     sessions: Arc<dyn SessionRepo>,
     security: Arc<dyn SecurityRepo>,
     state: Arc<dyn StateStore>,
+    entitlement_locks: Arc<EntitlementLockRegistry>,
+    consumed_requests: Arc<std::sync::Mutex<HashMap<String, CachedConsumption>>>,
 }
 
 impl std::fmt::Debug for SessionService {
@@ -316,6 +357,8 @@ impl SessionService {
             sessions,
             security,
             state,
+            entitlement_locks: Arc::new(EntitlementLockRegistry::default()),
+            consumed_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -331,6 +374,10 @@ impl SessionService {
     ) -> DomainResult<ClientAuthOutput> {
         let workspace_id = app.workspace_id;
         let now_ms = params.now_ms;
+        // Serialize issuance per entitlement inside this process so device-limit
+        // and concurrency checks are atomic with respect to each other.
+        let entitlement_lock = self.entitlement_locks.lock_for(entitlement.id);
+        let _entitlement_guard = entitlement_lock.lock().await;
 
         check_ip_and_hwid_blacklist(
             &self.security,
@@ -408,6 +455,84 @@ impl SessionService {
                     best_match = Some((device.clone(), result));
                 }
             }
+        }
+
+        // Read-only device-eligibility rejects first (no writes happened yet),
+        // so DeviceLimitReached / RebindLimitExceeded / EntitlementExpired are
+        // reported before a concurrency rejection.
+        let at_device_limit =
+            i32::try_from(active_devices.len()).unwrap_or(i32::MAX) >= entitlement.max_devices;
+        if best_match.is_none() && at_device_limit {
+            if !params.allow_rebind {
+                return Err(DomainError::DeviceLimitReached {
+                    max_devices: entitlement.max_devices,
+                });
+            }
+            if active_devices.is_empty() {
+                return Err(DomainError::DeviceLimitReached {
+                    max_devices: entitlement.max_devices,
+                });
+            }
+            if entitlement.unbind_used_count >= app.unbind_max_count {
+                return Err(DomainError::RebindLimitExceeded {
+                    max_unbinds: app.unbind_max_count,
+                });
+            }
+            if matches!(
+                entitlement.kind,
+                crate::EntitlementKind::Duration | crate::EntitlementKind::Subscription
+            ) {
+                if let Some(expires_at_ms) = entitlement.expires_at_ms {
+                    let deduct_ms =
+                        app.unbind_deduct_sec
+                            .max(0)
+                            .checked_mul(1_000)
+                            .ok_or_else(|| {
+                                DomainError::InvalidInput(
+                                    "unbind_deduct_sec overflows milliseconds".to_owned(),
+                                )
+                            })?;
+                    if app.unbind_deduct_sec < 0
+                        || expires_at_ms.saturating_sub(deduct_ms) <= now_ms
+                    {
+                        return Err(if app.unbind_deduct_sec < 0 {
+                            DomainError::InvalidInput(
+                                "unbind_deduct_sec must not be negative".to_owned(),
+                            )
+                        } else {
+                            DomainError::EntitlementExpired
+                        });
+                    }
+                }
+            }
+        }
+
+        // Read-only concurrency pre-check BEFORE any device write so a
+        // RejectNew rejection (or a zero limit) never consumes rebind quota,
+        // deducts time, or unbinds an existing device.
+        let max_concurrent = entitlement.max_concurrent.max(0);
+        let max_concurrent_usize = usize::try_from(max_concurrent).unwrap_or(usize::MAX);
+        let online_snapshot = self
+            .sessions
+            .list_active_sessions_by_entitlement(workspace_id, app.id, entitlement.id)
+            .await?;
+        // A rebind will kick sessions bound to the device being unbound, so
+        // those sessions do not count against the concurrency limit.
+        let unbound_device_id = if best_match.is_none() && at_device_limit {
+            active_devices.first().map(|device| device.id)
+        } else {
+            None
+        };
+        let live: Vec<ActiveSession> = online_snapshot
+            .into_iter()
+            .filter(|session| session.expires_at_ms > now_ms)
+            .filter(|session| Some(session.device_id) != unbound_device_id)
+            .collect();
+        if max_concurrent <= 0
+            || (matches!(app.concurrency_policy, ConcurrencyPolicy::RejectNew)
+                && live.len() >= max_concurrent_usize)
+        {
+            return Err(DomainError::ConcurrencyLimitReached { max_concurrent });
         }
 
         let device_id = if let Some((device, result)) = best_match {
@@ -501,6 +626,11 @@ impl SessionService {
                 })
                 .await?;
             entitlement = rebind.entitlement.clone();
+            if let Some(expires_at_ms) = entitlement.expires_at_ms {
+                if expires_at_ms <= now_ms {
+                    return Err(DomainError::EntitlementExpired);
+                }
+            }
             for kicked_session_id in &rebind.kicked_session_ids {
                 let _ = self
                     .state
@@ -534,57 +664,43 @@ impl SessionService {
             rebind.new_device.id
         };
 
-        // ---- Concurrency control ----
-        let online = self
-            .sessions
-            .list_active_sessions_by_entitlement(workspace_id, app.id, entitlement.id)
-            .await?;
-        let live: Vec<ActiveSession> = online
-            .into_iter()
-            .filter(|session| session.expires_at_ms > now_ms)
-            .collect();
-        let max_concurrent = entitlement.max_concurrent.max(0);
-        let max_concurrent_usize = usize::try_from(max_concurrent).unwrap_or(usize::MAX);
-        if max_concurrent <= 0 || live.len() >= max_concurrent_usize {
-            match app.concurrency_policy {
-                ConcurrencyPolicy::RejectNew => {
-                    return Err(DomainError::ConcurrencyLimitReached { max_concurrent });
+        // ---- Concurrency control (EvictOldest; RejectNew was pre-checked) ----
+        if matches!(app.concurrency_policy, ConcurrencyPolicy::EvictOldest)
+            && live.len() >= max_concurrent_usize
+        {
+            let needed = live
+                .len()
+                .saturating_add(1)
+                .saturating_sub(max_concurrent_usize);
+            for session in live.iter().take(needed) {
+                let Some(current) = self
+                    .sessions
+                    .get_active_session(workspace_id, app.id, session.id)
+                    .await?
+                else {
+                    continue;
+                };
+                if current.state != SessionState::Online {
+                    continue;
                 }
-                ConcurrencyPolicy::EvictOldest => {
-                    let needed = live
-                        .len()
-                        .saturating_add(1)
-                        .saturating_sub(max_concurrent_usize);
-                    for session in live.iter().take(needed) {
-                        let _ = self
-                            .sessions
-                            .update_session_state(
-                                workspace_id,
-                                app.id,
-                                session.id,
-                                SessionState::Kicked,
-                            )
-                            .await?;
-                        let _ = self.state.remove_online_session(app.id, session.id).await;
-                        let _ = self
-                            .state
-                            .publish_session_command(SessionPushEvent::kick(
-                                app.id, session.id, now_ms,
-                            ))
-                            .await;
-                        record_audit(
-                            &self.security,
-                            workspace_id,
-                            Some(app.id),
-                            AuditActorType::System,
-                            Some(subject.id.to_string()),
-                            "session.evicted",
-                            Some(&params.client_ip),
-                            Some(serde_json::json!({"session_id": session.id})),
-                        )
-                        .await?;
-                    }
-                }
+                self.sessions
+                    .update_session_state(workspace_id, app.id, session.id, SessionState::Kicked)
+                    .await?;
+                self.state.remove_online_session(app.id, session.id).await?;
+                self.state
+                    .publish_session_command(SessionPushEvent::kick(app.id, session.id, now_ms))
+                    .await?;
+                record_audit(
+                    &self.security,
+                    workspace_id,
+                    Some(app.id),
+                    AuditActorType::System,
+                    Some(subject.id.to_string()),
+                    "session.evicted",
+                    Some(&params.client_ip),
+                    Some(serde_json::json!({"session_id": session.id})),
+                )
+                .await?;
             }
         }
 
@@ -687,6 +803,11 @@ impl SessionService {
             .ok_or(DomainError::NotFound {
                 entity: "application",
             })?;
+        if app.status != RecordStatus::Active {
+            return Err(DomainError::InvalidInput(
+                "application is not active".to_owned(),
+            ));
+        }
         check_ip_and_hwid_blacklist(
             &self.security,
             workspace_id,
@@ -734,6 +855,23 @@ impl SessionService {
             if expires_at_ms <= input.now_ms {
                 return Err(DomainError::EntitlementExpired);
             }
+        }
+        if entitlement.kind == crate::EntitlementKind::UsageCount && entitlement.remaining_uses <= 0
+        {
+            return Err(DomainError::InsufficientUsageQuota {
+                remaining: entitlement.remaining_uses,
+                requested: 1,
+            });
+        }
+        let active_devices = self
+            .sessions
+            .list_active_devices(workspace_id, app.id, entitlement.id)
+            .await?;
+        if !active_devices
+            .iter()
+            .any(|device| device.id == session.device_id)
+        {
+            return Err(DomainError::SessionRotationConflict);
         }
 
         let expected_token_hash = hash_token(&input.session_token);
@@ -808,28 +946,32 @@ impl SessionService {
                         .get_active_session(workspace_id, app.id, input.session_id)
                         .await?
                     {
-                        if current.state == SessionState::Online {
-                            let _ = self
-                                .sessions
+                        // Only a stale generation (lower rotation sequence)
+                        // against a live online session indicates a cloned or
+                        // replayed token. Random tokens at the current sequence
+                        // or naturally expired sessions are plain conflicts.
+                        if current.state == SessionState::Online
+                            && current.expires_at_ms > input.now_ms
+                            && input.rotation_seq < current.rotation_seq
+                        {
+                            self.sessions
                                 .update_session_state(
                                     workspace_id,
                                     app.id,
                                     input.session_id,
                                     SessionState::Kicked,
                                 )
-                                .await;
-                            let _ = self
-                                .state
+                                .await?;
+                            self.state
                                 .remove_online_session(app.id, input.session_id)
-                                .await;
-                            let _ = self
-                                .state
+                                .await?;
+                            self.state
                                 .publish_session_command(SessionPushEvent::kick(
                                     app.id,
                                     input.session_id,
                                     input.now_ms,
                                 ))
-                                .await;
+                                .await?;
                             record_audit(
                                 &self.security,
                                 workspace_id,
@@ -853,8 +995,21 @@ impl SessionService {
     }
 
     /// Validates the active session and atomically deducts usage quota.
+    #[allow(clippy::too_many_lines)]
     pub async fn consume_usage(&self, input: &ConsumeUsageInput) -> DomainResult<Entitlement> {
         let workspace_id = input.workspace_id;
+        let app = self
+            .applications
+            .find_application(workspace_id, input.app_id)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "application",
+            })?;
+        if app.status != RecordStatus::Active {
+            return Err(DomainError::InvalidInput(
+                "application is not active".to_owned(),
+            ));
+        }
         let session = self
             .sessions
             .get_active_session(workspace_id, input.app_id, input.session_id)
@@ -868,6 +1023,19 @@ impl SessionService {
         let presented_hash = hash_token(&input.session_token);
         if !ct_eq_str(&presented_hash, &session.token_hash) {
             return Err(DomainError::SessionRotationConflict);
+        }
+        let idempotency_key = input
+            .request_id
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|request_id| format!("{}:{request_id}", input.session_id));
+        if let Some(key) = idempotency_key.as_deref() {
+            let cache = self.consumed_requests.lock().map_err(|_| {
+                DomainError::Storage("consumption idempotency cache lock poisoned".to_owned())
+            })?;
+            if let Some(cached) = cache.get(key) {
+                return Ok(cached.entitlement.clone());
+            }
         }
         let entitlement = self
             .licensing
@@ -906,6 +1074,19 @@ impl SessionService {
                 input.now_ms,
             )
             .await?;
+        if let Some(key) = idempotency_key {
+            let mut cache = self.consumed_requests.lock().map_err(|_| {
+                DomainError::Storage("consumption idempotency cache lock poisoned".to_owned())
+            })?;
+            cache.retain(|_, entry| input.now_ms.saturating_sub(entry.stored_at_ms) < 600_000);
+            cache.insert(
+                key,
+                CachedConsumption {
+                    entitlement: updated.clone(),
+                    stored_at_ms: input.now_ms,
+                },
+            );
+        }
         record_audit(
             &self.security,
             workspace_id,
@@ -944,17 +1125,26 @@ impl SessionService {
         if !ct_eq_str(&presented_hash, &session.token_hash) {
             return Err(DomainError::SessionRotationConflict);
         }
-        let _ = self
-            .sessions
-            .update_session_state(workspace_id, app_id, session_id, SessionState::Expired)
-            .await?;
-        let _ = self.state.remove_online_session(app_id, session_id).await;
+        if session.state == SessionState::Online {
+            self.sessions
+                .update_session_state(workspace_id, app_id, session_id, SessionState::Expired)
+                .await?;
+        }
+        self.state.remove_online_session(app_id, session_id).await?;
+        let actor_id = match self
+            .licensing
+            .get_entitlement(workspace_id, app_id, session.entitlement_id)
+            .await?
+        {
+            Some(entitlement) => entitlement.subject_id.to_string(),
+            None => session.entitlement_id.to_string(),
+        };
         record_audit(
             &self.security,
             workspace_id,
             Some(app_id),
             AuditActorType::Client,
-            Some(session.entitlement_id.to_string()),
+            Some(actor_id),
             "session.logout",
             Some(client_ip),
             Some(serde_json::json!({"session_id": session_id})),
@@ -972,7 +1162,7 @@ impl SessionService {
         actor_id: Option<&str>,
         client_ip: &str,
     ) -> DomainResult<()> {
-        let _session = self
+        let session = self
             .sessions
             .get_active_session(workspace_id, app_id, session_id)
             .await?
@@ -980,15 +1170,15 @@ impl SessionService {
                 entity: "active_session",
             })?;
         let now = crate::now_ms();
-        let _ = self
-            .sessions
-            .update_session_state(workspace_id, app_id, session_id, SessionState::Kicked)
-            .await?;
-        let _ = self.state.remove_online_session(app_id, session_id).await;
-        let _ = self
-            .state
-            .publish_session_command(SessionPushEvent::kick(app_id, session_id, now))
-            .await;
+        if session.state == SessionState::Online {
+            self.sessions
+                .update_session_state(workspace_id, app_id, session_id, SessionState::Kicked)
+                .await?;
+            self.state
+                .publish_session_command(SessionPushEvent::kick(app_id, session_id, now))
+                .await?;
+        }
+        self.state.remove_online_session(app_id, session_id).await?;
         record_audit(
             &self.security,
             workspace_id,
@@ -1021,6 +1211,11 @@ impl SessionService {
             .ok_or(DomainError::NotFound {
                 entity: "application",
             })?;
+        if app.status != RecordStatus::Active {
+            return Err(DomainError::InvalidInput(
+                "application is not active".to_owned(),
+            ));
+        }
         if app.offline_lease_max_sec <= 0 {
             return Err(DomainError::OfflineLeaseDisabled);
         }
@@ -1067,9 +1262,12 @@ impl SessionService {
         }
 
         let expires_at = if input.allow_perpetual {
-            if entitlement.kind != crate::EntitlementKind::Permanent {
+            if entitlement.kind != crate::EntitlementKind::Permanent
+                || entitlement.expires_at_ms.is_some()
+            {
                 return Err(DomainError::InvalidInput(
-                    "perpetual offline lease requires a permanent entitlement".to_owned(),
+                    "perpetual offline lease requires a permanent, non-expiring entitlement"
+                        .to_owned(),
                 ));
             }
             None
@@ -1167,6 +1365,7 @@ mod tests {
             Ordering::Equal
         );
         assert_eq!(compare_semver("v2.0.0-beta", "2.0.0"), Ordering::Equal);
-        assert_eq!(compare_semver("not-a-version", "1.0.0"), Ordering::Equal);
+        assert_eq!(compare_semver("not-a-version", "1.0.0"), Ordering::Less);
+        assert_eq!(compare_semver("", "1.0.0"), Ordering::Less);
     }
 }

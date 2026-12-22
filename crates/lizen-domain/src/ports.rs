@@ -116,6 +116,9 @@ pub trait AdminRepo: Send + Sync {
         admin_id: Uuid,
         passkey_creds_json: Option<&str>,
     ) -> DomainResult<()>;
+
+    /// Counts all administrators (used by one-time bootstrap guards).
+    async fn count_admins(&self) -> DomainResult<u64>;
 }
 
 /// Application repository (key generation, envelope-encrypted private keys and
