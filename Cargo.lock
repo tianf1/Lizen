@@ -1550,7 +1550,23 @@ dependencies = [
 name = "lizen-sdk-core"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "lizen-domain",
  "lizen-proto",
+ "lizen-server",
+ "lizen-storage",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror",
+ "tokio",
+ "tungstenite 0.28.0",
+ "url",
+ "uuid",
+ "webpki-roots 1.0.12",
+ "zeroize",
 ]
 
 [[package]]

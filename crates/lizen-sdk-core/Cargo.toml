@@ -11,6 +11,24 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
 lizen-proto.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tungstenite.workspace = true
+url.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+lizen-domain.workspace = true
+lizen-server = { path = "../lizen-server" }
+lizen-storage.workspace = true
+reqwest.workspace = true
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "macros", "time", "sync"] }
 
 [lints]
 workspace = true
