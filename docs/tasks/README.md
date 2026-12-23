@@ -31,14 +31,16 @@
 ## 给 DeepSeek Harness 的标准派发口令模板
 
 ```text
-请严格阅读并遵守 `AGENTS.md` 与 `docs/tasks/T03-lizen-storage.md` 的全部要求：
-1. 从 `main` 切出新分支 `feat/t03-storage`（不要在 `main` 直接修改）。
-2. 只允许修改任务书 `Allowed Paths` 列出的路径，严禁修改 `web/`、`crates/lizen-proto/` 及任何未授权文件。
-3. 完成实现与全部单元测试后，运行任务书中列出的每一条验收命令，确认零错误、零警告。
-4. 将改动清单、关键设计说明与完整命令验收输出写入 `docs/tasks/T03-report.md`，提交至分支 `feat/t03-storage` 后汇报完成。
+请严格阅读并遵守 `AGENTS.md` 与 `docs/tasks/T10-security-hardening-and-ci.md` 的全部要求：
+1. 从 `main` 切出新分支 `feat/t10-security-hardening`（不要在 `main` 直接修改）。
+2. 只允许修改任务书 `Allowed Paths` 列出的路径，严禁修改 `web/**`、`Cargo.toml`、`Cargo.lock`、`crates/lizen-proto/`、`crates/lizen-sdk-core/`、`sdks/` 及任何未授权文件。
+3. 完成实现与全部安全回归测试后，运行任务书中列出的每一条验收命令，确认零错误、零警告。
+4. 将改动清单、关键安全边界说明与完整命令验收输出写入 `docs/tasks/T10-report.md`，提交至分支 `feat/t10-security-hardening` 后汇报完成。
 ```
 
-## 任务索引（v0.1 里程碑）
+## 任务索引
+
+### v0.1 里程碑（已收官）
 
 | 任务单 | 模块 | 分支 | 状态 | 后台接入点 |
 |---|---|---|---|---|
@@ -51,3 +53,13 @@
 | [T07](./T07-lizen-sdk-core.md) | `lizen-sdk-core` 零-tokio C ABI + 跨平台 HWID + TLS SPKI Pinning + C 头文件 | `main` (`8bd4f34`) | ✅ 已验收合并 | — |
 | [T08](./T08-language-sdks.md) | C/C++17、C#/.NET、Python 3.9+、易语言薄封装 SDK + 跨语言真实联调 | `main` (`b7ba2da`) | ✅ 已验收合并 | — |
 | [T09](./T09-release-packaging.md) | Docker / 宝塔脚本 + 三库 CI 矩阵 + `rust-embed` 单文件发行打包 + v0.1 README | `main` (`44fd945`) | ✅ 已验收合并 | v0.1 里程碑全部收官 |
+
+### v0.1.1 安全加固 & v0.2 演进规划
+
+| 任务单 | 模块 | 分支 | 状态 | 后台接入点 |
+|---|---|---|---|---|
+| [T10](./T10-security-hardening-and-ci.md) | 受信代理 CIDR & 从右往左 XFF + 防管理员锁死 DoS + 审计网络取证 + CI 全绿修复 | `feat/t10-security-hardening` | 📝 任务书已就绪，待 DeepSeek 施工 | 零 UI 变更；合并且 CI 8/8 全绿后触发正式 Release |
+| `T11`（规划） | `lizen-cloudfn` QuickJS 隔离沙箱（`rquickjs`）+ 加密远程变量 + 应用级 KV + Wire `eval_fn`/`get_vars` | `feat/t11-cloudfn` | ⏳ 待 T10 验收后出单 | 需触发后台云函数 & 远程变量 UI 接入 |
+| `T12`（规划） | 规则风控引擎（高频换绑 / 异地登录 / 爆破自动处置）+ 离线 IP 地理库 | `feat/t12-risk-engine` | ⏳ 规划中 | 需触发后台风控规则页面接入 |
+| `T13`（规划） | OpenAPI 3.1 (`utoipa`) + HMAC-SHA256 重试 Webhook 引擎 + Prometheus `/metrics` | `feat/t13-webhooks-openapi` | ⏳ 规划中 | 需触发后台 Webhook 投递日志页面接入 |
+| `T14`（规划） | 作用域化开发者 API Key + 多管理员 RBAC（`owner`/`developer`）+ `web/` v0.2 统一接入 | `feat/t14-rbac-api-keys` | ⏳ 规划中 | 架构师主导 `web/` 统一接入验收 |
