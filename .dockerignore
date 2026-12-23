@@ -1,0 +1,47 @@
+# Git metadata & local environment
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+# Rust build output
+target
+**/*.rs.bk
+*.pdb
+
+# Frontend dependencies & build output (built inside the web-builder stage)
+web/node_modules
+web/dist
+dist
+
+# Task specifications & local docs noise
+docs/tasks
+
+# Local runtime data & databases (never bake into images)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite*
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.sqlite*
+deploy/data
+
+# Python / C# / C++ SDK build artifacts
+**/__pycache__
+**/*.pyc
+**.egg-info
+sdks/csharp/**/bin
+sdks/csharp/**/obj
+sdks/cpp/build
+sdks/python/build
+sdks/python/dist
+
+# Editor / OS noise
+.DS_Store
+Thumbs.db
+.idea
+.vscode

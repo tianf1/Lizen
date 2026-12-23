@@ -1,0 +1,50 @@
+# Lizen production Compose stack (default: bundled SQLite, zero external DB).
+#
+# Usage (run from the repository root or from deploy/):
+#   1. cp deploy/.env.example deploy/.env
+#   2. Generate a master key and paste it into deploy/.env:
+#        docker run --rm ghcr.io/lizen/lizen:latest keygen
+#      or build locally first and run:
+#        docker build -f deploy/Dockerfile -t lizen:local .
+#        docker run --rm lizen:local keygen
+#   3. mkdir -p deploy/data && sudo chown 65532:65532 deploy/data (Linux hosts)
+#   4. export LIZEN_INIT_PASSWORD via a hidden prompt and run the one-time init:
+#        read -r -s LIZEN_INIT_PASSWORD && export LIZEN_INIT_PASSWORD
+#        docker compose -f deploy/docker-compose.yml run --rm -e LIZEN_INIT_PASSWORD \
+#          lizen init --email admin@example.com
+#        unset LIZEN_INIT_PASSWORD
+#   5. docker compose -f deploy/docker-compose.yml up -d --build
+#
+# The port is bound to loopback by default; terminate HTTPS with Nginx/Caddy or
+# the Baota panel in front of it and set LIZEN_TRUST_PROXY=true.
+
+name: lizen
+
+services:
+  lizen:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: ghcr.io/lizen/lizen:${LIZEN_VERSION:-latest}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${LIZEN_PORT:-8080}:8080"
+    environment:
+      LIZEN_MASTER_KEY: ${LIZEN_MASTER_KEY:?Run lizen keygen to set LIZEN_MASTER_KEY}
+      LIZEN_PREVIOUS_MASTER_KEYS: ${LIZEN_PREVIOUS_MASTER_KEYS:-}
+      LIZEN_DATABASE_URL: sqlite:///data/lizen.db?mode=rwc
+      LIZEN_BIND: 0.0.0.0:8080
+      LIZEN_MODE: ${LIZEN_MODE:-self_hosted}
+      LIZEN_TRUST_PROXY: ${LIZEN_TRUST_PROXY:-false}
+      LIZEN_COOKIE_SECURE: ${LIZEN_COOKIE_SECURE:-true}
+      LIZEN_CORS_ORIGINS: ${LIZEN_CORS_ORIGINS:-}
+      LIZEN_COOKIE_SECRET: ${LIZEN_COOKIE_SECRET:-}
+      LIZEN_UI_DIR: ${LIZEN_UI_DIR:-}
+      RUST_LOG: ${RUST_LOG:-lizen_server=info,lizen=info}
+    user: "65532:65532"
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["./data:/data"]
+    stop_grace_period: 10s

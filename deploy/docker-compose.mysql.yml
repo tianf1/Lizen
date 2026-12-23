@@ -1,0 +1,39 @@
+# MySQL 8.4 overlay for deploy/docker-compose.yml.
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.mysql.yml up -d --build
+#
+# Set MYSQL_PASSWORD in deploy/.env first (no default password is provided).
+# The password is embedded in the connection URL, so prefer URL-safe characters
+# or percent-encode it. Use TLS or a private Docker network in production.
+
+services:
+  lizen:
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      LIZEN_DATABASE_URL: mysql://lizen:${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in deploy/.env}@mysql:3306/lizen
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: lizen
+      MYSQL_USER: lizen
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in deploy/.env}
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_PASSWORD\" mysqladmin ping -h 127.0.0.1 -u\"$$MYSQL_USER\" --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  mysql-data:

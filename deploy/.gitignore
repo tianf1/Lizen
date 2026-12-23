@@ -1,0 +1,5 @@
+# Local runtime data and secrets created by Compose / install.sh
+data/
+.env
+.env.*
+!.env.example

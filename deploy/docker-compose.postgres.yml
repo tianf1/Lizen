@@ -1,0 +1,40 @@
+# PostgreSQL 16 overlay for deploy/docker-compose.yml.
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.postgres.yml up -d --build
+#
+# Set POSTGRES_PASSWORD in deploy/.env first (no default password is provided).
+# The password is embedded in the connection URL, so prefer URL-safe characters
+# or percent-encode it. Use HTTPS/SSL or a private Docker network in production.
+
+services:
+  lizen:
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      LIZEN_DATABASE_URL: postgres://lizen:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env}@postgres:5432/lizen
+
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: lizen
+      POSTGRES_DB: lizen
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in deploy/.env}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    command:
+      - postgres
+      - -c
+      - max_connections=100
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lizen -d lizen"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  postgres-data:
