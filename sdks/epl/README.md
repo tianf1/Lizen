@@ -29,6 +29,19 @@ C ABI 的 `const char*` 和返回 JSON 一律是 **UTF-8**，而易语言 `文�
 - `lizen_sdk_version()` 返回静态只读版本字符串；
 - WebSocket 回调的 `event_json` 仅在本次回调内有效，只能 `Lizen_Utf8指针转Ansi文本` 拷贝，不能释放。
 
+### 1.3 32 位 x86 回调调用约定与栈平衡（重要）
+
+32 位 Windows 下有两套不同的调用约定，平栈方不同：
+
+- Rust 侧 `LizenPushCallback`（`extern "C"`）是 **cdecl**：由**调用方（Rust SDK 后台线程）负责平栈**。
+- 普通易语言 `.子程序` 默认是 **stdcall**：由**被调用方（该子程序自身）负责平栈**。
+
+因此**绝不能**把普通易语言子程序指针直接传给回调 API（例如直接写 `g_客户端.连接推送回调 (&推送事件回调)` 或直接调用 `lizen_ws_connect(句柄, &推送事件回调, ...)`）：C 侧按 cdecl 调用后 `ret` 不平栈，而子程序自身又按 stdcall 平栈，会造成栈指针失衡并崩溃。
+
+- **默认推荐**：易语言 32 位工程使用 **HTTP 心跳轮询模式**（`心跳()` + `扣减次数()` 等），`heartbeat_mode` 配置为 `http_heartbeat`/`hybrid`，不启用 `连接推送回调`。
+- **如确需 WebSocket 推送**：必须由 32 位 **`cdecl→stdcall` 桥接跳板子程序**转发（独立 C/汇编桥接 DLL 导出的 cdecl 跳板：保存寄存器后以 cdecl 调用易语言回调，返回前由跳板（调用方）清理参数栈），再把桥接器返回的 **cdecl 跳板函数地址**传给 `连接推送回调(桥接回调指针)`。`example_main.e.txt` 中的 `推送事件回调` 仅展示处理逻辑与 `(event_json 整数型, user_data 整数型)` 签名，示范中 `桥接回调指针 ＝ 0` 默认不启用推送回调，避免直接传 `&推送事件回调`。
+- 即便桥接后，回调里仍只允许拷贝 `event_json`（用 `Lizen_Utf8指针转Ansi文本` 或桥接层转换），**严禁释放** `event_json`，也不要在回调线程中同步重入 `连接推送回调`/`断开推送回调`/`销毁`；只设置标志，由界面线程或时钟周期事件安全销毁并降级业务。
+
 ## 2. 构建 32 位 `lizen_sdk_core.dll`
 
 易语言是 32 位 x86 进程，必须配套 32 位 x86 的 DLL（64 位 DLL 无法加载）：
@@ -71,7 +84,7 @@ target\i686-pc-windows-msvc\release\lizen_sdk_core.dll
 | `扣减次数(次数, 请求ID)` | `lizen_consume_usage` | `次数` 为长整数型；`请求ID` 可空 |
 | `登出()` | `lizen_logout` | 远端登出并清空本地会话 |
 | `校验离线租约(租约文本, 高水位时间, 最大回拨抖动秒数)` | `lizen_verify_offline_lease` | 零联网验签；高水位时间 ≤0 关闭回拨检查 |
-| `连接推送回调(回调子程序指针)` | `lizen_ws_connect` | 传入 `&推送事件回调`；先自动停旧连接再替换，失败返回假 |
+| `连接推送回调(回调子程序指针)` | `lizen_ws_connect` | **必须传入 32 位 `cdecl→stdcall` 桥接跳板返回的 cdecl 函数指针**（32 位易语言默认推荐 HTTP 心跳轮询，不启用回调）；先自动停旧连接再替换，失败返回假 |
 | `断开推送回调()` | `lizen_ws_disconnect` | 等待后台 WS 线程 join 后返回，并清空回调指针 |
 | `销毁()` | `lizen_client_free` | 严格先 `lizen_ws_disconnect`、清回调、再 `lizen_client_free`；`_销毁` 析构自动调用 |
 | `取最后状态()` / `取最后错误()` | — | 最近一次调用的状态码（整数型）与错误 JSON 文本 |
@@ -87,6 +100,7 @@ target\i686-pc-windows-msvc\release\lizen_sdk_core.dll
 ```
 
 - 回调在 SDK 的后台 WebSocket 线程执行，**不是**易语言主线程；禁止在回调里直接操作窗口/控件。
+- 32 位 x86 下不可把 `&推送事件回调` 这类普通易语言子程序指针直接传给 `连接推送回调`：易语言子程序是 stdcall（被调用方平栈），而 Rust `LizenPushCallback` 是 cdecl（调用方平栈），直接传会栈失衡崩溃；必须经 32 位 `cdecl→stdcall` 桥接跳板转发（详见 §1.3）。32 位易语言默认推荐 HTTP 心跳轮询模式。
 - 回调里只允许拷贝 `event_json`（用 `Lizen_Utf8指针转Ansi文本`），**严禁调用 `lizen_string_free`**。
 - 不要在回调内同步重入 `连接推送回调` / `断开推送回调` / `销毁`，否则会阻塞或使正在执行的回调对象被提前释放。示范中只设置 `g_已踢下线 ＝ 真`，由界面线程的时钟周期事件安全销毁并降级业务。
 - `收到 "command":"kick"` 时应立即让核心业务降级/清空会话上下文，而不是只弹一个可被拦截的提示框。

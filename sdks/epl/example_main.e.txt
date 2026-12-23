@@ -5,6 +5,9 @@
 ' 演示：配置构造 -> 卡密激活 -> 消费权益载荷 -> WebSocket 回调(kick)
 '       -> 时钟周期心跳 -> 错误码处理 -> 析构自动先断 WS 再释放
 ' 说明：本文件为 UTF-8 纯文本易语言源码，可直接粘贴进易语言 IDE。
+' 注意（32 位 Windows x86）：默认推荐 HTTP 心跳轮询模式。Rust LizenPushCallback
+' 为 cdecl（调用方平栈），而普通易语言 .子程序 为 stdcall（被调用方平栈）；
+' 若启用连接推送回调，必须经 32 位 cdecl→stdcall 桥接跳板转发，严禁直接传普通子程序指针。
 ' =====================================================================
 
 .程序集 窗口程序集_启动窗口
@@ -20,6 +23,7 @@
 .局部变量 交换公钥, 文本型
 .局部变量 卡密, 文本型
 .局部变量 状态, 整数型
+.局部变量 桥接回调指针, 整数型
 
 g_已踢下线 ＝ 假
 
@@ -51,11 +55,19 @@ g_激活结果 ＝ g_客户端.卡密激活 (卡密, 假, 真)
 ' 消费签名的权益载荷（plan_code / expires_at_ms / remaining_uses / status）
 输出调试文本 (“激活成功，权益 JSON＝” ＋ g_激活结果)
 
-' -------------------- 4. 注册 WebSocket 推送回调 --------------------
-' &推送事件回调 传入的是 EPL 子程序指针（整数型），回调签名必须为
-' (event_json 整数型, user_data 整数型)，且回调内严禁释放 event_json。
-如果真 (g_客户端.连接推送回调 (&推送事件回调) ＝ 假)
-    输出调试文本 (“连接 WS 失败：状态＝” ＋ 到文本 (g_客户端.取最后状态 ()) ＋ “，详情＝” ＋ g_客户端.取最后错误 ())
+' -------------------- 4. 可选 WebSocket 推送回调（32 位 x86 必须桥接） --------------------
+' 默认推荐 HTTP 心跳轮询模式（不调用连接推送回调）。
+' 32 位 Windows x86 下 Rust LizenPushCallback 使用 cdecl（调用方平栈），
+' 而普通易语言 .子程序 使用 stdcall（被调用方平栈）。严禁直接写
+' g_客户端.连接推送回调 (&推送事件回调)：直接传普通子程序指针会导致栈失衡崩溃。
+' 如确需 WS 推送，必须由 32 位 cdecl→stdcall 桥接跳板子程序（C/汇编桥接 DLL）转发，
+' 将桥接器提供的 cdecl 跳板地址赋给 桥接回调指针 后再注册；桥接回调内
+' 保持 (event_json 整数型, user_data 整数型) 签名，且严禁释放 event_json。
+桥接回调指针 ＝ 0
+如果真 (桥接回调指针 ≠ 0)
+    如果真 (g_客户端.连接推送回调 (桥接回调指针) ＝ 假)
+        输出调试文本 (“连接 WS 失败：状态＝” ＋ 到文本 (g_客户端.取最后状态 ()) ＋ “，详情＝” ＋ g_客户端.取最后错误 ())
+    如果真结束
 如果真结束
 
 ' -------------------- 5. 启动时钟周期心跳（示例：时钟周期=15000ms） --------------------
@@ -80,31 +92,30 @@ q ＝ #引号
 .参数 错误JSON文本, 文本型
 
 ' 业务侧按状态码精准分层处理，禁止只写无意义的“如果失败就退出”
-.判断开始 (状态码)
-    .判断 (#LIZEN_ERR_INVALID_ARG)
-        输出调试文本 (“参数/配置错误：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_NETWORK)
+.判断开始 (状态码 ＝ #LIZEN_ERR_INVALID_ARG)
+    输出调试文本 (“参数/配置错误：” ＋ 错误JSON文本)
+    .判断 (状态码 ＝ #LIZEN_ERR_NETWORK)
         输出调试文本 (“网络不可用，保留离线租约校验路径：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_TLS_PIN_MISMATCH)
+    .判断 (状态码 ＝ #LIZEN_ERR_TLS_PIN_MISMATCH)
         输出调试文本 (“证书 Pin 不匹配，立即中止连接：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_CRYPTO_VERIFY)
+    .判断 (状态码 ＝ #LIZEN_ERR_CRYPTO_VERIFY)
         输出调试文本 (“响应验签失败：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_SERVER)
+    .判断 (状态码 ＝ #LIZEN_ERR_SERVER)
         输出调试文本 (“服务端业务错误：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_SESSION_KICKED)
+    .判断 (状态码 ＝ #LIZEN_ERR_SESSION_KICKED)
         g_已踢下线 ＝ 真
         输出调试文本 (“会话被踢下线，销毁本地会话与业务上下文”)
-    .判断 (#LIZEN_ERR_LEASE_INVALID)
+    .判断 (状态码 ＝ #LIZEN_ERR_LEASE_INVALID)
         输出调试文本 (“离线租约无效：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_LEASE_EXPIRED)
+    .判断 (状态码 ＝ #LIZEN_ERR_LEASE_EXPIRED)
         输出调试文本 (“离线租约已过期：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_HWID_MISMATCH)
+    .判断 (状态码 ＝ #LIZEN_ERR_HWID_MISMATCH)
         输出调试文本 (“设备指纹不匹配：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_CLOCK_ROLLBACK)
+    .判断 (状态码 ＝ #LIZEN_ERR_CLOCK_ROLLBACK)
         输出调试文本 (“检测到系统时钟回拨：” ＋ 错误JSON文本)
-    .判断 (#LIZEN_ERR_NO_SESSION)
+    .判断 (状态码 ＝ #LIZEN_ERR_NO_SESSION)
         输出调试文本 (“当前没有有效会话”)
-    .判断 (#LIZEN_ERR_INTERNAL_PANIC)
+    .判断 (状态码 ＝ #LIZEN_ERR_INTERNAL_PANIC)
         输出调试文本 (“SDK 内部异常已隔离：” ＋ 错误JSON文本)
     .默认
         输出调试文本 (“未知错误状态＝” ＋ 到文本 (状态码) ＋ “：” ＋ 错误JSON文本)
@@ -115,6 +126,8 @@ q ＝ #引号
 .参数 user_data, 整数型
 .局部变量 事件文本, 文本型
 
+' 仅展示回调签名与处理逻辑：32 位 x86 下必须经 cdecl→stdcall 桥接跳板转发后
+' 才能被 lizen_sdk_core 的 cdecl LizenPushCallback 调用，不可直接传 &推送事件回调。
 ' 重要：event_json 是临时只读指针，只在本次回调内有效；
 ' 只拷贝成 EPL 文本，绝不可以传给 lizen_string_free！
 事件文本 ＝ Lizen_Utf8指针转Ansi文本 (event_json)
@@ -144,12 +157,12 @@ q ＝ #引号
     g_客户端.销毁 ()
     返回 ()
 如果真结束
-如果真 (状态 ≠ #LIZEN_OK)
+如果 (状态 ≠ #LIZEN_OK)
     Lizen_处理错误 (状态, g_客户端.取最后错误 ())
 否则
     ' 心跳成功：让业务逻辑直接消费心跳返回的轮换结果与公告/升级命令
     输出调试文本 (“心跳成功：” ＋ 心跳结果)
-如果真结束
+如果结束
 
 .子程序 __启动窗口_将被销毁
 ' 析构兜底：内部先 lizen_ws_disconnect 等待线程 join，再 lizen_client_free

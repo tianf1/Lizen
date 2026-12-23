@@ -790,7 +790,9 @@ public:
             return Status::LIZEN_OK;
         }
         const std::int32_t status = lizen_ws_disconnect(handle_);
-        callback_slot_.reset();
+        if (status == static_cast<std::int32_t>(Status::LIZEN_OK)) {
+            callback_slot_.reset();
+        }
         return static_cast<Status>(status);
     }
 

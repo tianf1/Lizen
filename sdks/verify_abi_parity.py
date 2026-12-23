@@ -23,6 +23,7 @@ PY_ERRORS = ROOT / "sdks" / "python" / "lizen" / "errors.py"
 CS_NATIVE = ROOT / "sdks" / "csharp" / "Lizen.Sdk" / "NativeMethods.cs"
 CS_STATUS = ROOT / "sdks" / "csharp" / "Lizen.Sdk" / "LizenStatus.cs"
 EPL_SDK = ROOT / "sdks" / "epl" / "LizenSDK.e.txt"
+EPL_EXAMPLE = ROOT / "sdks" / "epl" / "example_main.e.txt"
 
 EXPECTED_FUNCTION_COUNT = 16
 EXPECTED_STATUS_COUNT = 13
@@ -620,6 +621,49 @@ def parse_epl_commands(epl_text: str, checker: Checker) -> List[Dict[str, Any]]:
     return commands
 
 
+def check_epl_syntax(checker: Checker, text: str, label: str) -> None:
+    """Enforces basic EasyLanguage block syntax that commonly breaks IDE import."""
+
+    stack: List[Tuple[str, int]] = []
+    for lineno, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("'"):
+            continue
+        if line.startswith("如果真 ("):
+            stack.append(("如果真", lineno))
+        elif line.startswith("如果 ("):
+            stack.append(("如果", lineno))
+        elif line == "否则":
+            if stack and stack[-1][0] == "如果真":
+                checker.fail(
+                    "{}:{}: `否则` is illegal inside `如果真`; use `如果 (...) ... 否则 ... 如果结束`".format(
+                        label, lineno
+                    )
+                )
+            elif not stack:
+                checker.fail("{}:{}: `否则` without matching `如果`".format(label, lineno))
+        elif line == "如果真结束":
+            if not stack or stack[-1][0] != "如果真":
+                checker.fail("{}:{}: unmatched `如果真结束`".format(label, lineno))
+            else:
+                stack.pop()
+        elif line == "如果结束":
+            if not stack or stack[-1][0] != "如果":
+                checker.fail("{}:{}: unmatched `如果结束`".format(label, lineno))
+            else:
+                stack.pop()
+        if re.match(
+            r"^\.判断(?:开始)?\s*\(\s*[^\s()＝=≠<>＜＞≤≥]+\s*\)", line
+        ):
+            checker.fail(
+                "{}:{}: `.判断`/`.判断开始` condition must be a logical comparison, found: {}".format(
+                    label, lineno, line
+                )
+            )
+    for kind, lineno in stack:
+        checker.fail("{}:{}: unclosed `{}` block".format(label, lineno, kind))
+
+
 def check_epl(
     checker: Checker,
     order: List[str],
@@ -628,6 +672,7 @@ def check_epl(
     epl_text: Optional[str] = None,
 ) -> None:
     text = epl_text if epl_text is not None else read(EPL_SDK)
+    check_epl_syntax(checker, text, "EPL LizenSDK.e.txt")
     commands = parse_epl_commands(text, checker)
     lizen_commands = [
         command
@@ -751,6 +796,11 @@ def check_epl(
         )
 
 
+def check_epl_example(checker: Checker, example_text: Optional[str] = None) -> None:
+    text = example_text if example_text is not None else read(EPL_EXAMPLE)
+    check_epl_syntax(checker, text, "EPL example_main.e.txt")
+
+
 # ------------------------------------------------------------------- self-tests
 def run_self_tests(
     order: List[str], declarations: Dict[str, Dict[str, Any]], statuses: List[Tuple[str, int]]
@@ -760,6 +810,7 @@ def run_self_tests(
     native = read(CS_NATIVE)
     cs_status = read(CS_STATUS)
     epl = read(EPL_SDK)
+    epl_example = read(EPL_EXAMPLE)
     cpp = read(CPP_HEADER)
     failures: List[str] = []
     rejected = 0
@@ -881,6 +932,25 @@ def run_self_tests(
             lambda c, m=mutated: check_epl(c, order, declarations, statuses, epl_text=m),
         )
 
+    mutated = (
+        epl
+        + "\n如果真 (1 ＝ 1)\n    输出调试文本 (“x”)\n否则\n    输出调试文本 (“y”)\n如果真结束\n"
+    )
+    expect_rejected(
+        "EPL 如果真 ... 否则 ... 如果真结束 syntax error",
+        lambda c, m=mutated: check_epl(c, order, declarations, statuses, epl_text=m),
+    )
+    mutated = epl_example.replace(
+        ".判断开始 (状态码 ＝ #LIZEN_ERR_INVALID_ARG)", ".判断开始 (状态码)", 1
+    )
+    if mutated == epl_example:
+        failures.append("self-test setup failed: EPL judge condition mutation not applied")
+    else:
+        expect_rejected(
+            "EPL .判断开始 with a bare variable name",
+            lambda c, m=mutated: check_epl_example(c, example_text=m),
+        )
+
     mutated = cpp.replace("LIZEN_ERR_NO_SESSION = -11", "LIZEN_ERR_NO_SESSION = -12", 1)
     if mutated == cpp:
         failures.append("self-test setup failed: C++ status mutation not applied")
@@ -927,6 +997,10 @@ def main() -> int:
         (
             "EPL LizenSDK.e.txt: exact 16 @cdecl DLL commands (params/types/参考) + 13 constants",
             lambda c: check_epl(c, functions, declarations, statuses),
+        ),
+        (
+            "EPL example_main.e.txt: valid 如果/否则/如果结束 and logical .判断 conditions",
+            lambda c: check_epl_example(c),
         ),
     ):
         checker = Checker()

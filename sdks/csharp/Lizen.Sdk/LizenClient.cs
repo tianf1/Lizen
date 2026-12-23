@@ -15,6 +15,8 @@ public sealed class LizenClient : IDisposable
     private readonly LizenClientHandle _handle;
     private readonly object _wsLock = new();
     private NativeMethods.NativePushCallback? _callback;
+    [ThreadStatic]
+    private static int _wsCallbackDepth;
     private volatile bool _disposed;
 
     public LizenClient(LizenConfig config)
@@ -196,6 +198,13 @@ public sealed class LizenClient : IDisposable
         {
             throw new ArgumentNullException(nameof(callback));
         }
+        if (_wsCallbackDepth > 0)
+        {
+            throw new LizenException(
+                LizenStatus.LIZEN_ERR_INVALID_ARG,
+                "REENTRANT",
+                "WsConnect cannot be called from inside the WebSocket callback thread");
+        }
         lock (_wsLock)
         {
             EnsureOpen();
@@ -211,6 +220,7 @@ public sealed class LizenClient : IDisposable
 
             var nativeCallback = new NativeMethods.NativePushCallback(delegate(IntPtr eventJson, IntPtr userData)
             {
+                _wsCallbackDepth++;
                 try
                 {
                     string? text = Marshal.PtrToStringUTF8(eventJson);
@@ -222,6 +232,10 @@ public sealed class LizenClient : IDisposable
                 catch
                 {
                     // Never let a managed exception escape into the native WS thread.
+                }
+                finally
+                {
+                    _wsCallbackDepth--;
                 }
             });
             _callback = nativeCallback;
@@ -244,6 +258,13 @@ public sealed class LizenClient : IDisposable
     /// <summary>Stops the WS listener and releases the callback delegates after join.</summary>
     public void WsDisconnect()
     {
+        if (_wsCallbackDepth > 0)
+        {
+            throw new LizenException(
+                LizenStatus.LIZEN_ERR_INVALID_ARG,
+                "REENTRANT",
+                "WsDisconnect cannot be called from inside the WebSocket callback thread");
+        }
         lock (_wsLock)
         {
             if (_disposed)
@@ -263,7 +284,10 @@ public sealed class LizenClient : IDisposable
     public void Dispose()
     {
         DisposeCore();
-        GC.SuppressFinalize(this);
+        if (_disposed)
+        {
+            GC.SuppressFinalize(this);
+        }
     }
 
     ~LizenClient()
@@ -280,6 +304,12 @@ public sealed class LizenClient : IDisposable
 
     private void DisposeCore()
     {
+        if (_wsCallbackDepth > 0)
+        {
+            // Never tear down the handle/delegate from inside the callback that
+            // is currently executing on this thread.
+            return;
+        }
         lock (_wsLock)
         {
             if (_disposed)
