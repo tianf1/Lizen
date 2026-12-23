@@ -1,0 +1,408 @@
+//! Shared application state, router assembly, security headers, CORS, and
+//! static/API fallback isolation.
+
+use std::sync::Arc;
+
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use lizen_domain::{
+    AdminAuthService, AdminRepo, ApplicationRepo, AuditActorType, AuditLog, LicensingRepo,
+    LicensingService, PasswordHasher, SecurityRepo, SessionRepo, SessionService, StateStore,
+    WireGateway, WorkspaceRepo,
+};
+use lizen_proto::MasterKeyRing;
+use tower_http::cors::{AllowOrigin, CorsLayer};
+
+use crate::admin;
+use crate::auth::{self, AdminSessionStore, ChallengeStore, ServerCrypto};
+use crate::config::ServerConfig;
+use crate::error::ApiError;
+use crate::static_ui::StaticUi;
+use crate::wire::{self, ServerWsTicketPort, WsTicketStore};
+
+const ADMIN_BODY_LIMIT: usize = 256 * 1024;
+const RPC_BODY_LIMIT: usize = 64 * 1024;
+
+/// Shared runtime state for every route handler. Cheap to clone via `Arc`.
+#[derive(Clone)]
+pub struct AppState {
+    pub(crate) store: Arc<lizen_storage::SeaOrmStore>,
+    pub(crate) state_store: Arc<dyn StateStore>,
+    pub(crate) workspaces: Arc<dyn WorkspaceRepo>,
+    pub(crate) admins: Arc<dyn AdminRepo>,
+    pub(crate) applications: Arc<dyn ApplicationRepo>,
+    pub(crate) licensing_repo: Arc<dyn LicensingRepo>,
+    pub(crate) sessions_repo: Arc<dyn SessionRepo>,
+    pub(crate) security: Arc<dyn SecurityRepo>,
+    pub(crate) admin_auth: Arc<AdminAuthService>,
+    pub(crate) licensing: Arc<LicensingService>,
+    pub(crate) sessions: Arc<SessionService>,
+    pub(crate) wire: Arc<WireGateway>,
+    pub(crate) config: ServerConfig,
+    pub(crate) admin_sessions: AdminSessionStore,
+    pub(crate) challenges: ChallengeStore,
+    pub(crate) crypto: Arc<ServerCrypto>,
+    pub(crate) ws_tickets: WsTicketStore,
+    pub(crate) static_ui: StaticUi,
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("config", &self.config)
+            .field("ui_available", &self.static_ui.is_available())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    /// Wires domain services, repositories, HMAC crypto, session caches, and
+    /// the Wire v1 gateway from concrete storage + ephemeral state stores.
+    pub fn new(
+        store: Arc<lizen_storage::SeaOrmStore>,
+        state_store: Arc<dyn StateStore>,
+        config: ServerConfig,
+        key_ring: &MasterKeyRing,
+        cookie_secret: Option<&str>,
+        hasher: PasswordHasher,
+    ) -> lizen_domain::DomainResult<Self> {
+        if config
+            .cors_origins
+            .iter()
+            .any(|origin| origin.contains('*'))
+        {
+            return Err(lizen_domain::DomainError::InvalidInput(
+                "CORS origins must be explicit; wildcard '*' is forbidden".to_owned(),
+            ));
+        }
+        let workspaces: Arc<dyn WorkspaceRepo> = store.clone();
+        let admins: Arc<dyn AdminRepo> = store.clone();
+        let applications: Arc<dyn ApplicationRepo> = store.clone();
+        let licensing_repo: Arc<dyn LicensingRepo> = store.clone();
+        let sessions_repo: Arc<dyn SessionRepo> = store.clone();
+        let security: Arc<dyn SecurityRepo> = store.clone();
+
+        let licensing = Arc::new(LicensingService::with_hasher(
+            Arc::clone(&applications),
+            Arc::clone(&licensing_repo),
+            Arc::clone(&sessions_repo),
+            Arc::clone(&security),
+            Arc::clone(&state_store),
+            hasher.clone(),
+        ));
+        let sessions = Arc::new(SessionService::new(
+            Arc::clone(&applications),
+            Arc::clone(&licensing_repo),
+            Arc::clone(&sessions_repo),
+            Arc::clone(&security),
+            Arc::clone(&state_store),
+        ));
+        let ws_tickets = WsTicketStore::new();
+        let ws_ticket_port = Arc::new(ServerWsTicketPort::new(
+            ws_tickets.clone(),
+            Arc::clone(&sessions_repo),
+        ));
+        let wire = Arc::new(
+            WireGateway::new(
+                Arc::clone(&applications),
+                Arc::clone(&security),
+                Arc::clone(&state_store),
+                Arc::clone(&licensing),
+                Arc::clone(&sessions),
+            )
+            .with_ws_ticket_port(ws_ticket_port),
+        );
+        let admin_auth = Arc::new(AdminAuthService::with_hasher(
+            workspaces.clone(),
+            admins.clone(),
+            Arc::clone(&security),
+            Arc::clone(&state_store),
+            hasher,
+        ));
+        let crypto = Arc::new(ServerCrypto::derive(key_ring, cookie_secret)?);
+        let static_ui = StaticUi::new(config.ui_dir.clone())?;
+
+        Ok(Self {
+            store,
+            state_store,
+            workspaces,
+            admins,
+            applications,
+            licensing_repo,
+            sessions_repo,
+            security,
+            admin_auth,
+            licensing,
+            sessions,
+            wire,
+            config,
+            admin_sessions: AdminSessionStore::new(),
+            challenges: ChallengeStore::new(),
+            crypto,
+            ws_tickets,
+            static_ui,
+        })
+    }
+
+    /// Returns the concrete `SeaOrmStore`.
+    #[must_use]
+    pub fn store(&self) -> &Arc<lizen_storage::SeaOrmStore> {
+        &self.store
+    }
+
+    /// Returns the ephemeral state store.
+    #[must_use]
+    pub fn state_store(&self) -> &Arc<dyn StateStore> {
+        &self.state_store
+    }
+
+    /// Returns the administrator authentication service.
+    #[must_use]
+    pub fn admin_auth(&self) -> &Arc<AdminAuthService> {
+        &self.admin_auth
+    }
+
+    /// Returns the licensing service.
+    #[must_use]
+    pub fn licensing(&self) -> &Arc<LicensingService> {
+        &self.licensing
+    }
+
+    /// Returns the session service.
+    #[must_use]
+    pub fn sessions(&self) -> &Arc<SessionService> {
+        &self.sessions
+    }
+
+    /// Returns the application repository.
+    #[must_use]
+    pub fn applications(&self) -> &Arc<dyn ApplicationRepo> {
+        &self.applications
+    }
+
+    /// Returns the active runtime configuration.
+    #[must_use]
+    pub fn config(&self) -> &ServerConfig {
+        &self.config
+    }
+}
+
+/// Builds the complete Axum router from shared [`AppState`].
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let admin_routes = Router::new()
+        .route("/api/v1/admin/auth/login", post(auth::login))
+        .route("/api/v1/admin/auth/2fa/enroll", post(auth::enroll))
+        .route("/api/v1/admin/auth/2fa/verify", post(auth::verify))
+        .route("/api/v1/admin/auth/logout", post(auth::logout))
+        .route("/api/v1/admin/auth/me", get(auth::me))
+        .route("/api/v1/admin/overview", get(admin::overview))
+        .route(
+            "/api/v1/admin/apps",
+            get(admin::list_apps).post(admin::create_app),
+        )
+        .route("/api/v1/admin/apps/{app_id}", get(admin::get_app))
+        .route(
+            "/api/v1/admin/apps/{app_id}/policy",
+            patch(admin::update_app_policy),
+        )
+        .route("/api/v1/admin/apps/{app_id}/keys", get(admin::list_keys))
+        .route(
+            "/api/v1/admin/apps/{app_id}/keys/batch",
+            post(admin::mint_keys_batch),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/keys/{key_id}/status",
+            patch(admin::update_key_status),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/subjects",
+            get(admin::list_subjects),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/subjects/{subject_id}/status",
+            patch(admin::update_subject_status),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/entitlements/{entitlement_id}/offline-lease",
+            post(admin::issue_offline_lease),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/sessions",
+            get(admin::list_sessions),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/sessions/{session_id}/kick",
+            post(admin::kick_session),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/entitlements/{entitlement_id}/devices",
+            get(admin::list_devices),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/devices/{device_id}/unbind",
+            post(admin::unbind_device),
+        )
+        .route(
+            "/api/v1/admin/blacklist",
+            get(admin::list_blacklist).post(admin::add_blacklist),
+        )
+        .route(
+            "/api/v1/admin/blacklist/{entry_id}",
+            delete(admin::remove_blacklist),
+        )
+        .route("/api/v1/admin/audit-logs", get(admin::list_audit_logs))
+        .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
+
+    let rpc_routes = Router::new()
+        .route("/v1/rpc", post(wire::rpc))
+        .layer(DefaultBodyLimit::max(RPC_BODY_LIMIT));
+
+    let cors = build_cors(&state.config);
+    Router::new()
+        .merge(admin_routes)
+        .merge(rpc_routes)
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/v1/ws", get(wire::ws))
+        .fallback(fallback)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(cors)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            security_headers,
+        ))
+        .with_state(state)
+}
+
+fn build_cors(config: &ServerConfig) -> CorsLayer {
+    let origins: Vec<HeaderValue> = config
+        .cors_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
+        .collect();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(origins))
+        .allow_credentials(true)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+}
+
+async fn security_headers(
+    State(_state): State<Arc<AppState>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let no_store = {
+        let path = request.uri().path();
+        path.starts_with("/api/v1/admin/") || path == "/api/v1/admin" || path == "/v1/rpc"
+    };
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
+    );
+    if no_store {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
+}
+
+fn is_reserved_path(path: &str) -> bool {
+    path == "/api"
+        || path.starts_with("/api/")
+        || path == "/v1"
+        || path.starts_with("/v1/")
+        || path == "/healthz"
+        || path == "/readyz"
+}
+
+async fn fallback(State(state): State<Arc<AppState>>, method: Method, uri: Uri) -> Response {
+    let path = uri.path();
+    if is_reserved_path(path) {
+        return ApiError::not_found("not found").into_response();
+    }
+    state.static_ui.serve(path, &method).await
+}
+
+async fn method_not_allowed() -> Response {
+    ApiError::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "METHOD_NOT_ALLOWED",
+        "method not allowed",
+    )
+    .into_response()
+}
+
+/// `GET /healthz` public liveness probe.
+pub async fn healthz() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol_version": lizen_proto::PROTOCOL_VERSION,
+    }))
+}
+
+/// `GET /readyz` public database readiness probe.
+pub async fn readyz(State(state): State<Arc<AppState>>) -> Response {
+    match state.store.ping().await {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({"status": "ok"}))).into_response(),
+        Err(_) => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "NOT_READY",
+            "database unavailable",
+        )
+        .into_response(),
+    }
+}
+
+impl AppState {
+    /// Appends an administrator audit entry scoped to this session.
+    pub(crate) async fn append_admin_audit(
+        &self,
+        workspace_id: uuid::Uuid,
+        app_id: Option<uuid::Uuid>,
+        admin_id: uuid::Uuid,
+        event_type: &str,
+        client_ip: &str,
+        detail: Option<serde_json::Value>,
+    ) -> Result<(), ApiError> {
+        let mut entry = AuditLog::new(
+            workspace_id,
+            app_id,
+            AuditActorType::Admin,
+            Some(admin_id.to_string()),
+            event_type,
+        );
+        entry.ip = Some(client_ip.to_owned());
+        entry.detail_json = detail.map(|value| value.to_string());
+        self.security
+            .append_audit_log(&entry)
+            .await
+            .map_err(|error| ApiError::from_domain(&error))?;
+        Ok(())
+    }
+}

@@ -376,8 +376,19 @@ impl SessionService {
         let now_ms = params.now_ms;
         // Serialize issuance per entitlement inside this process so device-limit
         // and concurrency checks are atomic with respect to each other.
-        let entitlement_lock = self.entitlement_locks.lock_for(entitlement.id);
+        let entitlement_id = entitlement.id;
+        let entitlement_lock = self.entitlement_locks.lock_for(entitlement_id);
         let _entitlement_guard = entitlement_lock.lock().await;
+        // Re-read the entitlement after acquiring the per-entitlement lock so
+        // concurrent rebind deductions or status changes are never evaluated
+        // against a stale pre-lock snapshot.
+        let mut entitlement = self
+            .licensing
+            .get_entitlement(workspace_id, app.id, entitlement_id)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "entitlement",
+            })?;
 
         check_ip_and_hwid_blacklist(
             &self.security,
@@ -430,8 +441,6 @@ impl SessionService {
                 requested: 1,
             });
         }
-
-        let mut entitlement = entitlement.clone();
 
         // ---- Device matching / binding / rebind ----
         let active_devices = self

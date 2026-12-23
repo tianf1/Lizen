@@ -54,6 +54,17 @@ tracing = "0.1"
 argon2 = "0.6"
 sha1 = "0.11"
 
+# T05 HTTP/WS server, CLI, and embedded UI
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rust-embed = "8"
+mime_guess = "2"
+futures-util = "0.3"
+tokio-tungstenite = "0.28"
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_debug_implementations = "warn"

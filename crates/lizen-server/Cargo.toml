@@ -17,5 +17,34 @@ lizen-payments.workspace = true
 lizen-proto.workspace = true
 lizen-storage.workspace = true
 
+async-trait.workspace = true
+axum.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+mime_guess.workspace = true
+moka.workspace = true
+rand.workspace = true
+rust-embed = { workspace = true, optional = true }
+sea-orm-migration.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "signal", "fs"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[features]
+default = []
+embed-ui = ["dep:rust-embed"]
+
+[dev-dependencies]
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+
 [lints]
 workspace = true

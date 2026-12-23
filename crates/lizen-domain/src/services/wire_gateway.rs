@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use lizen_proto::{
     decode_base64url_array, open_request, seal_json_response, seal_response_parts,
     validate_timestamp, AppKexPublicKey, RequestEnvelope, ResponseEnvelope, RpcRequest,
@@ -26,6 +27,66 @@ use crate::HwidFactors;
 const WIRE_RATE_LIMIT_MAX: u64 = 600;
 const WIRE_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 const NONCE_TTL: Duration = Duration::from_secs(180);
+
+/// Payload for the Wire `ws_ticket` operation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsTicketRequest {
+    /// Active session identifier.
+    pub session_id: Uuid,
+    /// Current plaintext session token proving ownership of the session.
+    pub session_token: String,
+}
+
+impl std::fmt::Debug for WsTicketRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WsTicketRequest")
+            .field("session_id", &self.session_id)
+            .field("session_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Response payload for the Wire `ws_ticket` operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsTicketOutput {
+    /// Single-use 256-bit `Base64URL` ticket.
+    pub ticket: String,
+    /// Ticket lifetime in seconds (`15`).
+    pub expires_in_sec: u32,
+    /// WebSocket upgrade path (`/v1/ws`).
+    pub ws_path: String,
+}
+
+/// Port through which the Wire gateway delegates session-bound one-time
+/// WebSocket ticket issuance to the server/runtime layer.
+#[async_trait]
+pub trait WsTicketPort: Send + Sync {
+    /// Validates the session credentials and issues a one-time ticket.
+    async fn issue_ws_ticket(
+        &self,
+        app: &crate::models::Application,
+        request: WsTicketRequest,
+        client_ip: &str,
+        now_ms: i64,
+    ) -> DomainResult<WsTicketOutput>;
+}
+
+struct DisabledWsTicketPort;
+
+#[async_trait]
+impl WsTicketPort for DisabledWsTicketPort {
+    async fn issue_ws_ticket(
+        &self,
+        _app: &crate::models::Application,
+        _request: WsTicketRequest,
+        _client_ip: &str,
+        _now_ms: i64,
+    ) -> DomainResult<WsTicketOutput> {
+        Err(DomainError::InvalidInput(
+            "ws_ticket is not enabled on this gateway".to_owned(),
+        ))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct LogoutPayload {
@@ -95,6 +156,7 @@ pub struct WireGateway {
     state: Arc<dyn StateStore>,
     licensing: Arc<LicensingService>,
     sessions: Arc<SessionService>,
+    ws_ticket_port: Arc<dyn WsTicketPort>,
 }
 
 impl std::fmt::Debug for WireGateway {
@@ -122,7 +184,16 @@ impl WireGateway {
             state,
             licensing,
             sessions,
+            ws_ticket_port: Arc::new(DisabledWsTicketPort),
         }
+    }
+
+    /// Replaces the default disabled `ws_ticket` port with a runtime-provided
+    /// ticket issuer/store implementation.
+    #[must_use]
+    pub fn with_ws_ticket_port(mut self, port: Arc<dyn WsTicketPort>) -> Self {
+        self.ws_ticket_port = port;
+        self
     }
 
     #[allow(clippy::unused_self, clippy::too_many_arguments)]
@@ -274,6 +345,17 @@ impl WireGateway {
                     )
                     .await?;
                 Ok(serde_json::json!({"logged_out": true}))
+            }
+            "ws_ticket" => {
+                let request: WsTicketRequest =
+                    serde_json::from_value(payload).map_err(|error| {
+                        DomainError::InvalidInput(format!("invalid payload: {error}"))
+                    })?;
+                let output = self
+                    .ws_ticket_port
+                    .issue_ws_ticket(app, request, client_ip, now_ms)
+                    .await?;
+                Ok(to_json_value(output)?)
             }
             _ => Err(DomainError::InvalidInput(format!("unknown op: {op}"))),
         }

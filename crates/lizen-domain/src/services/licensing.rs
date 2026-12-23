@@ -814,7 +814,7 @@ impl LicensingService {
                 return Err(DomainError::InvalidInput("email is malformed".to_owned()));
             }
         }
-        let password_hash = self.hasher.hash_password(&input.password)?;
+        let password_hash = self.hasher.hash_password_async(&input.password).await?;
         let subject = self
             .licensing
             .create_subject(&NewSubject {
@@ -854,6 +854,11 @@ impl LicensingService {
             .active_application(input.workspace_id, input.app_id)
             .await?;
         Self::ensure_auth_mode(&app, true, false)?;
+        if input.hwid_factors.is_empty() {
+            return Err(DomainError::InvalidInput(
+                "hwid_factors must not be empty".to_owned(),
+            ));
+        }
         check_ip_and_hwid_blacklist(
             &self.security,
             input.workspace_id,
@@ -1003,17 +1008,18 @@ impl LicensingService {
             .find_subject_by_username(input.workspace_id, app.id, username)
             .await?
         else {
-            let _ = self.hasher.verify_dummy(&input.password);
+            let _ = self.hasher.verify_dummy_async(&input.password).await?;
             return Err(DomainError::InvalidCredentials);
         };
         let Some(password_hash) = subject.password_hash.as_deref() else {
-            let _ = self.hasher.verify_dummy(&input.password);
+            let _ = self.hasher.verify_dummy_async(&input.password).await?;
             return Err(DomainError::InvalidCredentials);
         };
         if subject.subject_type != SubjectType::RegisteredUser
             || !self
                 .hasher
-                .verify_password(&input.password, password_hash)?
+                .verify_password_async(&input.password, password_hash)
+                .await?
         {
             return Err(DomainError::InvalidCredentials);
         }
@@ -1107,23 +1113,56 @@ impl LicensingService {
             }
             session_subject
         } else if let Some(password) = input.password.as_deref() {
+            // Password-mode recharge performs the same tier of IP + account
+            // rate limiting as account login before touching Argon2id, so an
+            // attacker cannot bypass login throttles to amplify password
+            // verification through the wire recharge operation.
+            let ip_bucket = format!("recharge:ip:{}:{}", app.id, input.client_ip);
+            let account_bucket = format!("recharge:account:{}:{}", app.id, input.subject_id);
+            let combined_bucket = format!(
+                "recharge:{}:{}:{}",
+                app.id, input.client_ip, input.subject_id
+            );
+            for (bucket, max_requests, window) in [
+                (ip_bucket.as_str(), LOGIN_IP_RATE_MAX, LOGIN_RATE_WINDOW),
+                (
+                    account_bucket.as_str(),
+                    LOGIN_ACCOUNT_RATE_MAX,
+                    LOGIN_ACCOUNT_WINDOW,
+                ),
+                (combined_bucket.as_str(), LOGIN_RATE_MAX, LOGIN_RATE_WINDOW),
+            ] {
+                let decision = self
+                    .state
+                    .check_rate_limit(bucket, max_requests, window)
+                    .await?;
+                if !decision.allowed {
+                    return Err(DomainError::RateLimited {
+                        reset_after_ms: decision.reset_after_ms,
+                    });
+                }
+            }
             let Some(subject) = self
                 .licensing
                 .get_subject(input.workspace_id, app.id, input.subject_id)
                 .await?
             else {
-                let _ = self.hasher.verify_dummy(password);
+                let _ = self.hasher.verify_dummy_async(password).await?;
                 return Err(DomainError::InvalidCredentials);
             };
             if subject.subject_type != SubjectType::RegisteredUser {
-                let _ = self.hasher.verify_dummy(password);
+                let _ = self.hasher.verify_dummy_async(password).await?;
                 return Err(DomainError::InvalidCredentials);
             }
             let Some(password_hash) = subject.password_hash.as_deref() else {
-                let _ = self.hasher.verify_dummy(password);
+                let _ = self.hasher.verify_dummy_async(password).await?;
                 return Err(DomainError::InvalidCredentials);
             };
-            if !self.hasher.verify_password(password, password_hash)? {
+            if !self
+                .hasher
+                .verify_password_async(password, password_hash)
+                .await?
+            {
                 return Err(DomainError::InvalidCredentials);
             }
             subject

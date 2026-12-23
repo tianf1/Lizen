@@ -1,0 +1,1918 @@
+//! T05 end-to-end integration tests against real `SeaOrmStore` (`SQLite`),
+//! `InMemoryStateStore`, and a real Axum TCP listener.
+
+#![allow(clippy::wildcard_imports)]
+#![allow(clippy::too_many_lines)]
+#![allow(clippy::expect_used)]
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::panic)]
+#![allow(clippy::items_after_statements)]
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::needless_pass_by_value)]
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::http::{HeaderMap, StatusCode};
+use futures_util::StreamExt as _;
+use lizen_domain::*;
+use lizen_proto::{
+    build_hwid_factors, decode_base64url_array, seal_json_request, verify_offline_lease,
+    AppKexPublicKey, AppSignPublicKey, MasterKey, MasterKeyRing, ResponseEnvelope, RpcRequest,
+    RpcResponse,
+};
+use lizen_server::config::{parse_master_key, ServerConfig, ServerMode};
+use lizen_server::{build_router, AppState};
+use lizen_storage::{InMemoryStateStore, ReencryptReport, SeaOrmStore};
+use reqwest::{Client, Method};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+
+const ADMIN_EMAIL: &str = "admin@example.com";
+const ADMIN_PASSWORD: &str = "AdminPass!234";
+
+struct TempDb {
+    path: PathBuf,
+}
+
+impl TempDb {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "lizen-t05-{name}-{}-{}.sqlite",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        Self { path }
+    }
+
+    fn url(&self) -> String {
+        format!("sqlite://{}?mode=rwc", self.path.display())
+    }
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+        }
+    }
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "lizen-t05-cli-{name}-{}-{}",
+            std::process::id(),
+            Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct TestServer {
+    _db: TempDb,
+    store: Arc<SeaOrmStore>,
+    state_store: Arc<InMemoryStateStore>,
+    app_state: Arc<AppState>,
+    addr: SocketAddr,
+    base: String,
+    handle: JoinHandle<()>,
+    workspace_id: Uuid,
+    admin_id: Uuid,
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn start_server(name: &str, adjust: impl FnOnce(&mut ServerConfig)) -> TestServer {
+    let db = TempDb::new(name);
+    let key_ring = Arc::new(MasterKeyRing::new(
+        MasterKey::generate("k1").expect("master key"),
+    ));
+    let store = Arc::new(
+        SeaOrmStore::connect_and_migrate(&db.url(), Arc::clone(&key_ring))
+            .await
+            .expect("migrate"),
+    );
+    let state_store = Arc::new(InMemoryStateStore::new());
+    let mut config = ServerConfig {
+        database_url: db.url(),
+        bind: "127.0.0.1:0".to_owned(),
+        mode: ServerMode::SelfHosted,
+        trust_proxy: false,
+        cookie_secure: false,
+        cors_origins: Vec::new(),
+        ui_dir: None,
+    };
+    adjust(&mut config);
+    let app_state = Arc::new(
+        AppState::new(
+            Arc::clone(&store),
+            Arc::clone(&state_store) as Arc<dyn StateStore>,
+            config,
+            &key_ring,
+            None,
+            PasswordHasher::testing(),
+        )
+        .expect("app state"),
+    );
+    let admin = app_state
+        .admin_auth()
+        .bootstrap_admin(&BootstrapAdminInput::new(ADMIN_EMAIL, ADMIN_PASSWORD))
+        .await
+        .expect("bootstrap admin");
+    let workspace_id = admin.workspace_id.expect("workspace id");
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    let router = build_router(Arc::clone(&app_state));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    TestServer {
+        _db: db,
+        store,
+        state_store,
+        app_state,
+        addr,
+        base: format!("http://{addr}"),
+        handle,
+        workspace_id,
+        admin_id: admin.id,
+    }
+}
+
+fn http_client() -> Client {
+    Client::builder()
+        .cookie_store(true)
+        .build()
+        .expect("http client")
+}
+
+async fn expect_json(response: reqwest::Response, expected: StatusCode) -> (Value, HeaderMap) {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let text = response.text().await.expect("response text");
+    assert_eq!(status, expected, "unexpected status; body={text}");
+    let value: Value =
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("invalid JSON: {error}: {text}"));
+    (value, headers)
+}
+
+async fn admin_http(
+    client: &Client,
+    base: &str,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> reqwest::Response {
+    let mut request = client
+        .request(method, format!("{base}{path}"))
+        .bearer_auth(token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    request.send().await.expect("admin request")
+}
+
+async fn admin_ok(
+    client: &Client,
+    base: &str,
+    token: &str,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> (Value, HeaderMap) {
+    let response = admin_http(client, base, token, method, path, body).await;
+    expect_json(response, StatusCode::OK).await
+}
+
+async fn login_and_enroll(client: &Client, base: &str) -> String {
+    let response = client
+        .post(format!("{base}/api/v1/admin/auth/login"))
+        .json(&json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}))
+        .send()
+        .await
+        .expect("login request");
+    let (body, _) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["status"], "requires_2fa_enrollment");
+    let challenge = body["challenge_token"]
+        .as_str()
+        .expect("challenge")
+        .to_owned();
+    let secret = body["totp_secret"].as_str().expect("secret").to_owned();
+    let code = TotpService::new()
+        .generate_code(&secret, lizen_server::unix_secs())
+        .expect("code");
+    let response = client
+        .post(format!("{base}/api/v1/admin/auth/2fa/enroll"))
+        .json(&json!({
+            "challenge_token": challenge,
+            "totp_secret": secret,
+            "code": code,
+        }))
+        .send()
+        .await
+        .expect("enroll request");
+    let (body, _) = expect_json(response, StatusCode::OK).await;
+    body["session_token"]
+        .as_str()
+        .expect("session token")
+        .to_owned()
+}
+
+async fn create_app(client: &Client, base: &str, token: &str, body: Value) -> Value {
+    let (response, _) = admin_ok(
+        client,
+        base,
+        token,
+        Method::POST,
+        "/api/v1/admin/apps",
+        Some(body),
+    )
+    .await;
+    response["app"].clone()
+}
+
+async fn mint_keys(client: &Client, base: &str, token: &str, app_id: &str, body: Value) -> Value {
+    let (response, _) = admin_ok(
+        client,
+        base,
+        token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/keys/batch"),
+        Some(body),
+    )
+    .await;
+    response
+}
+
+fn factors_with(app_id: Uuid, suffix: &str) -> HwidFactors {
+    let board = format!("BOARD-{suffix}");
+    let disk = format!("DISK-{suffix}");
+    let os = format!("OS-{suffix}");
+    let cpu = format!("CPU-{suffix}");
+    build_hwid_factors(
+        app_id,
+        [
+            ("board_uuid", board.as_str()),
+            ("disk_serial", disk.as_str()),
+            ("os_machine_id", os.as_str()),
+            ("cpu_sig", cpu.as_str()),
+        ],
+    )
+}
+
+async fn rpc_call(
+    client: &Client,
+    base: &str,
+    app_id: Uuid,
+    kex_pub: &str,
+    sign_pub: &str,
+    op: &str,
+    payload: Value,
+    ts: i64,
+) -> RpcResponse<Value> {
+    let request = RpcRequest {
+        op: op.to_owned(),
+        sdk_version: "t05-test/0.1.0".to_owned(),
+        payload,
+    };
+    let kex = AppKexPublicKey::from_base64url(kex_pub).expect("kex pub");
+    let sign = AppSignPublicKey::from_base64url(sign_pub).expect("sign pub");
+    let (envelope, session) =
+        seal_json_request(app_id, &kex, sign, ts, &request).expect("seal request");
+    let response = client
+        .post(format!("{base}/v1/rpc"))
+        .json(&envelope)
+        .send()
+        .await
+        .expect("rpc request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_envelope: ResponseEnvelope = response.json().await.expect("response envelope");
+    session
+        .open_json_response::<RpcResponse<Value>>(&response_envelope)
+        .expect("open response")
+}
+
+fn assert_security_headers(headers: &HeaderMap) {
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers
+            .get("x-frame-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers
+            .get("referrer-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("strict-origin-when-cross-origin")
+    );
+    assert_eq!(
+        headers
+            .get("permissions-policy")
+            .and_then(|value| value.to_str().ok()),
+        Some("camera=(), microphone=(), geolocation=()")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_health_ready_security_headers_and_api_404_isolation() {
+    let ui_dir = TempDir::new("ui");
+    std::fs::write(
+        ui_dir.path.join("index.html"),
+        "<!doctype html><html><body>lizen-spa</body></html>",
+    )
+    .expect("write index");
+    std::fs::create_dir_all(ui_dir.path.join("assets")).expect("assets dir");
+    std::fs::write(ui_dir.path.join("assets/app.js"), "console.log('lizen');")
+        .expect("write asset");
+    let ui_path = ui_dir.path.clone();
+    let server = start_server("health", move |config| {
+        config.ui_dir = Some(ui_path);
+    })
+    .await;
+    let client = http_client();
+
+    let response = client
+        .get(format!("{}/healthz", server.base))
+        .send()
+        .await
+        .expect("healthz");
+    let (body, headers) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["protocol_version"], 1);
+    assert_security_headers(&headers);
+
+    let response = client
+        .get(format!("{}/readyz", server.base))
+        .send()
+        .await
+        .expect("readyz");
+    let (body, headers) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["status"], "ok");
+    assert_security_headers(&headers);
+
+    let response = client
+        .get(format!("{}/api/v1/admin/does-not-exist", server.base))
+        .send()
+        .await
+        .expect("missing admin api");
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.contains("application/json")),
+        Some(true)
+    );
+    let (body, headers) = expect_json(response, StatusCode::NOT_FOUND).await;
+    assert_eq!(body["error"]["code"], "NOT_FOUND");
+    assert!(!body.to_string().contains("<html"));
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_security_headers(&headers);
+
+    let response = client
+        .get(format!("{}/v1/does-not-exist", server.base))
+        .send()
+        .await
+        .expect("missing wire api");
+    let (body, headers) = expect_json(response, StatusCode::NOT_FOUND).await;
+    assert_eq!(body["error"]["code"], "NOT_FOUND");
+    assert_security_headers(&headers);
+
+    let response = client
+        .get(format!("{}/", server.base))
+        .send()
+        .await
+        .expect("spa index");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache")
+    );
+    let html = response.text().await.expect("html");
+    assert!(html.contains("lizen-spa"));
+
+    let response = client
+        .get(format!("{}/assets/app.js", server.base))
+        .send()
+        .await
+        .expect("asset");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("public, max-age=31536000, immutable")
+    );
+
+    let response = client
+        .get(format!("{}/dashboard", server.base))
+        .send()
+        .await
+        .expect("spa route");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response
+        .text()
+        .await
+        .expect("spa route body")
+        .contains("lizen-spa"));
+
+    // Admin body limit is 256 KiB; oversized payloads are rejected before JSON parsing.
+    let oversized = format!("{{\"email\":\"{}\"}}", "a".repeat(300 * 1024));
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/login", server.base))
+        .header("content-type", "application/json")
+        .body(oversized)
+        .send()
+        .await
+        .expect("oversized admin body");
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_admin_mandatory_2fa_full_http_lifecycle() {
+    let server = start_server("twofa", |_| {}).await;
+    let client = http_client();
+    let totp = TotpService::new();
+
+    // Password step must not issue an admin session cookie.
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/login", server.base))
+        .json(&json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}))
+        .send()
+        .await
+        .expect("login");
+    let (body, headers) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["status"], "requires_2fa_enrollment");
+    let challenge_one = body["challenge_token"]
+        .as_str()
+        .expect("challenge")
+        .to_owned();
+    let secret = body["totp_secret"].as_str().expect("secret").to_owned();
+    assert!(body["otpauth_uri"].as_str().expect("uri").contains(&secret));
+    assert!(!headers.contains_key("set-cookie"));
+
+    // Challenge token is never accepted as a full admin session.
+    let response = client
+        .get(format!("{}/api/v1/admin/apps", server.base))
+        .bearer_auth(&challenge_one)
+        .send()
+        .await
+        .expect("challenge bearer");
+    let (body, _) = expect_json(response, StatusCode::UNAUTHORIZED).await;
+    assert_eq!(body["error"]["code"], "UNAUTHORIZED");
+    let response = Client::new()
+        .get(format!("{}/api/v1/admin/apps", server.base))
+        .header("cookie", format!("lizen_admin_session={challenge_one}"))
+        .send()
+        .await
+        .expect("challenge cookie");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    let code = totp
+        .generate_code(&secret, lizen_server::unix_secs())
+        .expect("enroll code");
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/2fa/enroll", server.base))
+        .json(&json!({
+            "challenge_token": challenge_one,
+            "totp_secret": secret,
+            "code": code,
+        }))
+        .send()
+        .await
+        .expect("enroll");
+    let (body, headers) = expect_json(response, StatusCode::OK).await;
+    let session_one = body["session_token"]
+        .as_str()
+        .expect("session token")
+        .to_owned();
+    let cookie = headers
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("set-cookie")
+        .to_owned();
+    assert!(cookie.contains("lizen_admin_session="));
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("SameSite=Lax"));
+    assert!(cookie.contains("Path=/"));
+    assert!(!body.to_string().contains("password_hash"));
+    assert!(!body.to_string().contains("totp_secret_enc"));
+
+    // Cookie jar drives /auth/me and the DTO is sanitized.
+    let response = client
+        .get(format!("{}/api/v1/admin/auth/me", server.base))
+        .send()
+        .await
+        .expect("me");
+    let (body, _) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["admin"]["email"], ADMIN_EMAIL);
+    assert_eq!(body["admin"]["has_totp"], true);
+    assert_eq!(body["workspace"]["slug"], "default");
+    assert_eq!(body["server_mode"], "self_hosted");
+    let text = body.to_string();
+    assert!(!text.contains("password_hash"));
+    assert!(!text.contains("totp_secret_enc"));
+
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/logout", server.base))
+        .send()
+        .await
+        .expect("logout");
+    let (body, headers) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["logged_out"], true);
+    assert!(headers
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.contains("Max-Age=0")));
+    // The revoked old cookie is rejected.
+    let response = Client::new()
+        .get(format!("{}/api/v1/admin/auth/me", server.base))
+        .header("cookie", format!("lizen_admin_session={session_one}"))
+        .send()
+        .await
+        .expect("old cookie");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Second login: password step only yields a verification challenge.
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/login", server.base))
+        .json(&json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}))
+        .send()
+        .await
+        .expect("login 2");
+    let (body, headers) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["status"], "requires_2fa_verification");
+    assert_eq!(body["has_totp"], true);
+    assert_eq!(body["has_passkey"], false);
+    assert!(!headers.contains_key("set-cookie"));
+    let challenge_two = body["challenge_token"]
+        .as_str()
+        .expect("challenge")
+        .to_owned();
+
+    // Enrollment consumed the current TOTP step; use the next step now.
+    let next_step_code = totp
+        .generate_code(&secret, lizen_server::unix_secs() + 30)
+        .expect("verify code");
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/2fa/verify", server.base))
+        .json(&json!({"challenge_token": challenge_two, "code": next_step_code}))
+        .send()
+        .await
+        .expect("verify");
+    let (body, _) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["admin"]["email"], ADMIN_EMAIL);
+    assert!(!body.to_string().contains("password_hash"));
+    assert!(!body.to_string().contains("totp_secret_enc"));
+
+    // Replaying the consumed challenge token is rejected.
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/2fa/verify", server.base))
+        .json(&json!({"challenge_token": challenge_two, "code": next_step_code}))
+        .send()
+        .await
+        .expect("replay challenge");
+    let (body, _) = expect_json(response, StatusCode::UNAUTHORIZED).await;
+    assert_eq!(body["error"]["code"], "INVALID_CHALLENGE");
+
+    // A fresh challenge with the already-consumed TOTP step is rejected.
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/login", server.base))
+        .json(&json!({"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}))
+        .send()
+        .await
+        .expect("login 3");
+    let (body, _) = expect_json(response, StatusCode::OK).await;
+    let challenge_three = body["challenge_token"]
+        .as_str()
+        .expect("challenge")
+        .to_owned();
+    let response = client
+        .post(format!("{}/api/v1/admin/auth/2fa/verify", server.base))
+        .json(&json!({"challenge_token": challenge_three, "code": next_step_code}))
+        .send()
+        .await
+        .expect("replay totp");
+    let (body, _) = expect_json(response, StatusCode::CONFLICT).await;
+    assert_eq!(body["error"]["code"], "REPLAY_DETECTED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization() {
+    let server = start_server("crud", |_| {}).await;
+    let client = http_client();
+    let token = login_and_enroll(&client, &server.base).await;
+
+    let app = create_app(
+        &client,
+        &server.base,
+        &token,
+        json!({
+            "name": "CRUD App",
+            "slug": "crud-app",
+            "auth_mode": "license_key",
+            "heartbeat_mode": "http_heartbeat",
+            "hwid_match_mode": "strict",
+            "offline_lease_max_sec": 86_400,
+        }),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("app uuid");
+    let sign_pub = app["sign_pub_key"].as_str().expect("sign pub").to_owned();
+    let kex_pub = app["kex_pub_key"].as_str().expect("kex pub").to_owned();
+    assert!(!app.to_string().contains("priv_key"));
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        "/api/v1/admin/apps",
+        None,
+    )
+    .await;
+    assert_eq!(body["apps"].as_array().expect("apps").len(), 1);
+    assert!(!body.to_string().contains("priv_key"));
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/policy"),
+        Some(json!({
+            "latest_version": "1.2.3",
+            "min_supported_version": "1.0.0",
+            "announcement_md": "Hello T05",
+            "offline_lease_max_sec": 86_400,
+        })),
+    )
+    .await;
+    assert_eq!(body["app"]["latest_version"], "1.2.3");
+    assert_eq!(body["app"]["announcement_md"], "Hello T05");
+
+    let response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/keys/batch"),
+        Some(json!({
+            "prefix": "LZN",
+            "quantity": 4,
+            "kind": "duration",
+            "grant_duration_sec": 3_600,
+            "grant_uses": 0,
+            "plan_code": "pro",
+            "max_devices": 1,
+            "max_concurrent": 1,
+        })),
+    )
+    .await;
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let (batch, _) = expect_json(response, StatusCode::OK).await;
+    let batch_id = batch["batch_id"].as_str().expect("batch").to_owned();
+    let keys = batch["keys"].as_array().expect("keys").clone();
+    let plaintext: Vec<String> = batch["plaintext_keys"]
+        .as_array()
+        .expect("plaintext")
+        .iter()
+        .map(|value| value.as_str().expect("key").to_owned())
+        .collect();
+    assert_eq!(keys.len(), 4);
+    assert_eq!(plaintext.len(), 4);
+    for key in &keys {
+        assert!(key.get("key_hash").is_none());
+    }
+    let key_ids: Vec<String> = keys
+        .iter()
+        .map(|key| key["id"].as_str().expect("key id").to_owned())
+        .collect();
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!(
+            "/api/v1/admin/apps/{app_id}/keys?batch_id={batch_id}&status=unused&limit=10&offset=0"
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(body["keys"].as_array().expect("keys").len(), 4);
+    let keys_text = body.to_string();
+    assert!(!keys_text.contains("key_hash"));
+    for plain in &plaintext {
+        assert!(!keys_text.contains(plain));
+    }
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/keys/{}/status", key_ids[1]),
+        Some(json!({"status": "frozen", "revoke_entitlement": false})),
+    )
+    .await;
+    assert_eq!(body["key"]["status"], "frozen");
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/keys/{}/status", key_ids[2]),
+        Some(json!({"status": "revoked", "revoke_entitlement": false})),
+    )
+    .await;
+    assert_eq!(body["key"]["status"], "revoked");
+
+    let factors = factors_with(app_uuid, "crud");
+    let activation = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "activate_key",
+        json!({
+            "license_key": plaintext[0],
+            "hwid_factors": &factors,
+            "client_version": "1.0.0",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(activation.ok, "activation failed: {:?}", activation.message);
+    let data = activation.data.expect("activation data");
+    let session_id = data["session_id"].as_str().expect("session id").to_owned();
+    let subject_id = data["subject_id"].as_str().expect("subject id").to_owned();
+    let entitlement_id = data["entitlement_id"]
+        .as_str()
+        .expect("entitlement id")
+        .to_owned();
+    let device_id = data["device_id"].as_str().expect("device id").to_owned();
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/subjects?limit=10&offset=0"),
+        None,
+    )
+    .await;
+    let subjects_text = body.to_string();
+    assert!(!subjects_text.contains("password_hash"));
+    assert_eq!(body["subjects"].as_array().expect("subjects").len(), 1);
+    assert_eq!(body["subjects"][0]["id"], subject_id);
+    assert_eq!(body["subjects"][0]["entitlements"][0]["id"], entitlement_id);
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/entitlements/{entitlement_id}/devices"),
+        None,
+    )
+    .await;
+    assert_eq!(body["devices"].as_array().expect("devices").len(), 1);
+    assert_eq!(body["devices"][0]["id"], device_id);
+
+    let (body, headers) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/entitlements/{entitlement_id}/offline-lease"),
+        Some(json!({
+            "hwid_factors": &factors,
+            "duration_sec": 600,
+            "features": ["pro", "export"],
+        })),
+    )
+    .await;
+    assert_eq!(
+        headers
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let lease = body["lease"].as_str().expect("lease").to_owned();
+    let sign_public = AppSignPublicKey::from_base64url(&sign_pub).expect("sign public");
+    let verified = verify_offline_lease(
+        &lease,
+        app_uuid,
+        &sign_public,
+        &factors,
+        lizen_server::unix_secs(),
+        None,
+        0,
+    )
+    .expect("verify offline lease");
+    assert_eq!(verified.payload.entitlement_id.to_string(), entitlement_id);
+    assert_eq!(verified.payload.features, vec!["pro", "export"]);
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/sessions"),
+        None,
+    )
+    .await;
+    assert_eq!(body["sessions"].as_array().expect("sessions").len(), 1);
+    assert_eq!(body["sessions"][0]["id"], session_id);
+    assert!(!body.to_string().contains("token_hash"));
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/subjects/{subject_id}/status"),
+        Some(json!({
+            "status": "banned",
+            "ban_reason": "abuse test",
+            "kick_sessions": true,
+        })),
+    )
+    .await;
+    assert_eq!(body["subject"]["status"], "banned");
+    assert_eq!(body["subject"]["ban_reason"], "abuse test");
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/sessions"),
+        None,
+    )
+    .await;
+    assert!(body["sessions"].as_array().expect("sessions").is_empty());
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/devices/{device_id}/unbind"),
+        None,
+    )
+    .await;
+    assert_eq!(body["device"]["status"], "unbound");
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/entitlements/{entitlement_id}/devices"),
+        None,
+    )
+    .await;
+    assert!(body["devices"].as_array().expect("devices").is_empty());
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        "/api/v1/admin/blacklist",
+        Some(json!({
+            "app_id": app_id,
+            "target_type": "ip",
+            "target_value": "198.51.100.7",
+            "reason": "test block",
+        })),
+    )
+    .await;
+    let entry_id = body["entry"]["id"].as_str().expect("entry id").to_owned();
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/blacklist?app_id={app_id}&include_global=true"),
+        None,
+    )
+    .await;
+    assert_eq!(body["entries"].as_array().expect("entries").len(), 1);
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::DELETE,
+        &format!("/api/v1/admin/blacklist/{entry_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(body["removed"], true);
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/blacklist?app_id={app_id}&include_global=true"),
+        None,
+    )
+    .await;
+    assert!(body["entries"].as_array().expect("entries").is_empty());
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        "/api/v1/admin/overview",
+        None,
+    )
+    .await;
+    let counts = &body["counts"];
+    assert_eq!(counts["total_apps"], 1);
+    assert_eq!(counts["active_apps"], 1);
+    assert_eq!(counts["total_subjects"], 1);
+    assert_eq!(counts["unused_keys"], 1);
+    assert_eq!(counts["redeemed_keys"], 1);
+    assert_eq!(counts["online_sessions"], 0);
+    assert!(
+        body["recent_audit_logs"]
+            .as_array()
+            .expect("recent logs")
+            .len()
+            <= 10
+    );
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/audit-logs?app_id={app_id}&limit=200&offset=0"),
+        None,
+    )
+    .await;
+    let logs = body["audit_logs"].as_array().expect("audit logs");
+    let mut timestamps: Vec<i64> = logs
+        .iter()
+        .map(|log| log["created_at_ms"].as_i64().expect("timestamp"))
+        .collect();
+    let sorted = {
+        let mut copy = timestamps.clone();
+        copy.sort_unstable_by(|a, b| b.cmp(a));
+        copy
+    };
+    assert_eq!(timestamps, sorted);
+    timestamps.clear();
+    let events: Vec<String> = logs
+        .iter()
+        .map(|log| log["event_type"].as_str().expect("event").to_owned())
+        .collect();
+    for expected in [
+        "app.created",
+        "app.policy_updated",
+        "keys.batch_created",
+        "key.status_changed",
+        "key.redeemed",
+        "lease.issued",
+        "subject.status_updated",
+        "session.kicked",
+        "device.unbound_by_admin",
+        "blacklist.added",
+        "blacklist.removed",
+    ] {
+        assert!(
+            events.iter().any(|event| event == expected),
+            "missing audit event {expected}; events={events:?}"
+        );
+    }
+
+    // Cookie-authenticated mutations enforce the Origin CSRF check.
+    let response = client
+        .patch(format!("{}/api/v1/admin/apps/{app_id}/policy", server.base))
+        .header("origin", "https://evil.example")
+        .json(&json!({"latest_version": "9.9.9"}))
+        .send()
+        .await
+        .expect("csrf mismatch request");
+    let (body, _) = expect_json(response, StatusCode::FORBIDDEN).await;
+    assert_eq!(body["error"]["code"], "CSRF_ORIGIN_MISMATCH");
+
+    let same_origin = format!("http://{}", server.addr);
+    let response = client
+        .patch(format!("{}/api/v1/admin/apps/{app_id}/policy", server.base))
+        .header("origin", same_origin)
+        .json(&json!({"latest_version": "1.2.4"}))
+        .send()
+        .await
+        .expect("same origin request");
+    let (body, _) = expect_json(response, StatusCode::OK).await;
+    assert_eq!(body["app"]["latest_version"], "1.2.4");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wire_v1_http_rpc_end_to_end_and_body_limit() {
+    let server = start_server("wire", |_| {}).await;
+    let client = http_client();
+    let token = login_and_enroll(&client, &server.base).await;
+
+    let app = create_app(
+        &client,
+        &server.base,
+        &token,
+        json!({"name": "Wire App", "slug": "wire-app", "auth_mode": "license_key"}),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("app uuid");
+    let kex_pub = app["kex_pub_key"].as_str().expect("kex").to_owned();
+    let sign_pub = app["sign_pub_key"].as_str().expect("sign").to_owned();
+    let keys = mint_keys(
+        &client,
+        &server.base,
+        &token,
+        &app_id,
+        json!({
+            "prefix": "WR",
+            "quantity": 1,
+            "kind": "usage_count",
+            "grant_uses": 5,
+            "plan_code": "quota",
+        }),
+    )
+    .await;
+    let license_key = keys["plaintext_keys"][0].as_str().expect("key").to_owned();
+
+    let now = lizen_server::unix_secs();
+    let activation = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "activate_key",
+        json!({
+            "license_key": license_key,
+            "hwid_factors": factors_with(app_uuid, "wire"),
+            "client_version": "1.0.0",
+        }),
+        now,
+    )
+    .await;
+    assert!(activation.ok, "activation failed: {:?}", activation.message);
+    let data = activation.data.expect("data");
+    let session_id = data["session_id"].as_str().expect("session id").to_owned();
+    let token_zero = data["session_token"].as_str().expect("token").to_owned();
+
+    let heartbeat = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "heartbeat",
+        json!({
+            "session_id": session_id,
+            "session_token": token_zero,
+            "rotation_seq": 0,
+            "client_version": "1.0.0",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(heartbeat.ok, "heartbeat failed: {:?}", heartbeat.message);
+    let heartbeat_data = heartbeat.data.expect("heartbeat data");
+    assert_eq!(heartbeat_data["rotation_seq"], 1);
+    let token_one = heartbeat_data["session_token"]
+        .as_str()
+        .expect("rotated token")
+        .to_owned();
+
+    let consume = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "consume_usage",
+        json!({
+            "session_id": session_id,
+            "session_token": token_one,
+            "amount": 2,
+            "request_id": "t05-req-1",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(consume.ok, "consume failed: {:?}", consume.message);
+    assert_eq!(consume.data.expect("consume data")["remaining_uses"], 3);
+
+    let logout = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "logout",
+        json!({"session_id": session_id, "session_token": token_one}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(logout.ok, "logout failed: {:?}", logout.message);
+    assert_eq!(logout.data.expect("logout data")["logged_out"], true);
+
+    let skewed = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "heartbeat",
+        json!({
+            "session_id": session_id,
+            "session_token": token_one,
+            "rotation_seq": 1,
+        }),
+        now - 3_600,
+    )
+    .await;
+    assert!(!skewed.ok);
+    assert_eq!(skewed.code.as_deref(), Some("CLOCK_SKEW"));
+    assert!(skewed.server_ts.is_some());
+
+    // Replay: send one valid envelope twice and decrypt the second response
+    // with the still-unused single-use ClientRequestSession.
+    let replay_request = RpcRequest {
+        op: "heartbeat".to_owned(),
+        sdk_version: "t05-test/0.1.0".to_owned(),
+        payload: json!({
+            "session_id": session_id,
+            "session_token": token_one,
+            "rotation_seq": 2,
+        }),
+    };
+    let kex = AppKexPublicKey::from_base64url(&kex_pub).expect("kex");
+    let sign = AppSignPublicKey::from_base64url(&sign_pub).expect("sign");
+    let (envelope, replay_session) = seal_json_request(
+        app_uuid,
+        &kex,
+        sign,
+        lizen_server::unix_secs(),
+        &replay_request,
+    )
+    .expect("seal replay");
+    let first = client
+        .post(format!("{}/v1/rpc", server.base))
+        .json(&envelope)
+        .send()
+        .await
+        .expect("first replay send");
+    assert_eq!(first.status(), StatusCode::OK);
+    let second = client
+        .post(format!("{}/v1/rpc", server.base))
+        .json(&envelope)
+        .send()
+        .await
+        .expect("second replay send");
+    assert_eq!(second.status(), StatusCode::OK);
+    let replay_envelope: ResponseEnvelope = second.json().await.expect("replay response");
+    let replay_response: RpcResponse<Value> = replay_session
+        .open_json_response(&replay_envelope)
+        .expect("open replay response");
+    assert!(!replay_response.ok);
+    assert_eq!(replay_response.code.as_deref(), Some("REPLAY_DETECTED"));
+
+    let oversized = format!("{{\"pad\":\"{}\"}}", "a".repeat(70 * 1024));
+    let response = client
+        .post(format!("{}/v1/rpc", server.base))
+        .header("content-type", "application/json")
+        .body(oversized)
+        .send()
+        .await
+        .expect("oversized rpc");
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_websocket_ticket_and_millisecond_kick_push() {
+    let server = start_server("ws", |_| {}).await;
+    let client = http_client();
+    let token = login_and_enroll(&client, &server.base).await;
+
+    let app = create_app(
+        &client,
+        &server.base,
+        &token,
+        json!({
+            "name": "WS App",
+            "slug": "ws-app",
+            "auth_mode": "license_key",
+            "heartbeat_mode": "websocket",
+        }),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("app uuid");
+    let kex_pub = app["kex_pub_key"].as_str().expect("kex").to_owned();
+    let sign_pub = app["sign_pub_key"].as_str().expect("sign").to_owned();
+    let keys = mint_keys(
+        &client,
+        &server.base,
+        &token,
+        &app_id,
+        json!({
+            "prefix": "WS",
+            "quantity": 1,
+            "kind": "duration",
+            "grant_duration_sec": 3_600,
+        }),
+    )
+    .await;
+    let license_key = keys["plaintext_keys"][0].as_str().expect("key").to_owned();
+
+    let activation = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "activate_key",
+        json!({
+            "license_key": license_key,
+            "hwid_factors": factors_with(app_uuid, "ws"),
+            "client_version": "1.0.0",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(activation.ok, "activation failed: {:?}", activation.message);
+    let data = activation.data.expect("data");
+    let session_id = data["session_id"].as_str().expect("session id").to_owned();
+    let session_token = data["session_token"].as_str().expect("token").to_owned();
+
+    let ticket_response = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "ws_ticket",
+        json!({"session_id": session_id, "session_token": session_token}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(
+        ticket_response.ok,
+        "ticket failed: {:?}",
+        ticket_response.message
+    );
+    let ticket_data = ticket_response.data.expect("ticket data");
+    assert_eq!(ticket_data["expires_in_sec"], 15);
+    assert_eq!(ticket_data["ws_path"], "/v1/ws");
+    let ticket = ticket_data["ticket"].as_str().expect("ticket").to_owned();
+
+    let ws_url = format!("ws://{}/v1/ws?ticket={ticket}", server.addr);
+    let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("ws connect");
+
+    let second = tokio_tungstenite::connect_async(&ws_url).await;
+    match second {
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            assert_eq!(response.status().as_u16(), 401);
+        }
+        other => panic!("expected HTTP 401 for reused ticket, got {other:?}"),
+    }
+
+    let started = Instant::now();
+    let response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/sessions/{session_id}/kick"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let message = tokio::time::timeout(Duration::from_millis(300), socket.next())
+        .await
+        .expect("kick push timeout")
+        .expect("ws stream ended")
+        .expect("ws frame");
+    assert!(
+        started.elapsed() < Duration::from_millis(300),
+        "kick push exceeded 300ms: {:?}",
+        started.elapsed()
+    );
+    let Message::Text(text) = message else {
+        panic!("expected text push frame, got {message:?}");
+    };
+    let frame: Value = serde_json::from_str(&text).expect("push JSON");
+    assert_eq!(frame["v"], 1);
+    assert_eq!(frame["type"], "push");
+    assert_eq!(frame["app_id"], app_id);
+    assert_eq!(frame["session_id"], session_id);
+    assert_eq!(frame["command"], "kick");
+    let ts = frame["ts"].as_i64().expect("ts");
+    let payload = frame["payload"].clone();
+    let payload_bytes = serde_json::to_vec(&payload).expect("payload JSON");
+    let mut transcript = Vec::new();
+    transcript.extend_from_slice(b"lizen-v1-ws-push:");
+    transcript.extend_from_slice(app_uuid.as_bytes());
+    transcript.extend_from_slice(&ts.to_be_bytes());
+    transcript.extend_from_slice(b"kick");
+    transcript.extend_from_slice(&payload_bytes);
+    let signature = decode_base64url_array::<64>(frame["sig"].as_str().expect("sig"), "push.sig")
+        .expect("sig decode");
+    AppSignPublicKey::from_base64url(&sign_pub)
+        .expect("sign pub")
+        .verify_strict(&transcript, &signature)
+        .expect("push signature");
+
+    let closed = tokio::time::timeout(Duration::from_secs(1), socket.next())
+        .await
+        .expect("close timeout");
+    assert!(matches!(
+        closed,
+        None | Some(Ok(Message::Close(_)) | Err(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_trust_proxy_blocks_spoofed_forwarded_ip() {
+    let server = start_server("proxy", |config| {
+        assert!(!config.trust_proxy);
+    })
+    .await;
+    let client = http_client();
+    let token = login_and_enroll(&client, &server.base).await;
+
+    let app = create_app(
+        &client,
+        &server.base,
+        &token,
+        json!({"name": "Proxy App", "slug": "proxy-app"}),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("app uuid");
+    let kex_pub = app["kex_pub_key"].as_str().expect("kex").to_owned();
+    let sign_pub = app["sign_pub_key"].as_str().expect("sign").to_owned();
+    let keys = mint_keys(
+        &client,
+        &server.base,
+        &token,
+        &app_id,
+        json!({
+            "prefix": "PX",
+            "quantity": 1,
+            "kind": "duration",
+            "grant_duration_sec": 3_600,
+        }),
+    )
+    .await;
+    let license_key = keys["plaintext_keys"][0].as_str().expect("key").to_owned();
+
+    admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        "/api/v1/admin/blacklist",
+        Some(json!({
+            "app_id": app_id,
+            "target_type": "ip",
+            "target_value": "127.0.0.1",
+            "reason": "block local peer",
+        })),
+    )
+    .await;
+
+    let request = RpcRequest {
+        op: "activate_key".to_owned(),
+        sdk_version: "t05-test/0.1.0".to_owned(),
+        payload: json!({
+            "license_key": license_key,
+            "hwid_factors": factors_with(app_uuid, "proxy"),
+            "client_version": "1.0.0",
+        }),
+    };
+    let kex = AppKexPublicKey::from_base64url(&kex_pub).expect("kex");
+    let sign = AppSignPublicKey::from_base64url(&sign_pub).expect("sign");
+    let (envelope, session) =
+        seal_json_request(app_uuid, &kex, sign, lizen_server::unix_secs(), &request).expect("seal");
+    let response = client
+        .post(format!("{}/v1/rpc", server.base))
+        .header("x-forwarded-for", "1.2.3.4")
+        .header("x-real-ip", "1.2.3.4")
+        .json(&envelope)
+        .send()
+        .await
+        .expect("spoofed request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_envelope: ResponseEnvelope = response.json().await.expect("envelope");
+    let rpc_response: RpcResponse<Value> = session
+        .open_json_response(&response_envelope)
+        .expect("open");
+    assert!(!rpc_response.ok);
+    assert_eq!(rpc_response.code.as_deref(), Some("BLACKLISTED"));
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/keys?status=unused"),
+        None,
+    )
+    .await;
+    assert_eq!(body["keys"].as_array().expect("keys").len(), 1);
+}
+
+fn run_lizen(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_lizen"))
+        .args(args)
+        .env_remove("LIZEN_MASTER_KEY")
+        .env_remove("LIZEN_PREVIOUS_MASTER_KEYS")
+        .env_remove("LIZEN_DATABASE_URL")
+        .env_remove("LIZEN_INIT_PASSWORD")
+        .env_remove("LIZEN_BIND")
+        .env_remove("LIZEN_MODE")
+        .env_remove("LIZEN_TRUST_PROXY")
+        .env_remove("LIZEN_COOKIE_SECURE")
+        .env_remove("LIZEN_CORS_ORIGINS")
+        .env_remove("LIZEN_UI_DIR")
+        .env_remove("LIZEN_COOKIE_SECRET")
+        .output()
+        .expect("run lizen CLI")
+}
+
+fn read_env_file(path: &Path) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in std::fs::read_to_string(path).expect("read env").lines() {
+        if let Some((key, value)) = line.split_once('=') {
+            map.insert(key.to_owned(), value.to_owned());
+        }
+    }
+    map
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
+    let temp = TempDir::new("lifecycle");
+    let db_path = temp.path.join("cli.sqlite");
+    let env_path = temp.path.join(".env");
+    let db_url = format!("sqlite://{}?mode=rwc", db_path.display());
+    let db_url_str = db_url.as_str();
+    let env_path_str = env_path.to_string_lossy().into_owned();
+    let password = "StrongInitPass!234";
+
+    let init = run_lizen(&[
+        "init",
+        "--database-url",
+        db_url_str,
+        "--email",
+        ADMIN_EMAIL,
+        "--password",
+        password,
+        "--workspace-slug",
+        "acme",
+        "--workspace-name",
+        "Acme Workspace",
+        "--write-env",
+        &env_path_str,
+    ]);
+    let init_stdout = String::from_utf8_lossy(&init.stdout).into_owned();
+    let init_stderr = String::from_utf8_lossy(&init.stderr).into_owned();
+    assert!(
+        init.status.success(),
+        "init failed: stdout={init_stdout} stderr={init_stderr}"
+    );
+    assert!(!init_stdout.contains(password));
+    assert!(!init_stderr.contains(password));
+    let env_text = std::fs::read_to_string(&env_path).expect("env file");
+    assert!(!env_text.contains(password));
+    let env = read_env_file(&env_path);
+    let k1_text = env
+        .get("LIZEN_MASTER_KEY")
+        .expect("env master key")
+        .to_owned();
+    assert_eq!(
+        env.get("LIZEN_DATABASE_URL").map(String::as_str),
+        Some(db_url_str)
+    );
+    assert!(k1_text.starts_with("k1:"));
+    let k1 = parse_master_key(&k1_text).expect("parse k1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&env_path)
+            .expect("env metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    // Seed one application and one admin TOTP secret under k1 so rotation can
+    // be verified by reopening with only k2.
+    let store = SeaOrmStore::connect(&db_url, Arc::new(MasterKeyRing::new(k1.clone())))
+        .await
+        .expect("connect k1");
+    let workspace = store
+        .get_workspace_by_slug("acme")
+        .await
+        .expect("workspace lookup")
+        .expect("workspace");
+    let app = store
+        .create_application(&NewApplication::new(workspace.id, "CLI App", "cli-app"))
+        .await
+        .expect("create app");
+    let admin = store
+        .find_admin_by_email(ADMIN_EMAIL)
+        .await
+        .expect("admin lookup")
+        .expect("admin");
+    let totp_secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP".to_owned();
+    store
+        .update_admin_totp_secret(admin.id, Some(&totp_secret))
+        .await
+        .expect("set totp");
+    drop(store);
+
+    let status = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--master-key",
+        &k1_text,
+        "migrate",
+        "--status",
+    ]);
+    assert!(
+        status.status.success(),
+        "migrate --status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    assert!(String::from_utf8_lossy(&status.stdout).contains("Applied"));
+    let migrate = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--master-key",
+        &k1_text,
+        "migrate",
+    ]);
+    assert!(
+        migrate.status.success(),
+        "migrate failed: {}",
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    assert!(String::from_utf8_lossy(&migrate.stdout).contains("migrations applied"));
+
+    let generated = run_lizen(&["keygen", "--key-id", "k2"]);
+    assert!(
+        generated.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let k2_text = String::from_utf8_lossy(&generated.stdout).trim().to_owned();
+    assert!(k2_text.starts_with("k2:"));
+    let k2 = parse_master_key(&k2_text).expect("parse k2");
+    assert_ne!(k2_text, k1_text);
+
+    let rotated = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--master-key",
+        &k2_text,
+        "--previous-master-keys",
+        &k1_text,
+        "keygen",
+        "--reencrypt",
+    ]);
+    assert!(
+        rotated.status.success(),
+        "reencrypt failed: {}",
+        String::from_utf8_lossy(&rotated.stderr)
+    );
+    let report: ReencryptReport =
+        serde_json::from_slice(&rotated.stdout).expect("reencrypt report JSON");
+    assert_eq!(report.active_key_id, "k2");
+    assert_eq!(report.applications_scanned, 1);
+    assert_eq!(report.applications_reencrypted, 1);
+    assert_eq!(report.admin_users_scanned, 1);
+    assert_eq!(report.admin_users_reencrypted, 1);
+
+    let idempotent = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--master-key",
+        &k2_text,
+        "keygen",
+        "--reencrypt",
+    ]);
+    assert!(idempotent.status.success());
+    let second_report: ReencryptReport =
+        serde_json::from_slice(&idempotent.stdout).expect("second report");
+    assert_eq!(second_report.applications_reencrypted, 0);
+    assert_eq!(second_report.admin_users_reencrypted, 0);
+
+    // Only k2 remains: both app private keys and the admin TOTP secret must open.
+    let store_k2 = SeaOrmStore::connect(&db_url, Arc::new(MasterKeyRing::new(k2)))
+        .await
+        .expect("connect k2 only");
+    let (sign_keypair, kex_keypair) = store_k2
+        .load_app_keypairs(app.id)
+        .await
+        .expect("decrypt app keys with k2");
+    assert_eq!(sign_keypair.public_key().to_base64url(), app.sign_pub_key);
+    assert_eq!(kex_keypair.public_key().to_base64url(), app.kex_pub_key);
+    assert_eq!(
+        store_k2
+            .load_admin_totp_secret(admin.id)
+            .await
+            .expect("decrypt totp with k2")
+            .as_deref(),
+        Some(totp_secret.as_str())
+    );
+    drop(store_k2);
+
+    let ui_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/dist");
+    let doctor = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--master-key",
+        &k2_text,
+        "--ui-dir",
+        ui_dir,
+        "doctor",
+        "--json",
+    ]);
+    let doctor_stdout = String::from_utf8_lossy(&doctor.stdout).into_owned();
+    assert!(
+        doctor.status.success(),
+        "doctor failed: stdout={doctor_stdout} stderr={}",
+        String::from_utf8_lossy(&doctor.stderr)
+    );
+    let report: Value = serde_json::from_str(&doctor_stdout).expect("doctor JSON");
+    assert_eq!(report["ok"], true);
+    let checks = report["checks"].as_array().expect("checks");
+    for name in [
+        "database",
+        "sqlite_wal",
+        "migrations",
+        "master_key",
+        "admin_initialized",
+        "system_clock",
+        "frontend",
+    ] {
+        let check = checks
+            .iter()
+            .find(|check| check["name"] == name)
+            .unwrap_or_else(|| panic!("missing doctor check {name}"));
+        assert_eq!(check["ok"], true, "doctor check failed: {check}");
+    }
+
+    let bad_doctor = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--ui-dir",
+        ui_dir,
+        "doctor",
+        "--json",
+    ]);
+    assert!(!bad_doctor.status.success());
+    let bad_report: Value = serde_json::from_slice(&bad_doctor.stdout).expect("bad doctor JSON");
+    assert_eq!(bad_report["ok"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_t04_hardening_recharge_ratelimit_and_empty_hwid_no_burn() {
+    let server = start_server("hardening", |_| {}).await;
+    let workspace_id = server.workspace_id;
+    let mut new_app = NewApplication::new(workspace_id, "Hardening App", "hardening-app");
+    new_app.auth_mode = AuthMode::Hybrid;
+    let app = server
+        .store
+        .create_application(&new_app)
+        .await
+        .expect("create app");
+    let licensing = Arc::clone(server.app_state.licensing());
+
+    let username = "hardening-user";
+    let password = "CorrectPass!123";
+    let subject = licensing
+        .register_account(&RegisterAccountInput {
+            workspace_id,
+            app_id: app.id,
+            username: username.to_owned(),
+            email: Some("hardening@example.com".to_owned()),
+            password: password.to_owned(),
+            client_ip: "127.0.0.1".to_owned(),
+            now_ms: lizen_domain::now_ms(),
+        })
+        .await
+        .expect("register account");
+
+    let minted = licensing
+        .mint_license_key_batch(&MintKeyBatchInput {
+            workspace_id,
+            app_id: app.id,
+            prefix: "HRD".to_owned(),
+            quantity: 3,
+            kind: EntitlementKind::Duration,
+            grant_duration_sec: 3_600,
+            grant_uses: 0,
+            plan_code: "pro".to_owned(),
+            max_devices: 1,
+            max_concurrent: 1,
+            agent_id: None,
+            actor_id: None,
+        })
+        .await
+        .expect("mint keys");
+    let keys: Vec<String> = minted.plaintext_keys.to_vec();
+    let key_ids: Vec<Uuid> = minted.keys.iter().map(|key| key.id).collect();
+
+    // Ensure the recharge password path uses its own rate-limit buckets.
+    for _ in 0..10 {
+        let error = licensing
+            .login_with_account(&LoginAccountInput {
+                workspace_id,
+                app_id: app.id,
+                username: username.to_owned(),
+                password: "WrongPass!123".to_owned(),
+                plan_code: None,
+                hwid_factors: HwidFactors::default(),
+                client_ip: "127.0.0.1".to_owned(),
+                client_version: "1.0.0".to_owned(),
+                allow_rebind: false,
+                request_offline_lease: false,
+                device_label: None,
+                now_ms: lizen_domain::now_ms(),
+            })
+            .await
+            .expect_err("wrong login password");
+        assert!(matches!(error, DomainError::InvalidCredentials));
+    }
+    let login_limited = licensing
+        .login_with_account(&LoginAccountInput {
+            workspace_id,
+            app_id: app.id,
+            username: username.to_owned(),
+            password: "WrongPass!123".to_owned(),
+            plan_code: None,
+            hwid_factors: HwidFactors::default(),
+            client_ip: "127.0.0.1".to_owned(),
+            client_version: "1.0.0".to_owned(),
+            allow_rebind: false,
+            request_offline_lease: false,
+            device_label: None,
+            now_ms: lizen_domain::now_ms(),
+        })
+        .await
+        .expect_err("login should be limited");
+    assert!(matches!(login_limited, DomainError::RateLimited { .. }));
+
+    let recharge = |password_value: String, key: String, now_ms: i64| RechargeKeyInput {
+        workspace_id,
+        app_id: app.id,
+        subject_id: subject.id,
+        license_key: key,
+        session_id: None,
+        session_token: None,
+        password: Some(password_value),
+        client_ip: "127.0.0.1".to_owned(),
+        now_ms,
+    };
+    let first_recharge = licensing
+        .recharge_account_with_key(&recharge(
+            password.to_owned(),
+            keys[0].clone(),
+            lizen_domain::now_ms(),
+        ))
+        .await
+        .expect("recharge own password succeeds despite login limit");
+    assert_eq!(first_recharge.subject.id, subject.id);
+    for _ in 0..9 {
+        let error = licensing
+            .recharge_account_with_key(&recharge(
+                "WrongPass!123".to_owned(),
+                keys[1].clone(),
+                lizen_domain::now_ms(),
+            ))
+            .await
+            .expect_err("wrong recharge password");
+        assert!(matches!(error, DomainError::InvalidCredentials));
+    }
+    let recharge_limited = licensing
+        .recharge_account_with_key(&recharge(
+            password.to_owned(),
+            keys[1].clone(),
+            lizen_domain::now_ms(),
+        ))
+        .await
+        .expect_err("recharge should be rate limited");
+    assert!(matches!(recharge_limited, DomainError::RateLimited { .. }));
+
+    let empty_factors_error = licensing
+        .activate_with_license_key(&ActivateKeyInput {
+            workspace_id,
+            app_id: app.id,
+            license_key: keys[2].clone(),
+            hwid_factors: HwidFactors::default(),
+            client_ip: "127.0.0.1".to_owned(),
+            client_version: "1.0.0".to_owned(),
+            allow_rebind: false,
+            request_offline_lease: false,
+            device_label: None,
+            now_ms: lizen_domain::now_ms(),
+        })
+        .await
+        .expect_err("empty hwid factors must be rejected");
+    assert!(
+        matches!(&empty_factors_error, DomainError::InvalidInput(message) if message.contains("hwid_factors")),
+        "unexpected error: {empty_factors_error:?}"
+    );
+    let untouched = server
+        .store
+        .get_license_key(workspace_id, app.id, key_ids[2])
+        .await
+        .expect("get key")
+        .expect("key row");
+    assert_eq!(untouched.status, LicenseKeyStatus::Unused);
+    assert!(untouched.redeemed_by_subject_id.is_none());
+    assert!(untouched.redeemed_at_ms.is_none());
+    let still_unused = server
+        .store
+        .get_license_key(workspace_id, app.id, key_ids[1])
+        .await
+        .expect("get key 1")
+        .expect("key row 1");
+    assert_eq!(still_unused.status, LicenseKeyStatus::Unused);
+
+    // Touch the server state to keep the real HTTP runtime alive for the test.
+    let response = http_client()
+        .get(format!("{}/healthz", server.base))
+        .send()
+        .await
+        .expect("healthz");
+    assert_eq!(response.status(), StatusCode::OK);
+}

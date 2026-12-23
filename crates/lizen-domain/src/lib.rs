@@ -37,7 +37,7 @@ pub use services::{
     BootstrapAdminInput, ClientAuthOutput, ConsumeUsageInput, HeartbeatInput, HeartbeatOutput,
     IssueOfflineLeaseInput, LicensingService, LoginAccountInput, MintKeyBatchInput,
     MintKeyBatchOutput, PasswordHasher, RechargeKeyInput, RegisterAccountInput, SessionService,
-    TotpService, WireGateway,
+    TotpService, WireGateway, WsTicketOutput, WsTicketPort, WsTicketRequest,
 };
 pub use state::{OnlineSessionSnapshot, RateLimitDecision, SessionPushEvent};
 

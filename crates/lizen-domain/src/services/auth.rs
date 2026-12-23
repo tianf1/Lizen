@@ -1,6 +1,7 @@
 //! Cryptographic authentication helpers and the mandatory-2FA admin service.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -39,6 +40,7 @@ const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 pub struct PasswordHasher {
     params: Params,
     dummy_hash: String,
+    async_limits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for PasswordHasher {
@@ -71,11 +73,13 @@ impl PasswordHasher {
         let hasher = Self {
             params,
             dummy_hash: String::new(),
+            async_limits: Self::new_async_limiter(),
         };
         let dummy_hash = hasher.hash_password("lizen-dummy-password-for-timing")?;
         Ok(Self {
             params: hasher.params,
             dummy_hash,
+            async_limits: hasher.async_limits,
         })
     }
 
@@ -83,11 +87,19 @@ impl PasswordHasher {
         let mut hasher = Self {
             params,
             dummy_hash: String::new(),
+            async_limits: Self::new_async_limiter(),
         };
         if let Ok(hash) = hasher.hash_password("lizen-dummy-password-for-timing") {
             hasher.dummy_hash = hash;
         }
         hasher
+    }
+
+    fn new_async_limiter() -> Arc<tokio::sync::Semaphore> {
+        let permits = std::thread::available_parallelism()
+            .map_or(1, NonZeroUsize::get)
+            .clamp(1, 8);
+        Arc::new(tokio::sync::Semaphore::new(permits))
     }
 
     fn argon2(&self) -> Argon2<'static> {
@@ -125,6 +137,66 @@ impl PasswordHasher {
     pub fn verify_dummy(&self, plaintext: &str) -> bool {
         self.verify_password(plaintext, &self.dummy_hash)
             .unwrap_or(false)
+    }
+
+    async fn acquire_async_permit(&self) -> DomainResult<tokio::sync::OwnedSemaphorePermit> {
+        self.async_limits
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| DomainError::Storage("password hashing limiter closed".to_owned()))
+    }
+
+    fn map_join_error(error: &tokio::task::JoinError) -> DomainError {
+        DomainError::Storage(format!("password hashing worker failed: {error}"))
+    }
+
+    /// Asynchronously hashes `plaintext` on a bounded blocking worker pool so
+    /// `Argon2id` never stalls Tokio network or WebSocket worker threads.
+    pub async fn hash_password_async(&self, plaintext: &str) -> DomainResult<String> {
+        let permit = self.acquire_async_permit().await?;
+        let service = self.clone();
+        let plaintext = zeroize::Zeroizing::new(plaintext.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            service.hash_password(&plaintext)
+        })
+        .await
+        .map_err(|error| Self::map_join_error(&error))?
+    }
+
+    /// Asynchronously verifies `plaintext` against a stored PHC hash on the
+    /// same bounded blocking worker pool.
+    pub async fn verify_password_async(
+        &self,
+        plaintext: &str,
+        phc_hash: &str,
+    ) -> DomainResult<bool> {
+        let permit = self.acquire_async_permit().await?;
+        let service = self.clone();
+        let plaintext = zeroize::Zeroizing::new(plaintext.to_owned());
+        let phc_hash = phc_hash.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            service.verify_password(&plaintext, &phc_hash)
+        })
+        .await
+        .map_err(|error| Self::map_join_error(&error))?
+    }
+
+    /// Asynchronously performs a dummy `Argon2id` verification for timing
+    /// equalization without blocking Tokio worker threads.
+    pub async fn verify_dummy_async(&self, plaintext: &str) -> DomainResult<bool> {
+        let permit = self.acquire_async_permit().await?;
+        let service = self.clone();
+        let plaintext = zeroize::Zeroizing::new(plaintext.to_owned());
+        let ok = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            service.verify_dummy(&plaintext)
+        })
+        .await
+        .map_err(|error| Self::map_join_error(&error))?;
+        Ok(ok)
     }
 }
 
@@ -557,7 +629,7 @@ impl AdminAuthService {
                 .await?
         };
 
-        let password_hash = self.hasher.hash_password(&input.password)?;
+        let password_hash = self.hasher.hash_password_async(&input.password).await?;
         let new_admin = NewAdminUser {
             workspace_id: Some(workspace.id),
             email: input.email.trim().to_ascii_lowercase(),
@@ -615,12 +687,13 @@ impl AdminAuthService {
 
         let Some(admin) = self.admins.find_admin_by_email(&normalized_email).await? else {
             // Equalize timing with a real Argon2 verification.
-            let _ = self.hasher.verify_dummy(password);
+            let _ = self.hasher.verify_dummy_async(password).await?;
             return Err(DomainError::InvalidCredentials);
         };
         if !self
             .hasher
-            .verify_password(password, &admin.password_hash)?
+            .verify_password_async(password, &admin.password_hash)
+            .await?
         {
             return Err(DomainError::InvalidCredentials);
         }

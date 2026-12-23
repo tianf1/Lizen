@@ -4,6 +4,8 @@ mod admin;
 mod application;
 mod convert;
 mod licensing;
+mod maintenance;
+mod overview;
 mod security;
 mod session;
 mod workspace;
@@ -21,6 +23,9 @@ use sea_orm_migration::MigratorTrait;
 use tracing::debug;
 
 use crate::migrations::Migrator;
+
+pub use maintenance::ReencryptReport;
+pub use overview::WorkspaceOverviewCounts;
 
 /// Shared persistence context: the `SeaORM` connection plus the master key ring
 /// used for field-level envelope encryption.

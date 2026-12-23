@@ -32,7 +32,7 @@ pub use session::{
     compare_semver, ClientAuthOutput, ConsumeUsageInput, HeartbeatInput, HeartbeatOutput,
     IssueOfflineLeaseInput, SessionService,
 };
-pub use wire_gateway::{error_code, WireGateway};
+pub use wire_gateway::{error_code, WireGateway, WsTicketOutput, WsTicketPort, WsTicketRequest};
 
 /// Appends an audit entry (no-op detail becomes `null` JSON).
 #[allow(clippy::too_many_arguments)]
