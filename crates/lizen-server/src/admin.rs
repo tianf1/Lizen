@@ -1,7 +1,7 @@
 //! Authenticated Admin REST API implementing the T05 hard contract.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, State};
@@ -39,6 +39,132 @@ fn default_plan_code() -> String {
 
 const fn default_one() -> i32 {
     1
+}
+
+fn invalid_input(message: impl Into<String>) -> ApiError {
+    ApiError::bad_request("INVALID_INPUT", message)
+}
+
+fn validate_len(field: &str, value: &str, max_chars: usize) -> Result<(), ApiError> {
+    if value.chars().count() > max_chars {
+        return Err(invalid_input(format!(
+            "{field} must be at most {max_chars} characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_application_name_slug(name: &str, slug: &str) -> Result<(), ApiError> {
+    if name.trim().is_empty() || name.chars().count() > 128 {
+        return Err(invalid_input("name must be 1..=128 non-empty characters"));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(invalid_input("name must not contain control characters"));
+    }
+    if slug.trim().is_empty()
+        || slug.chars().count() > 64
+        || slug.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(invalid_input(
+            "slug must be 1..=64 characters without whitespace",
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_app_policy(
+    heartbeat_interval_sec: Option<i32>,
+    hwid_fuzzy_threshold: Option<i16>,
+    unbind_max_count: Option<i32>,
+    unbind_deduct_sec: Option<i64>,
+    offline_lease_max_sec: Option<i64>,
+    latest_version: Option<&str>,
+    min_supported_version: Option<&str>,
+    download_url: Option<&str>,
+    announcement_md: Option<&str>,
+) -> Result<(), ApiError> {
+    if let Some(interval) = heartbeat_interval_sec {
+        if !(15..=300).contains(&interval) {
+            return Err(invalid_input(
+                "heartbeat_interval_sec must be within 15..=300",
+            ));
+        }
+    }
+    if let Some(threshold) = hwid_fuzzy_threshold {
+        if !(1..=100).contains(&threshold) {
+            return Err(invalid_input("hwid_fuzzy_threshold must be within 1..=100"));
+        }
+    }
+    if unbind_max_count.is_some_and(|value| value < 0) {
+        return Err(invalid_input("unbind_max_count must not be negative"));
+    }
+    if unbind_deduct_sec.is_some_and(|value| value < 0) {
+        return Err(invalid_input("unbind_deduct_sec must not be negative"));
+    }
+    if offline_lease_max_sec.is_some_and(|value| value < 0) {
+        return Err(invalid_input("offline_lease_max_sec must not be negative"));
+    }
+    if let Some(value) = latest_version {
+        validate_len("latest_version", value, 64)?;
+    }
+    if let Some(value) = min_supported_version {
+        validate_len("min_supported_version", value, 64)?;
+    }
+    if let Some(value) = download_url {
+        validate_len("download_url", value, 512)?;
+    }
+    if let Some(value) = announcement_md {
+        validate_len("announcement_md", value, 64 * 1024)?;
+    }
+    Ok(())
+}
+
+fn validate_cidr(value: &str) -> Result<(), ApiError> {
+    let Some((network, prefix)) = value.trim().split_once('/') else {
+        return Err(invalid_input(
+            "cidr target_value must use <ip>/<prefix> format",
+        ));
+    };
+    let address = network
+        .parse::<IpAddr>()
+        .map_err(|_| invalid_input("cidr contains an invalid network address"))?;
+    let prefix = prefix
+        .parse::<u32>()
+        .map_err(|_| invalid_input("cidr contains an invalid prefix length"))?;
+    let maximum = match address {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if prefix > maximum {
+        return Err(invalid_input("cidr prefix length exceeds address family"));
+    }
+    Ok(())
+}
+
+fn validate_blacklist_target(
+    target_type: BlacklistTargetType,
+    value: &str,
+) -> Result<(), ApiError> {
+    if value.trim().is_empty() {
+        return Err(invalid_input("blacklist target_value must not be empty"));
+    }
+    validate_len("target_value", value, 255)?;
+    match target_type {
+        BlacklistTargetType::Ip => {
+            value
+                .trim()
+                .parse::<IpAddr>()
+                .map_err(|_| invalid_input("target_value is not a valid IP address"))?;
+        }
+        BlacklistTargetType::Cidr => validate_cidr(value)?,
+        BlacklistTargetType::Subject => {
+            Uuid::parse_str(value.trim())
+                .map_err(|_| invalid_input("target_value is not a valid subject UUID"))?;
+        }
+        BlacklistTargetType::HwidFactor => {}
+    }
+    Ok(())
 }
 
 async fn ensure_app(
@@ -350,6 +476,18 @@ pub async fn create_app(
     new_app.min_supported_version = request.min_supported_version;
     new_app.download_url = request.download_url;
     new_app.announcement_md = request.announcement_md;
+    validate_application_name_slug(&new_app.name, &new_app.slug)?;
+    validate_app_policy(
+        Some(new_app.heartbeat_interval_sec),
+        Some(new_app.hwid_fuzzy_threshold),
+        Some(new_app.unbind_max_count),
+        Some(new_app.unbind_deduct_sec),
+        Some(new_app.offline_lease_max_sec),
+        new_app.latest_version.as_deref(),
+        new_app.min_supported_version.as_deref(),
+        new_app.download_url.as_deref(),
+        new_app.announcement_md.as_deref(),
+    )?;
     let app = state
         .applications
         .create_application(&new_app)
@@ -398,6 +536,17 @@ pub async fn update_app_policy(
 ) -> Result<Json<Value>, ApiError> {
     let workspace_id = admin.require_workspace()?;
     let ip = client_ip(&state.config, &headers, peer);
+    validate_app_policy(
+        update.heartbeat_interval_sec,
+        update.hwid_fuzzy_threshold,
+        update.unbind_max_count,
+        update.unbind_deduct_sec,
+        update.offline_lease_max_sec,
+        update.latest_version.as_deref(),
+        update.min_supported_version.as_deref(),
+        update.download_url.as_deref(),
+        update.announcement_md.as_deref(),
+    )?;
     let app = state
         .applications
         .update_application_policy(workspace_id, app_id, &update)
@@ -504,6 +653,10 @@ pub async fn mint_keys_batch(
 ) -> Result<Json<Value>, ApiError> {
     let workspace_id = admin.require_workspace()?;
     ensure_app(&state, workspace_id, app_id).await?;
+    if request.plan_code.trim().is_empty() {
+        return Err(invalid_input("plan_code must not be empty"));
+    }
+    validate_len("plan_code", &request.plan_code, 64)?;
     let input = MintKeyBatchInput {
         workspace_id,
         app_id,
@@ -519,10 +672,17 @@ pub async fn mint_keys_batch(
         actor_id: Some(admin.admin.id.to_string()),
     };
     let licensing = Arc::clone(&state.licensing);
+    let permit = state
+        .mint_slots
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal())?;
     // `mint_license_key_batch` keeps a non-Send thread-local RNG alive across
     // its database await, so isolate the call in a blocking worker with its
     // own current-thread runtime instead of making the Axum handler !Send.
     let output = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -650,6 +810,9 @@ pub async fn update_subject_status(
     let workspace_id = admin.require_workspace()?;
     let ip = client_ip(&state.config, &headers, peer);
     ensure_app(&state, workspace_id, app_id).await?;
+    if let Some(reason) = request.ban_reason.as_deref() {
+        validate_len("ban_reason", reason, 512)?;
+    }
     let previous = state
         .licensing_repo
         .get_subject(workspace_id, app_id, subject_id)
@@ -737,6 +900,11 @@ pub async fn issue_offline_lease(
 ) -> Result<Json<Value>, ApiError> {
     let workspace_id = admin.require_workspace()?;
     ensure_app(&state, workspace_id, app_id).await?;
+    let mut custom_meta = request.custom_meta;
+    custom_meta.insert(
+        "actor_id".to_owned(),
+        Value::String(admin.admin.id.to_string()),
+    );
     let lease = state
         .sessions
         .issue_offline_lease(&IssueOfflineLeaseInput {
@@ -747,7 +915,7 @@ pub async fn issue_offline_lease(
             duration_sec: request.duration_sec,
             allow_perpetual: request.allow_perpetual,
             features: request.features,
-            custom_meta: request.custom_meta,
+            custom_meta,
             now_ms: lizen_domain::now_ms(),
         })
         .await
@@ -929,13 +1097,18 @@ pub async fn add_blacklist(
     if let Some(app_id) = request.app_id {
         ensure_app(&state, workspace_id, app_id).await?;
     }
+    let target_value = request.target_value.trim().to_owned();
+    validate_blacklist_target(request.target_type, &target_value)?;
+    if let Some(reason) = request.reason.as_deref() {
+        validate_len("reason", reason, 512)?;
+    }
     let entry = state
         .security
         .add_blacklist_entry(&NewBlacklistEntry {
             workspace_id,
             app_id: request.app_id,
             target_type: request.target_type,
-            target_value: request.target_value.clone(),
+            target_value,
             reason: request.reason.clone(),
             expires_at_ms: request.expires_at_ms,
         })

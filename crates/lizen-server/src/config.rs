@@ -115,13 +115,39 @@ pub fn parse_cors_origins(raw: &str) -> Result<Vec<String>, String> {
         .map(str::trim)
         .filter(|part| !part.is_empty())
     {
-        if origin.contains('*') {
-            return Err("CORS origins must be explicit; wildcard '*' is forbidden".to_owned());
-        }
-        let normalized = origin.trim_end_matches('/').to_owned();
+        let normalized = normalize_origin(origin)?;
         if !origins.contains(&normalized) {
             origins.push(normalized);
         }
     }
     Ok(origins)
+}
+
+/// Validates and normalizes one explicit HTTP(S) origin.
+pub(crate) fn normalize_origin(raw: &str) -> Result<String, String> {
+    let origin = raw.trim().trim_end_matches('/');
+    if origin.is_empty() {
+        return Err("CORS origin must not be empty".to_owned());
+    }
+    if origin.contains('*') {
+        return Err("CORS origins must be explicit; wildcard '*' is forbidden".to_owned());
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return Err(format!(
+            "CORS origin must include http:// or https://: {origin}"
+        ));
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(format!("CORS origin must use http or https: {origin}"));
+    }
+    if authority.is_empty()
+        || authority.contains('/')
+        || authority.contains('?')
+        || authority.contains('#')
+    {
+        return Err(format!(
+            "CORS origin must contain only scheme and authority: {origin}"
+        ));
+    }
+    Ok(origin.to_owned())
 }

@@ -12,8 +12,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use lizen_domain::{
-    Application, DomainError, DomainResult, HeartbeatCommand, SessionPushEvent, SessionRepo,
-    SessionState, WsTicketOutput, WsTicketPort, WsTicketRequest,
+    Application, DomainError, DomainResult, EntitlementKind, EntitlementStatus, HeartbeatCommand,
+    SessionPushEvent, SessionRepo, SessionState, SubjectStatus, WsTicketOutput, WsTicketPort,
+    WsTicketRequest,
 };
 use lizen_proto::{ct_eq_str, hash_token, RequestEnvelope};
 use moka::future::Cache;
@@ -32,6 +33,7 @@ use crate::unix_secs;
 pub const WS_TICKET_TTL_SECS: u32 = 15;
 const WS_TICKET_CAPACITY: u64 = 4_096;
 const WS_FRAME_LIMIT: usize = 64 * 1024;
+const WS_REVALIDATE_INTERVAL_SECS: u64 = 5;
 
 /// Server-side grant bound to a one-time WebSocket upgrade ticket.
 #[derive(Debug, Clone, Copy)]
@@ -195,6 +197,43 @@ fn invalid_ticket() -> ApiError {
     )
 }
 
+async fn session_is_live(state: &AppState, grant: &WsTicketGrant) -> bool {
+    let now_ms = lizen_domain::now_ms();
+    let Ok(Some(session)) = state
+        .sessions_repo
+        .get_active_session(grant.workspace_id, grant.app_id, grant.session_id)
+        .await
+    else {
+        return false;
+    };
+    if session.state != SessionState::Online || session.expires_at_ms <= now_ms {
+        return false;
+    }
+    let Ok(Some(entitlement)) = state
+        .licensing_repo
+        .get_entitlement(grant.workspace_id, grant.app_id, grant.entitlement_id)
+        .await
+    else {
+        return false;
+    };
+    if entitlement.status != EntitlementStatus::Active
+        || entitlement
+            .expires_at_ms
+            .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+        || (entitlement.kind == EntitlementKind::UsageCount && entitlement.remaining_uses <= 0)
+    {
+        return false;
+    }
+    let Ok(Some(subject)) = state
+        .licensing_repo
+        .get_subject(grant.workspace_id, grant.app_id, entitlement.subject_id)
+        .await
+    else {
+        return false;
+    };
+    subject.status == SubjectStatus::Active
+}
+
 /// `GET /v1/ws?ticket=...` one-time WebSocket upgrade endpoint.
 pub async fn ws(
     State(state): State<Arc<AppState>>,
@@ -217,13 +256,7 @@ pub async fn ws(
     // Subscribe BEFORE re-checking the DB session state so a kick racing with
     // the upgrade is either observed in the DB or buffered on the receiver.
     let receiver = state.state_store.subscribe_session_commands(grant.app_id);
-    let session = state
-        .sessions_repo
-        .get_active_session(grant.workspace_id, grant.app_id, grant.session_id)
-        .await
-        .map_err(|error| ApiError::from_domain(&error))?
-        .ok_or_else(invalid_ticket)?;
-    if session.state != SessionState::Online || session.expires_at_ms <= lizen_domain::now_ms() {
+    if !session_is_live(&state, &grant).await {
         return Err(invalid_ticket());
     }
     let client_ip = client_ip(&state.config, &headers, peer);
@@ -244,23 +277,22 @@ async fn handle_socket(
 ) {
     // Re-check after upgrade as the final gate; any kick after subscription is
     // already buffered on `receiver`.
-    let online = match state
-        .sessions_repo
-        .get_active_session(grant.workspace_id, grant.app_id, grant.session_id)
-        .await
-    {
-        Ok(Some(session)) => {
-            session.state == SessionState::Online && session.expires_at_ms > lizen_domain::now_ms()
-        }
-        _ => false,
-    };
-    if !online {
+    if !session_is_live(&state, &grant).await {
         let _ = socket.send(Message::Close(None)).await;
         return;
     }
+    let mut revalidate = tokio::time::interval(Duration::from_secs(WS_REVALIDATE_INTERVAL_SECS));
+    revalidate.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    revalidate.tick().await;
 
     loop {
         tokio::select! {
+            _ = revalidate.tick() => {
+                if !session_is_live(&state, &grant).await {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
@@ -312,17 +344,7 @@ async fn handle_socket(
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let still_online = state
-                            .sessions_repo
-                            .get_active_session(grant.workspace_id, grant.app_id, grant.session_id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|session| {
-                                session.state == SessionState::Online
-                                    && session.expires_at_ms > lizen_domain::now_ms()
-                            });
-                        if !still_online {
+                        if !session_is_live(&state, &grant).await {
                             break;
                         }
                     }

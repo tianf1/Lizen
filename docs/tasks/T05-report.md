@@ -2,7 +2,7 @@
 
 - **分支**：`feat/t05-server`（基于 `main` `ded991c` 切出）
 - **任务书**：`docs/tasks/T05-lizen-server.md`
-- **状态**：实现、8 组端到端集成测试与第 9 节全部验收命令均已完成，退出码均为 `0`。
+- **状态**：实现、任务书 8 组端到端测试 + 1 组审计回归测试与第 9 节全部验收命令均已完成，退出码均为 `0`。
 
 ---
 
@@ -52,7 +52,7 @@
 | `crates/lizen-server/src/static_ui.rs` | 可选 `embed-ui` 内嵌资源、`--ui-dir` 规范化目录防穿越、SPA 回退、缓存策略、非保留路由隔离 |
 | `crates/lizen-server/src/state.rs` | `AppState` 装配、路由表、请求体限制、全局安全响应头、CORS、fallback/405、健康/就绪探针 |
 | `crates/lizen-server/src/cli.rs` | `serve` / `init` / `migrate` / `keygen` / `doctor` 五大子命令、`.env` 0600 写入、优雅停机 |
-| `crates/lizen-server/tests/t05_server_e2e.rs` | 任务书要求的 8 组端到端集成测试（真实 `SeaOrmStore` + `InMemoryStateStore` + 真实 TCP Axum Server） |
+| `crates/lizen-server/tests/t05_server_e2e.rs` | 任务书要求的 8 组端到端集成测试 + 1 组审计修复回归测试（真实 `SeaOrmStore` + `InMemoryStateStore` + 真实 TCP Axum Server） |
 
 ### 1.5 交付报告
 
@@ -86,6 +86,23 @@
 - `migrate`：`Migrator::up`；`--status` 输出各迁移 `Applied`/`Pending`。
 - `keygen`：默认输出新主密钥到 stdout；`--reencrypt` 使用 `MASTER_KEY` + `PREVIOUS_MASTER_KEYS` 完成全库信封重加密并输出 JSON 报告。
 - `doctor --json`：依次输出 `database`、`sqlite_wal`、`migrations`、`master_key`、`admin_initialized`、`system_clock`、`frontend` 检查项；任一失败退出码非零。
+
+### 2.4 审计修复记录
+
+| 审计项 | 修复 |
+|---|---|
+| 保留路径可被百分号编码绕过 | `fallback` 使用严格 percent-decode 后路径判定保留前缀；解码失败直接 JSON 404；回归测试覆盖 `/api%2F...`、`/%61pi/...`、`/v1%2F...`、`/%68ealthz`。 |
+| 在线重加密并发丢失更新 | 应用密文 UPDATE 增加旧密文条件，管理员 TOTP UPDATE 增加旧 `totp_secret_enc` 条件；`rows_affected != 1` 返回 `ConcurrentModification` 并回滚事务。 |
+| Admin 请求输入校验不足 | 创建/更新应用增加名称、slug、心跳间隔 `15..=300`、阈值、非负策略值及字段长度校验；批量铸卡 `plan_code`、主体 `ban_reason`、黑名单 IP/CIDR/Subject 值与 reason 均在服务层校验并返回 `400 INVALID_INPUT`。 |
+| `lease.issued` 审计 actor 可被伪造 | Admin 租赁端点先移除客户端传入的 `custom_meta.actor_id`，再强制写入已认证管理员 id；回归测试验证租约 `custom_meta.actor_id` 与审计 `actor_id` 均等于管理员 id。 |
+| WS 不主动感知会话自然过期/主体停用 | 新增 5 秒周期复验，同时校验 DB 会话 Online 未过期、权益 Active 未过期且用量未耗尽、Subject Active；失效时发送 Close；升级检查与 `Lagged` 路径复用同一判定。 |
+| 批量铸卡每请求 runtime 无并发上限 | Admin handler 增加进程内信号量（最多 4 个并发隔离执行器），避免阻塞线程池被无界占用；领域层 RNG 非 `Send` 根因受 T05 域层路径限制仍保留隔离执行方式。 |
+| `migrate --status` / `doctor` 写迁移表 | 改为直接只读查询 `seaql_migrations`（表不存在视为全部 Pending），不再通过会调用 `Migrator::install` 的接口；CLI 回归测试验证全新库 status 后无 `seaql_migrations` 表。 |
+| Origin 校验 scheme 未限制 | CORS 配置与 `origin_allowed` 仅接受 `http` / `https`，且拒绝带路径/查询/片段的 Origin。 |
+| 主密钥与派生密钥内存清理 | `serve` 在完成密钥环与 AppState 初始化后对主密钥、历史密钥、cookie secret 字符串执行 `zeroize`；`ServerCrypto` 实现 `Drop` 清零 challenge key，HKDF 中间 `session_key` 使用 `Zeroizing`。 |
+| 2FA challenge 端点无限流 / 超大 token | `2fa/enroll`、`2fa/verify` 在挑战校验前增加 IP 限流（60/60s），并拒绝长度 > 4096 的 challenge token。 |
+
+> 未变更项：管理员角色 RBAC 策略任务书未定义，当前保持“所有 Active 管理员具备完整管理权限”；如 T06 开放 `agent`/`developer` 登录，应由架构另行给出权限矩阵。
 
 ---
 
@@ -227,7 +244,7 @@
 | `PATCH /api/v1/admin/apps/{app_id}/keys/{key_id}/status` | 完整会话 | `{ "status": "unused|frozen|revoked", "revoke_entitlement": false }` | `{ "key": LicenseKeyDto }` | 调用 `LicensingService::update_license_key_status`；写 `key.status_changed`，撤销已核销卡密且 `revoke_entitlement=true` 时再撤销对应权益并踢会话 |
 | `GET /api/v1/admin/apps/{app_id}/subjects` | 完整会话 | `?limit=50&offset=0` | `{ "subjects": [SubjectDto + entitlements], "limit": 50, "offset": 0 }` | 剥离 `password_hash` |
 | `PATCH /api/v1/admin/apps/{app_id}/subjects/{subject_id}/status` | 完整会话 | `{ "status": "active|frozen|banned", "ban_reason": "..."|null, "kick_sessions": true }` | `{ "subject": SubjectDto }` | 非 `active` 且 `kick_sessions=true` 时踢出全部权益在线会话；写 `subject.status_updated` 及 `session.kicked` |
-| `POST /api/v1/admin/apps/{app_id}/entitlements/{entitlement_id}/offline-lease` | 完整会话 | `{ "hwid_factors": {"board_uuid":"..."}, "duration_sec": 600|null, "allow_perpetual": false, "features": ["pro"], "custom_meta": {} }` | `{ "lease": "LIZEN-LEASE-V1...." }` | 调用 `SessionService::issue_offline_lease`；`Cache-Control: no-store`；写 `lease.issued` |
+| `POST /api/v1/admin/apps/{app_id}/entitlements/{entitlement_id}/offline-lease` | 完整会话 | `{ "hwid_factors": {"board_uuid":"..."}, "duration_sec": 600|null, "allow_perpetual": false, "features": ["pro"], "custom_meta": {} }` | `{ "lease": "LIZEN-LEASE-V1...." }` | 调用 `SessionService::issue_offline_lease`；服务端强制以当前管理员 id 覆盖 `custom_meta.actor_id` 用于审计；`Cache-Control: no-store`；写 `lease.issued` |
 | `GET /api/v1/admin/apps/{app_id}/sessions` | 完整会话 | 无 | `{ "sessions": [ActiveSessionDto] }` | 仅未过期在线会话；剥离 `token_hash` |
 | `POST /api/v1/admin/apps/{app_id}/sessions/{session_id}/kick` | 完整会话 | 无 | `{ "kicked": true, "session_id": "uuid" }` | DB 置 `kicked` + StateStore 清理 + 广播毫秒级 `Kick`；写 `session.kicked` |
 | `GET /api/v1/admin/apps/{app_id}/entitlements/{entitlement_id}/devices` | 完整会话 | 无 | `{ "devices": [DeviceBinding] }` | 仅 `active` 绑定 |
@@ -275,7 +292,7 @@
 
 3. **Cookie CSRF 与 CORS**：
    - Cookie 鉴权的变更方法在存在 `Origin` 时，要求 Origin authority 等于 `Host`（忽略默认端口差异）或命中显式 `cors_origins`，否则 `403 CSRF_ORIGIN_MISMATCH`。
-   - Tower-HTTP CORS 仅对显式 Origin 列表启用 `allow_credentials(true)`；配置解析与 `AppState::new` 均拒绝任何含 `*` 的 Origin。
+   - Tower-HTTP CORS 仅对显式 HTTP(S) Origin 列表启用 `allow_credentials(true)`；配置解析与 `AppState::new` 均拒绝任何含 `*` 的 Origin。
 
 4. **Session HMAC 密钥域分离**：
    - 未配置 `LIZEN_COOKIE_SECRET` 时，以激活主密钥为 IKM 执行 `HKDF-SHA256(salt="lizen-server-v1", info="lizen-admin-session-hmac-v1")` 派生 32-byte 会话 HMAC 密钥；challenge 签名子密钥再以 `HKDF-SHA256(salt="lizen-server-v1", info="lizen-admin-challenge-hmac-v1")` 分离，避免与 Vault DEK 或彼此复用。
@@ -288,7 +305,8 @@
    - `/v1/rpc` 严格 64 KiB 请求体上限；`trust_proxy=false` 时完全忽略 `X-Forwarded-For`/`X-Real-IP`，仅使用 TCP `ConnectInfo` 对端 IP。
    - WS 票据为 32-byte CSPRNG Base64URL，Moka 容量 4096、TTL 15s 加 epoch 双到期校验；升级前 `remove` 原子消费，重用/过期/缺失返回 `401`。
    - 升级前先订阅应用广播，再复查 DB 会话 `Online` 且未过期；升级后再次复查。任何订阅后发生的踢人事件要么已被 DB 检查观察，要么已缓冲在 broadcast receiver，避免建连竞态漏收 `Kick`。
-   - 推送帧 covers app_id、ts、command、payload 的域分离 Ed25519 签名；客户端以硬编码 `app_sign_pub` `verify_strict` 验签即可防伪造踢人/公告。`Kick` 推送后立即发送 Close。
+     - 推送帧 covers app_id、ts、command、payload 的域分离 Ed25519 签名；客户端以硬编码 `app_sign_pub` `verify_strict` 验签即可防伪造踢人/公告。`Kick` 推送后立即发送 Close。
+     - 连接存续期间每 5 秒复查会话、权益与主体状态，自然过期或停用后主动 Close。
 
 7. **静态前端与路由隔离**：
    - `--ui-dir` 启动时 `canonicalize`，每次读取候选文件后再 canonicalize 并校验仍位于根目录内；请求路径先 percent-decode，再拒绝空段、`.`、`..`、`\`、NUL，防目录穿越与符号链接逃逸。
@@ -297,8 +315,9 @@
 
 8. **存储运维安全**：
    - `reencrypt_all_vault_fields` 单事务执行，任一字段解密/重加密失败整体回滚；已处于激活 `key_id` 的字段跳过，可重复执行。测试以仅保留 `k2` 的密钥环重新打开应用私钥与管理员 TOTP，证明移除 `k1` 后仍可解密。
+   - 重加密 UPDATE 以旧密文作为乐观锁条件，行已被并发修改时返回 `ConcurrentModification` 并回滚，避免覆盖并发写入的新 TOTP/密钥密文。
    - `ping` / `sqlite_wal_enabled` / `workspace_overview_counts` 全部走数据库聚合，不把全表行加载到内存；`doctor` 任一硬检查失败返回非零。
-   - 说明：`mint_license_key_batch` 为既有 T04 领域方法，其内部 thread-local RNG 跨越数据库 await，不能直接在 Axum `Send` handler 中 await；T05 按“不改动域层约定范围外逻辑”的限制，在独立阻塞 worker（自带 current-thread runtime）中隔离执行，对外行为与审计不变。
+   - 说明：`mint_license_key_batch` 为既有 T04 领域方法，其内部 thread-local RNG 跨越数据库 await，不能直接在 Axum `Send` handler 中 await；T05 按“不改动域层约定范围外逻辑”的限制，在独立阻塞 worker（自带 current-thread runtime）中隔离执行，并以信号量限制最多 4 个并发隔离执行器，对外行为与审计不变。
 
 9. **单节点状态边界**：
    - 管理员会话、challenge 一次性消费、WS 票据、权益签发锁与扣次幂等缓存均位于单进程内存（Moka / 进程内互斥锁）。当前 T05 单二进制形态满足要求；未来多实例集群需将这些临时状态迁移到共享 `StateStore`/数据库原子端口。
@@ -307,16 +326,17 @@
 
 ## 5. 集成测试
 
-`crates/lizen-server/tests/t05_server_e2e.rs` 包含任务书要求的 8 组端到端测试，全部通过：
+`crates/lizen-server/tests/t05_server_e2e.rs` 包含任务书要求的 8 组端到端测试 + 1 组审计修复回归测试，全部通过：
 
-1. `test_health_ready_security_headers_and_api_404_isolation`：健康/就绪探针、全局安全头、Admin/Wire 未命中 JSON 404、运行时 UI 目录 SPA 回退与缓存头、穿越路径拒绝、Admin 256 KiB 上限。
+1. `test_health_ready_security_headers_and_api_404_isolation`：健康/就绪探针、全局安全头、Admin/Wire 未命中 JSON 404、百分号编码保留路径仍返回 JSON 404、运行时 UI 目录 SPA 回退与缓存头、穿越路径拒绝、Admin 256 KiB 上限。
 2. `test_admin_mandatory_2fa_full_http_lifecycle`：密码步不设 Cookie、challenge 不可当会话、注册强制 TOTP、HttpOnly Cookie、`/auth/me` 脱敏、登出吊销旧 Cookie、二次登录验证、challenge/TOTP 重放被拒。
-3. `test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization`：应用/策略/批量卡密/冻结撤销/主体/设备/离线租约签名验证/会话/封禁踢人/解绑/黑名单/概览/审计全链路、脱敏检查、Cookie CSRF 校验。
+3. `test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization`：应用/策略/批量卡密/冻结撤销/主体/设备/离线租约签名验证/会话/封禁踢人/解绑/黑名单/概览/审计全链路、脱敏检查、Cookie CSRF 校验、非法输入 400 校验、租约审计 actor 绑定校验。
 4. `test_wire_v1_http_rpc_end_to_end_and_body_limit`：真实 HTTP 加密 RPC `activate_key` → `heartbeat` 轮换 → `consume_usage` → `logout`；签名 `CLOCK_SKEW`、`REPLAY_DETECTED`；64 KiB `413`。
 5. `test_websocket_ticket_and_millisecond_kick_push`：`ws_ticket` → 真实 WS 升级 → 重用票据 `401` → 管理员踢人后 **300ms 内**收到验签通过的 `command="kick"` 推送并断开。
 6. `test_trust_proxy_blocks_spoofed_forwarded_ip`：`trust_proxy=false` 时伪造 `X-Forwarded-For`/`X-Real-IP` 无法绕过 `127.0.0.1` 黑名单，返回签名 `BLACKLISTED`，卡密保持未核销。
-7. `test_cli_init_migrate_keygen_reencrypt_and_doctor`：真实子进程覆盖 `init`（`.env` 0600、无密码泄漏、自动迁移/管理员）、`migrate --status`、`migrate`、`keygen`、`k1→k2` 全库信封重加密（仅 `k2` 密钥环验证应用私钥与管理员 TOTP 解密）、幂等重跑、`doctor --json`（含缺主密钥非零退出）。
+7. `test_cli_init_migrate_keygen_reencrypt_and_doctor`：真实子进程覆盖 `init`（`.env` 0600、无密码泄漏、自动迁移/管理员）、`migrate --status`（全新库只读无迁移表副作用）、`migrate`、`keygen`、`k1→k2` 全库信封重加密（仅 `k2` 密钥环验证应用私钥与管理员 TOTP 解密）、幂等重跑、`doctor --json`（含缺主密钥非零退出）。
 8. `test_t04_hardening_recharge_ratelimit_and_empty_hwid_no_burn`：登录限流耗尽后 recharge 密码模式仍走独立桶并可成功；连续失败触发 recharge 独立 `RateLimited`；空 `hwid_factors` 返回 `InvalidInput` 且 `Unused` 卡密保持未核销。
+9. `test_websocket_revalidation_closes_banned_subject_without_kick`：主体被 `banned` 且 `kick_sessions=false` 时，WS 周期复验主动发送 Close 并结束连接。
 
 ---
 
@@ -359,14 +379,9 @@ docs/tasks/T05-report.md
 ### 6.2 `cargo test --workspace`
 
 ```text
-   Compiling lizen-server v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-server)
-   Compiling lizen-sdk-core v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-sdk-core)
    Compiling lizen-storage v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-storage)
-   Compiling lizen-payments v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-payments)
-   Compiling lizen-cloudfn v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-cloudfn)
-   Compiling lizen-domain v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-domain)
-   Compiling lizen-proto v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-proto)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 27.11s
+   Compiling lizen-server v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 13.40s
      Running unittests src/lib.rs (target/debug/build/lizen-cloudfn/7906f587c362c6b1/out/lizen_cloudfn-7906f587c362c6b1)
 
 running 1 test
@@ -378,15 +393,15 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 8 tests
 test codec::tests::protocol_enum_codecs_round_trip ... ok
+test services::session::tests::semver_comparator_handles_prefixes_and_missing_components ... ok
 test enums::tests::round_trips_every_enum_through_its_stable_string ... ok
 test services::auth::tests::totp_generates_uri_and_verifies_with_plus_minus_one_step ... ok
 test tests::supports_proto_v1 ... ok
-test services::session::tests::semver_comparator_handles_prefixes_and_missing_components ... ok
 test services::licensing::tests::license_generator_format_charset_and_uniqueness ... ok
 test services::auth::tests::argon2id_hash_and_verify_round_trip ... ok
 test services::auth::tests::production_argon2id_params_match_protocol ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.30s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.24s
 
      Running unittests src/lib.rs (target/debug/build/lizen-payments/682d49e47ff0a21f/out/lizen_payments-682d49e47ff0a21f)
 
@@ -404,28 +419,28 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/protocol_tests.rs (target/debug/build/lizen-proto/fb7d3c2f465f28fa/out/protocol_tests-fb7d3c2f465f28fa)
 
 running 20 tests
-test license_key_and_token_hashing_and_ct_eq ... ok
 test hwid_normalization_and_hmac_digest_determinism ... ok
+test license_key_and_token_hashing_and_ct_eq ... ok
 test hwid_strict_fuzzy_and_empty_sets ... ok
 test hwid_custom_weights_and_mode_serde ... ok
 test key_encoding_roundtrips_and_ring_validation ... ok
 test debug_redaction_and_zeroize_prevent_secret_leaks ... ok
 test vault_deterministic_seal_and_reencrypt ... ok
-test offline_lease_issue_verify_and_perpetual_drift ... ok
-test offline_lease_rejects_tampering_wrong_key_app_and_format ... ok
 test vault_roundtrip_rotation_and_substitution_attacks ... ok
+test offline_lease_rejects_tampering_wrong_key_app_and_format ... ok
+test offline_lease_issue_verify_and_perpetual_drift ... ok
 test offline_lease_time_rollback_and_hwid_checks ... ok
 test wire_v1_clock_skew_boundaries_and_signed_skew_response ... ok
 test wire_v1_forward_secrecy_holds_even_if_app_kex_priv_leaks ... ok
-test wire_v1_full_roundtrip_and_typed_rpc_frames ... ok
-test wire_v1_rejects_low_order_curve_keys ... ok
-test wire_v1_deterministic_test_vector ... ok
 test wire_v1_rejects_ciphertext_bitflip_and_header_tampering ... ok
-test wire_v1_rejects_corrupted_ct_and_wrong_version_after_valid_sig ... ok
-test wire_v1_rejects_nonce_mismatch_before_signature_check ... ok
+test wire_v1_full_roundtrip_and_typed_rpc_frames ... ok
 test wire_v1_rejects_bad_signature_before_decryption ... ok
+test wire_v1_rejects_low_order_curve_keys ... ok
+test wire_v1_rejects_nonce_mismatch_before_signature_check ... ok
+test wire_v1_deterministic_test_vector ... ok
+test wire_v1_rejects_corrupted_ct_and_wrong_version_after_valid_sig ... ok
 
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
      Running unittests src/lib.rs (target/debug/build/lizen-sdk-core/f4dacfb504b32038/out/lizen_sdk_core-f4dacfb504b32038)
 
@@ -434,32 +449,33 @@ test tests::sdk_uses_proto_v1 ... ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running unittests src/lib.rs (target/debug/build/lizen-server/5e29d2993c57ceff/out/lizen_server-5e29d2993c57ceff)
+     Running unittests src/lib.rs (target/debug/build/lizen-server/49061435a763b9ba/out/lizen_server-49061435a763b9ba)
 
 running 1 test
 test static_ui::tests::rejects_traversal_and_normalizes_spa_paths ... ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running unittests src/main.rs (target/debug/build/lizen-server/2bf34063098baa74/out/lizen-2bf34063098baa74)
+     Running unittests src/main.rs (target/debug/build/lizen-server/2d92473e1db06f13/out/lizen-2d92473e1db06f13)
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-     Running tests/t05_server_e2e.rs (target/debug/build/lizen-server/3f44f731d547116f/out/t05_server_e2e-3f44f731d547116f)
+     Running tests/t05_server_e2e.rs (target/debug/build/lizen-server/369402c68f80d72a/out/t05_server_e2e-369402c68f80d72a)
 
-running 8 tests
+running 9 tests
 test test_health_ready_security_headers_and_api_404_isolation ... ok
 test test_trust_proxy_blocks_spoofed_forwarded_ip ... ok
-test test_admin_mandatory_2fa_full_http_lifecycle ... ok
 test test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization ... ok
+test test_admin_mandatory_2fa_full_http_lifecycle ... ok
 test test_websocket_ticket_and_millisecond_kick_push ... ok
 test test_wire_v1_http_rpc_end_to_end_and_body_limit ... ok
 test test_t04_hardening_recharge_ratelimit_and_empty_hwid_no_burn ... ok
 test test_cli_init_migrate_keygen_reencrypt_and_doctor ... ok
+test test_websocket_revalidation_closes_banned_subject_without_kick ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.71s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.60s
 
      Running unittests src/lib.rs (target/debug/build/lizen-storage/3e8250ea673ae9c3/out/lizen_storage-3e8250ea673ae9c3)
 
@@ -474,16 +490,16 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 13 tests
 test test_external_database_backends_when_configured ... ok
-test test_entitlement_stacking_rules_and_grant_validation ... ok
 test test_application_keys_envelope_encrypted_at_rest ... ok
 test test_blacklist_and_append_only_audit_logs ... ok
-test test_migrations_idempotent_and_sqlite_wal ... ok
-test test_session_token_rotation_and_kick ... ok
-test test_sqlite_memory_mode_connects_without_wal_error ... ok
-test test_in_memory_state_store_concurrent_nonce_replay ... ok
-test test_license_key_concurrent_redemption_prevents_double_spend ... ok
+test test_entitlement_stacking_rules_and_grant_validation ... ok
 test test_concurrent_stacking_of_distinct_keys_is_atomic ... ok
+test test_migrations_idempotent_and_sqlite_wal ... ok
+test test_in_memory_state_store_concurrent_nonce_replay ... ok
+test test_sqlite_memory_mode_connects_without_wal_error ... ok
+test test_session_token_rotation_and_kick ... ok
 test test_workspace_isolation_enforced ... ok
+test test_license_key_concurrent_redemption_prevents_double_spend ... ok
 test test_session_expiry_and_concurrent_rotation ... ok
 test test_in_memory_state_store_rate_limit_and_pubsub_kick ... ok
 
@@ -492,19 +508,19 @@ test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
      Running tests/t04_domain_services.rs (target/debug/build/lizen-storage/39a21ac4fcab7cb3/out/t04_domain_services-39a21ac4fcab7cb3)
 
 running 11 tests
+test test_concurrency_reject_new_and_evict_oldest_broadcast ... ok
 test test_heartbeat_rotation_version_update_and_token_clone_autokill ... ok
 test test_blacklist_enforcement_and_atomic_usage_consumption ... ok
-test test_concurrency_reject_new_and_evict_oldest_broadcast ... ok
 test test_audit_hardening_admin_2fa_overwrite_and_rate_limit ... ok
-test test_offline_lease_issuance_and_local_proto_verify ... ok
 test test_hwid_device_limit_and_atomic_rebind_deduction ... ok
+test test_offline_lease_issuance_and_local_proto_verify ... ok
 test test_wire_gateway_replay_and_clock_skew_signed_responses ... ok
 test test_wire_v1_end_to_end_key_activation_and_relogin ... ok
-test test_account_register_login_recharge_and_auth_mode_guards ... ok
 test test_mandatory_admin_2fa_enrollment_and_totp_anti_replay ... ok
+test test_account_register_login_recharge_and_auth_mode_guards ... ok
 test test_audit_hardening_recharge_auth_and_concurrency_limits ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
 
    Doc-tests lizen_cloudfn
 
@@ -552,43 +568,21 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ### 6.3 `cargo check -p lizen-server --features embed-ui`
 
 ```text
-    Checking lizen-domain v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-domain)
     Checking lizen-storage v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-storage)
-    Checking lizen-payments v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-payments)
-    Checking lizen-cloudfn v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-cloudfn)
     Checking lizen-server v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-server)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.81s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.15s
 ```
 
 ### 6.4 `cargo +1.90.0 clippy --workspace --all-targets -- -D warnings`
 
 ```text
-    Checking lizen-server v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-server)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.63s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.43s
 ```
 
 ### 6.5 `cargo +1.90.0 clippy -p lizen-server --all-targets --features embed-ui -- -D warnings`
 
 ```text
-   Compiling typenum v1.20.1
-   Compiling libc v0.2.191
-   Compiling const-oid v0.10.3
-   Compiling same-file v1.0.6
-   Compiling cfg-if v1.0.5
-   Compiling mime v0.3.18
-    Checking walkdir v2.5.1
-    Checking rust-embed-utils v8.14.0
-   Compiling mime_guess v2.0.5
-   Compiling hybrid-array v0.4.15
-   Compiling cpufeatures v0.3.1
-   Compiling crypto-common v0.2.2
-   Compiling block-buffer v0.12.1
-   Compiling digest v0.11.3
-   Compiling sha2 v0.11.3
-   Compiling rust-embed-impl v8.14.0
-    Checking rust-embed v8.14.0
-    Checking lizen-server v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-server)
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.93s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.14s
 ```
 
 ### 6.6 `cargo +1.90.0 fmt --all -- --check`

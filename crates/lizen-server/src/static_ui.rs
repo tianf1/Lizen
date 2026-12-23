@@ -191,7 +191,9 @@ fn ui_unavailable() -> Response {
     .into_response()
 }
 
-fn sanitize_relative_path(request_path: &str) -> Option<String> {
+/// Percent-decodes a request path for routing decisions, rejecting backslash
+/// and NUL before and after decoding.
+pub(crate) fn decode_request_path(request_path: &str) -> Option<String> {
     if request_path.contains('\\') || request_path.contains('\0') {
         return None;
     }
@@ -199,6 +201,11 @@ fn sanitize_relative_path(request_path: &str) -> Option<String> {
     if decoded.contains('\\') || decoded.contains('\0') {
         return None;
     }
+    Some(decoded)
+}
+
+fn sanitize_relative_path(request_path: &str) -> Option<String> {
+    let decoded = decode_request_path(request_path)?;
     let trimmed = decoded.trim_start_matches('/');
     if trimmed.is_empty() {
         return Some("index.html".to_owned());

@@ -1,5 +1,6 @@
 //! `lizen` single-binary CLI: `serve`, `init`, `migrate`, `keygen`, `doctor`.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -13,11 +14,13 @@ use lizen_domain::{
 };
 use lizen_proto::{vault_open, vault_seal, MasterKey, MasterKeyRing, VaultContext};
 use lizen_storage::{InMemoryStateStore, SeaOrmStore};
+use sea_orm::{ConnectionTrait as _, Statement};
 use sea_orm_migration::{MigrationStatus, MigratorTrait as _};
 use serde::Serialize;
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
+use zeroize::Zeroize as _;
 
 use crate::config::{
     build_key_ring, format_master_key, parse_cors_origins, parse_master_key, ServerConfig,
@@ -240,9 +243,13 @@ fn server_config(global: &GlobalArgs) -> Result<ServerConfig, CliError> {
     })
 }
 
-async fn serve(global: GlobalArgs) -> Result<(), CliError> {
+async fn serve(mut global: GlobalArgs) -> Result<(), CliError> {
     let ring = build_key_ring(global.master_key.as_deref(), &global.previous_master_keys)
         .map_err(CliError::Config)?;
+    if let Some(mut key) = global.master_key.take() {
+        key.zeroize();
+    }
+    global.previous_master_keys.zeroize();
     let ring = Arc::new(ring);
     let config = server_config(&global)?;
     let bind = config.bind.clone();
@@ -257,6 +264,9 @@ async fn serve(global: GlobalArgs) -> Result<(), CliError> {
         global.cookie_secret.as_deref(),
         PasswordHasher::production(),
     )?);
+    if let Some(mut secret) = global.cookie_secret.take() {
+        secret.zeroize();
+    }
     let router = build_router(app_state);
     let listener = TcpListener::bind(&bind).await?;
     let addr = listener.local_addr()?;
@@ -364,17 +374,59 @@ async fn migrate(global: &GlobalArgs, args: &MigrateArgs) -> Result<(), CliError
         .map_err(CliError::Config)?;
     let store = SeaOrmStore::connect(&global.database_url, Arc::new(ring)).await?;
     if args.status {
-        let migrations = lizen_storage::Migrator::get_migration_with_status(store.database())
-            .await
-            .map_err(|error| CliError::Migration(error.to_string()))?;
-        for migration in migrations {
-            println!("{}: {}", migration.name(), migration.status());
+        for (name, status) in migration_statuses(&store).await? {
+            println!("{name}: {status}");
         }
     } else {
         store.run_migrations().await?;
         println!("migrations applied");
     }
     Ok(())
+}
+
+fn is_missing_migration_table(error: &sea_orm::DbErr) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("seaql_migrations")
+        && (message.contains("no such table")
+            || message.contains("does not exist")
+            || message.contains("doesn't exist")
+            || message.contains("unknown table"))
+}
+
+async fn migration_statuses(
+    store: &SeaOrmStore,
+) -> Result<Vec<(String, MigrationStatus)>, CliError> {
+    let db = store.database();
+    let statement = Statement::from_string(
+        db.get_database_backend(),
+        "SELECT version FROM seaql_migrations".to_owned(),
+    );
+    let applied: HashSet<String> = match db.query_all(statement).await {
+        Ok(rows) => {
+            let mut versions = HashSet::with_capacity(rows.len());
+            for row in rows {
+                let version = row
+                    .try_get_by_index::<String>(0)
+                    .map_err(|error| CliError::Migration(error.to_string()))?;
+                versions.insert(version);
+            }
+            versions
+        }
+        Err(error) if is_missing_migration_table(&error) => HashSet::new(),
+        Err(error) => return Err(CliError::Migration(error.to_string())),
+    };
+    Ok(lizen_storage::Migrator::get_migration_files()
+        .into_iter()
+        .map(|migration| {
+            let name = migration.name().to_owned();
+            let status = if applied.contains(&name) {
+                MigrationStatus::Applied
+            } else {
+                MigrationStatus::Pending
+            };
+            (name, status)
+        })
+        .collect())
 }
 
 async fn keygen(global: &GlobalArgs, args: &KeygenArgs) -> Result<(), CliError> {
@@ -474,35 +526,33 @@ async fn doctor(global: &GlobalArgs, args: &DoctorArgs) -> Result<(), CliError> 
     }
 
     match &store {
-        Some(store) => {
-            match lizen_storage::Migrator::get_migration_with_status(store.database()).await {
-                Ok(migrations) => {
-                    let pending: Vec<&str> = migrations
-                        .iter()
-                        .filter(|migration| migration.status() == MigrationStatus::Pending)
-                        .map(sea_orm_migration::Migration::name)
-                        .collect();
-                    if pending.is_empty() {
-                        checks.push(DoctorCheck {
-                            name: "migrations",
-                            ok: true,
-                            detail: "all applied".to_owned(),
-                        });
-                    } else {
-                        checks.push(DoctorCheck {
-                            name: "migrations",
-                            ok: false,
-                            detail: format!("pending: {}", pending.join(", ")),
-                        });
-                    }
+        Some(store) => match migration_statuses(store).await {
+            Ok(migrations) => {
+                let pending: Vec<&str> = migrations
+                    .iter()
+                    .filter(|(_, status)| *status == MigrationStatus::Pending)
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if pending.is_empty() {
+                    checks.push(DoctorCheck {
+                        name: "migrations",
+                        ok: true,
+                        detail: "all applied".to_owned(),
+                    });
+                } else {
+                    checks.push(DoctorCheck {
+                        name: "migrations",
+                        ok: false,
+                        detail: format!("pending: {}", pending.join(", ")),
+                    });
                 }
-                Err(error) => checks.push(DoctorCheck {
-                    name: "migrations",
-                    ok: false,
-                    detail: error.to_string(),
-                }),
             }
-        }
+            Err(error) => checks.push(DoctorCheck {
+                name: "migrations",
+                ok: false,
+                detail: error.to_string(),
+            }),
+        },
         None => checks.push(DoctorCheck {
             name: "migrations",
             ok: false,

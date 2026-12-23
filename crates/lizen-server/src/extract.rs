@@ -188,6 +188,9 @@ pub(crate) fn origin_allowed(headers: &HeaderMap, config: &ServerConfig) -> bool
     let Some((scheme, rest)) = normalized_origin.split_once("://") else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
     let Some(origin_authority) = rest.split('/').next() else {
         return false;
     };

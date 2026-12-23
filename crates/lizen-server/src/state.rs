@@ -26,6 +26,7 @@ use crate::wire::{self, ServerWsTicketPort, WsTicketStore};
 
 const ADMIN_BODY_LIMIT: usize = 256 * 1024;
 const RPC_BODY_LIMIT: usize = 64 * 1024;
+const MAX_CONCURRENT_MINT_EXECUTORS: usize = 4;
 
 /// Shared runtime state for every route handler. Cheap to clone via `Arc`.
 #[derive(Clone)]
@@ -48,6 +49,7 @@ pub struct AppState {
     pub(crate) crypto: Arc<ServerCrypto>,
     pub(crate) ws_tickets: WsTicketStore,
     pub(crate) static_ui: StaticUi,
+    pub(crate) mint_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -70,14 +72,9 @@ impl AppState {
         cookie_secret: Option<&str>,
         hasher: PasswordHasher,
     ) -> lizen_domain::DomainResult<Self> {
-        if config
-            .cors_origins
-            .iter()
-            .any(|origin| origin.contains('*'))
-        {
-            return Err(lizen_domain::DomainError::InvalidInput(
-                "CORS origins must be explicit; wildcard '*' is forbidden".to_owned(),
-            ));
+        for origin in &config.cors_origins {
+            crate::config::normalize_origin(origin)
+                .map_err(lizen_domain::DomainError::InvalidInput)?;
         }
         let workspaces: Arc<dyn WorkspaceRepo> = store.clone();
         let admins: Arc<dyn AdminRepo> = store.clone();
@@ -145,6 +142,7 @@ impl AppState {
             crypto,
             ws_tickets,
             static_ui,
+            mint_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MINT_EXECUTORS)),
         })
     }
 
@@ -342,7 +340,11 @@ fn is_reserved_path(path: &str) -> bool {
 
 async fn fallback(State(state): State<Arc<AppState>>, method: Method, uri: Uri) -> Response {
     let path = uri.path();
-    if is_reserved_path(path) {
+    let Some(decoded) = crate::static_ui::decode_request_path(path) else {
+        return ApiError::not_found("not found").into_response();
+    };
+    let normalized = format!("/{}", decoded.trim_start_matches('/'));
+    if is_reserved_path(path) || is_reserved_path(&normalized) {
         return ApiError::not_found("not found").into_response();
     }
     state.static_ui.serve(path, &method).await

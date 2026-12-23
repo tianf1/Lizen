@@ -30,6 +30,7 @@ use lizen_server::config::{parse_master_key, ServerConfig, ServerMode};
 use lizen_server::{build_router, AppState};
 use lizen_storage::{InMemoryStateStore, ReencryptReport, SeaOrmStore};
 use reqwest::{Client, Method};
+use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -352,6 +353,38 @@ fn assert_security_headers(headers: &HeaderMap) {
     );
 }
 
+fn raw_http_get(addr: SocketAddr, path: &str) -> (u16, String, String) {
+    use std::io::{Read as _, Write as _};
+
+    let mut stream = std::net::TcpStream::connect(addr).expect("connect raw http");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("read timeout");
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .expect("write raw request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read raw response");
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    let content_type = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_default();
+    (status, content_type, body.to_owned())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_health_ready_security_headers_and_api_404_isolation() {
     let ui_dir = TempDir::new("ui");
@@ -464,6 +497,26 @@ async fn test_health_ready_security_headers_and_api_404_isolation() {
         .await
         .expect("spa route body")
         .contains("lizen-spa"));
+
+    // Percent-encoded reserved paths must never fall back to the SPA index.
+    for encoded_path in [
+        "/api%2Fv1%2Fadmin%2Fdoes-not-exist",
+        "/%61pi/v1/admin/does-not-exist",
+        "/v1%2Fdoes-not-exist",
+        "/%68ealthz",
+    ] {
+        let addr = server.addr;
+        let path = encoded_path.to_owned();
+        let (status, content_type, _body) =
+            tokio::task::spawn_blocking(move || raw_http_get(addr, &path))
+                .await
+                .expect("raw probe task");
+        assert_eq!(status, 404, "expected JSON 404 for {encoded_path}");
+        assert!(
+            content_type.contains("application/json"),
+            "expected JSON content-type for {encoded_path}, got {content_type}"
+        );
+    }
 
     // Admin body limit is 256 KiB; oversized payloads are rejected before JSON parsing.
     let oversized = format!("{{\"email\":\"{}\"}}", "a".repeat(300 * 1024));
@@ -837,6 +890,7 @@ async fn test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization() {
     assert_eq!(body["devices"].as_array().expect("devices").len(), 1);
     assert_eq!(body["devices"][0]["id"], device_id);
 
+    let expected_actor = server.admin_id.to_string();
     let (body, headers) = admin_ok(
         &client,
         &server.base,
@@ -847,6 +901,7 @@ async fn test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization() {
             "hwid_factors": &factors,
             "duration_sec": 600,
             "features": ["pro", "export"],
+            "custom_meta": {"actor_id": "spoofed-actor", "note": "keep"},
         })),
     )
     .await;
@@ -870,6 +925,22 @@ async fn test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization() {
     .expect("verify offline lease");
     assert_eq!(verified.payload.entitlement_id.to_string(), entitlement_id);
     assert_eq!(verified.payload.features, vec!["pro", "export"]);
+    assert_eq!(
+        verified
+            .payload
+            .custom_meta
+            .get("actor_id")
+            .and_then(Value::as_str),
+        Some(expected_actor.as_str())
+    );
+    assert_eq!(
+        verified
+            .payload
+            .custom_meta
+            .get("note")
+            .and_then(Value::as_str),
+        Some("keep")
+    );
 
     let (body, _) = admin_ok(
         &client,
@@ -1044,6 +1115,82 @@ async fn test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization() {
             "missing audit event {expected}; events={events:?}"
         );
     }
+    let lease_log = logs
+        .iter()
+        .find(|log| log["event_type"] == "lease.issued")
+        .expect("lease.issued audit log");
+    assert_eq!(lease_log["actor_id"], expected_actor);
+
+    // Input validation must reject invalid policy/targets as 400 JSON.
+    let response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        "/api/v1/admin/apps",
+        Some(json!({"name": "Bad App", "slug": "bad-app", "heartbeat_interval_sec": 0})),
+    )
+    .await;
+    let (body, _) = expect_json(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    let response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/policy"),
+        Some(json!({"unbind_max_count": -1})),
+    )
+    .await;
+    let (body, _) = expect_json(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    let response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/keys/batch"),
+        Some(json!({
+            "prefix": "BAD",
+            "quantity": 1,
+            "kind": "duration",
+            "grant_duration_sec": 60,
+            "plan_code": "x".repeat(100),
+        })),
+    )
+    .await;
+    let (body, _) = expect_json(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    let response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        "/api/v1/admin/blacklist",
+        Some(json!({
+            "app_id": app_id,
+            "target_type": "cidr",
+            "target_value": "not-a-cidr",
+        })),
+    )
+    .await;
+    let (body, _) = expect_json(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(body["error"]["code"], "INVALID_INPUT");
+    let response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/subjects/{subject_id}/status"),
+        Some(json!({
+            "status": "banned",
+            "ban_reason": "x".repeat(513),
+            "kick_sessions": false,
+        })),
+    )
+    .await;
+    let (body, _) = expect_json(response, StatusCode::BAD_REQUEST).await;
+    assert_eq!(body["error"]["code"], "INVALID_INPUT");
 
     // Cookie-authenticated mutations enforce the Origin CSRF check.
     let response = client
@@ -1488,6 +1635,107 @@ async fn test_trust_proxy_blocks_spoofed_forwarded_ip() {
     assert_eq!(body["keys"].as_array().expect("keys").len(), 1);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_websocket_revalidation_closes_banned_subject_without_kick() {
+    let server = start_server("ws-revalidate", |_| {}).await;
+    let client = http_client();
+    let token = login_and_enroll(&client, &server.base).await;
+
+    let app = create_app(
+        &client,
+        &server.base,
+        &token,
+        json!({
+            "name": "WS Revalidate App",
+            "slug": "ws-revalidate-app",
+            "auth_mode": "license_key",
+            "heartbeat_mode": "websocket",
+        }),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("app uuid");
+    let kex_pub = app["kex_pub_key"].as_str().expect("kex").to_owned();
+    let sign_pub = app["sign_pub_key"].as_str().expect("sign").to_owned();
+    let keys = mint_keys(
+        &client,
+        &server.base,
+        &token,
+        &app_id,
+        json!({
+            "prefix": "WRV",
+            "quantity": 1,
+            "kind": "duration",
+            "grant_duration_sec": 3_600,
+        }),
+    )
+    .await;
+    let license_key = keys["plaintext_keys"][0].as_str().expect("key").to_owned();
+    let activation = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "activate_key",
+        json!({
+            "license_key": license_key,
+            "hwid_factors": factors_with(app_uuid, "ws-revalidate"),
+            "client_version": "1.0.0",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(activation.ok, "activation failed: {:?}", activation.message);
+    let data = activation.data.expect("data");
+    let session_id = data["session_id"].as_str().expect("session id").to_owned();
+    let session_token = data["session_token"].as_str().expect("token").to_owned();
+    let subject_id = data["subject_id"].as_str().expect("subject id").to_owned();
+    let ticket_response = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "ws_ticket",
+        json!({"session_id": session_id, "session_token": session_token}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(ticket_response.ok);
+    let ticket = ticket_response.data.expect("ticket data")["ticket"]
+        .as_str()
+        .expect("ticket")
+        .to_owned();
+    let ws_url = format!("ws://{}/v1/ws?ticket={ticket}", server.addr);
+    let (mut socket, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("ws connect");
+
+    let (body, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/subjects/{subject_id}/status"),
+        Some(json!({
+            "status": "banned",
+            "ban_reason": "periodic revalidation",
+            "kick_sessions": false,
+        })),
+    )
+    .await;
+    assert_eq!(body["subject"]["status"], "banned");
+
+    let closed = tokio::time::timeout(Duration::from_secs(8), socket.next())
+        .await
+        .expect("websocket should close after periodic revalidation");
+    assert!(matches!(
+        closed,
+        None | Some(Ok(Message::Close(_)) | Err(_))
+    ));
+}
+
 fn run_lizen(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lizen"))
         .args(args)
@@ -1571,6 +1819,48 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
+
+    // `migrate --status` on a virgin database must be read-only: it reports
+    // Pending migrations without creating the `seaql_migrations` ledger table.
+    let status_db_path = temp.path.join("status-only.sqlite");
+    let status_db_url = format!("sqlite://{}?mode=rwc", status_db_path.display());
+    let status_url_str = status_db_url.as_str();
+    let status_only = run_lizen(&[
+        "--database-url",
+        status_url_str,
+        "--master-key",
+        &k1_text,
+        "migrate",
+        "--status",
+    ]);
+    let status_stdout = String::from_utf8_lossy(&status_only.stdout).into_owned();
+    assert!(
+        status_only.status.success(),
+        "status-only failed: stdout={status_stdout} stderr={}",
+        String::from_utf8_lossy(&status_only.stderr)
+    );
+    assert!(status_stdout.contains("Pending"));
+    assert!(!status_stdout.contains("Applied"));
+    let status_store =
+        SeaOrmStore::connect(status_url_str, Arc::new(MasterKeyRing::new(k1.clone())))
+            .await
+            .expect("connect status db");
+    let row = status_store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='seaql_migrations'"
+                .to_owned(),
+        ))
+        .await
+        .expect("ledger query")
+        .expect("ledger count row");
+    assert_eq!(
+        row.try_get_by_index::<i64>(0).expect("ledger count"),
+        0,
+        "migrate --status must not create seaql_migrations"
+    );
+    drop(status_store);
 
     // Seed one application and one admin TOTP secret under k1 so rotation can
     // be verified by reopening with only k2.

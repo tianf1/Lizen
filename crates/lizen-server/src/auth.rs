@@ -22,6 +22,7 @@ use rand::Rng as _;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use uuid::Uuid;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::error::ApiError;
 use crate::extract::{client_ip, is_mutating_method, origin_allowed, presented_session_token};
@@ -41,6 +42,9 @@ const CHALLENGE_HMAC_INFO: &[u8] = b"lizen-admin-challenge-hmac-v1";
 const CHALLENGE_SIGN_DOMAIN: &[u8] = b"lizen-admin-challenge-v1:";
 const SESSION_CACHE_CAPACITY: u64 = 10_000;
 const CHALLENGE_CACHE_CAPACITY: u64 = 4_096;
+const MAX_CHALLENGE_TOKEN_LEN: usize = 4_096;
+const TWOFA_CHALLENGE_IP_RATE_MAX: u64 = 60;
+const TWOFA_CHALLENGE_IP_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -56,6 +60,12 @@ impl std::fmt::Debug for ServerCrypto {
     }
 }
 
+impl Drop for ServerCrypto {
+    fn drop(&mut self) {
+        self.challenge_key.zeroize();
+    }
+}
+
 impl ServerCrypto {
     /// Derives the admin session HMAC key from `MASTER_KEY` via
     /// `HKDF-SHA256(salt="lizen-server-v1", info="lizen-admin-session-hmac-v1")`
@@ -68,10 +78,10 @@ impl ServerCrypto {
             .filter(|value| !value.is_empty());
         let ikm: &[u8] = configured.map_or(&master_secret[..], |secret| secret.as_bytes());
         let hkdf = Hkdf::<Sha256>::new(Some(SESSION_KEY_SALT), ikm);
-        let mut session_key = [0_u8; 32];
-        hkdf.expand(SESSION_HMAC_INFO, &mut session_key)
+        let mut session_key = Zeroizing::new([0_u8; 32]);
+        hkdf.expand(SESSION_HMAC_INFO, &mut session_key[..])
             .map_err(|_| DomainError::Crypto(ProtoError::KeyDerivationFailed))?;
-        let challenge_hkdf = Hkdf::<Sha256>::new(Some(SESSION_KEY_SALT), &session_key);
+        let challenge_hkdf = Hkdf::<Sha256>::new(Some(SESSION_KEY_SALT), &session_key[..]);
         let mut challenge_key = [0_u8; 32];
         challenge_hkdf
             .expand(CHALLENGE_HMAC_INFO, &mut challenge_key)
@@ -96,6 +106,9 @@ impl ServerCrypto {
 
     /// Verifies a challenge token signature and expiry claim.
     pub fn verify_challenge(&self, token: &str) -> Result<ChallengeClaims, ApiError> {
+        if token.is_empty() || token.len() > MAX_CHALLENGE_TOKEN_LEN {
+            return Err(invalid_challenge());
+        }
         let (payload_b64, mac_b64) = token.split_once('.').ok_or_else(invalid_challenge)?;
         if mac_b64.contains('.') || payload_b64.is_empty() || mac_b64.is_empty() {
             return Err(invalid_challenge());
@@ -138,6 +151,28 @@ fn invalid_challenge() -> ApiError {
         "INVALID_CHALLENGE",
         "challenge token is invalid, expired, or already used",
     )
+}
+
+async fn enforce_twofa_challenge_rate_limit(
+    state: &AppState,
+    client_ip: &str,
+) -> Result<(), ApiError> {
+    let bucket = format!("admin:2fa:challenge:ip:{client_ip}");
+    let decision = state
+        .state_store
+        .check_rate_limit(
+            &bucket,
+            TWOFA_CHALLENGE_IP_RATE_MAX,
+            TWOFA_CHALLENGE_IP_RATE_WINDOW,
+        )
+        .await
+        .map_err(|error| ApiError::from_domain(&error))?;
+    if !decision.allowed {
+        return Err(ApiError::rate_limited(
+            "too many two-factor challenge attempts",
+        ));
+    }
+    Ok(())
 }
 
 /// Stage bound into a two-factor challenge token.
@@ -558,6 +593,7 @@ pub async fn enroll(
     crate::extract::ApiJson(request): crate::extract::ApiJson<EnrollRequest>,
 ) -> Result<Response, ApiError> {
     let client_ip = client_ip(&state.config, &headers, peer);
+    enforce_twofa_challenge_rate_limit(&state, &client_ip).await?;
     let claims = state
         .challenges
         .consume(
@@ -597,6 +633,7 @@ pub async fn verify(
     crate::extract::ApiJson(request): crate::extract::ApiJson<VerifyRequest>,
 ) -> Result<Response, ApiError> {
     let client_ip = client_ip(&state.config, &headers, peer);
+    enforce_twofa_challenge_rate_limit(&state, &client_ip).await?;
     let claims = state
         .challenges
         .consume(

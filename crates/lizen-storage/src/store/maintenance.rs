@@ -87,6 +87,7 @@ impl SeaOrmStore {
     ///
     /// Rows whose ciphertext already carries the active `key_id` are skipped,
     /// making the operation idempotent and safe to re-run.
+    #[allow(clippy::too_many_lines)]
     pub async fn reencrypt_all_vault_fields(&self) -> DomainResult<ReencryptReport> {
         let active_key_id = self
             .key_ring()
@@ -135,6 +136,8 @@ impl SeaOrmStore {
             if new_sign.is_none() && new_kex.is_none() {
                 continue;
             }
+            let update_sign = new_sign.is_some();
+            let update_kex = new_kex.is_some();
             let mut update = Applications::update_many();
             if let Some(value) = new_sign {
                 update = update.col_expr(ApplicationColumn::SignPrivKeyEnc, Expr::value(value));
@@ -142,11 +145,21 @@ impl SeaOrmStore {
             if let Some(value) = new_kex {
                 update = update.col_expr(ApplicationColumn::KexPrivKeyEnc, Expr::value(value));
             }
-            update
-                .filter(ApplicationColumn::Id.eq(row.id.clone()))
-                .exec(&txn)
-                .await
-                .map_err(storage_err)?;
+            update = update.filter(ApplicationColumn::Id.eq(row.id.clone()));
+            if update_sign {
+                update = update
+                    .filter(ApplicationColumn::SignPrivKeyEnc.eq(row.sign_priv_key_enc.clone()));
+            }
+            if update_kex {
+                update = update
+                    .filter(ApplicationColumn::KexPrivKeyEnc.eq(row.kex_priv_key_enc.clone()));
+            }
+            let updated = update.exec(&txn).await.map_err(storage_err)?;
+            if updated.rows_affected != 1 {
+                return Err(DomainError::ConcurrentModification {
+                    entity: "application",
+                });
+            }
             applications_reencrypted = applications_reencrypted.saturating_add(1);
         }
 
@@ -168,12 +181,18 @@ impl SeaOrmStore {
             }
             let replacement = vault_reencrypt(self.key_ring(), &totp_context(&row.id), encrypted)
                 .map_err(DomainError::Crypto)?;
-            AdminUsers::update_many()
+            let updated = AdminUsers::update_many()
                 .col_expr(AdminColumn::TotpSecretEnc, Expr::value(Some(replacement)))
                 .filter(AdminColumn::Id.eq(row.id.clone()))
+                .filter(AdminColumn::TotpSecretEnc.eq(encrypted.to_owned()))
                 .exec(&txn)
                 .await
                 .map_err(storage_err)?;
+            if updated.rows_affected != 1 {
+                return Err(DomainError::ConcurrentModification {
+                    entity: "admin_user",
+                });
+            }
             admin_users_reencrypted = admin_users_reencrypted.saturating_add(1);
         }
 
