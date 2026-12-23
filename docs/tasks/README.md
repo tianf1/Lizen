@@ -48,6 +48,6 @@
 | [T04](./T04-lizen-domain.md) | `lizen-domain` 核心业务服务（激活/登录/换绑/心跳/强制2FA/Wire网关） | `main` (`3d28f75`) | ✅ 已验收合并 | — |
 | [T05](./T05-lizen-server.md) | `lizen-server` CLI + Wire v1 `/v1/rpc` `/v1/ws` + 强制 2FA Admin REST API + `rust-embed` | `main` (`093f0a3`) | ✅ 已验收合并 | **→ 已触发 T06 UI 接入** |
 | [T06](./T06-web-wire.md) | `web/` 接入真实 Admin API（严格沿用 `satnaing/shadcn-admin`，自动双语） | `main` (`0eba1aa`) | ✅ 已验收合并 | 单二进制 `embed-ui` 实机全链路验收通过 |
-| [T07](./T07-lizen-sdk-core.md) | `lizen-sdk-core` 零-tokio C ABI + 跨平台 HWID + TLS SPKI Pinning + C 头文件 | `feat/t07-sdk-core` | 🟡 已就绪待执行 | — |
-| `T08` | C/C++、C#、Python、易语言薄封装 SDK + 端到端联调 | `feat/t08-sdks` | ⬜ 待规划 | — |
+| [T07](./T07-lizen-sdk-core.md) | `lizen-sdk-core` 零-tokio C ABI + 跨平台 HWID + TLS SPKI Pinning + C 头文件 | `main` (`8bd4f34`) | ✅ 已验收合并 | — |
+| [T08](./T08-language-sdks.md) | C/C++17、C#/.NET、Python 3.9+、易语言薄封装 SDK + 跨语言真实联调 | `feat/t08-sdks` | 🟡 已就绪待执行 | — |
 | `T09` | Docker / 宝塔脚本 + 三库 CI 矩阵 + `rust-embed` 单文件打包 | `feat/t09-release` | ⬜ 待规划 | — |
