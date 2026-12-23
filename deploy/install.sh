@@ -137,7 +137,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     log "plan.master_key=generated with 'lizen keygen' on first install into lizen.env"
     log "plan.init_password=read from LIZEN_INIT_PASSWORD environment variable or hidden prompt; never argv"
     log "plan.admin_email=$ADMIN_EMAIL"
-    log "plan.steps=create user -> install binary -> write env -> lizen init (first run) -> lizen doctor -> enable lizen.service"
+    log "plan.permissions_handoff=chown -R lizen:lizen $DATA_DIR; chmod 0750 $DATA_DIR (after init/doctor, before service start)"
+    log "plan.unit_rendering=EnvironmentFile=$CONFIG_DIR/lizen.env WorkingDirectory=$DATA_DIR ExecStart=$INSTALL_DIR/lizen serve"
+    log "plan.steps=create user -> install binary -> write env -> lizen init (first run) -> lizen doctor -> hand data ownership to lizen -> render/install unit -> enable lizen.service"
     log "plan.reverse_proxy=Baota/Nginx HTTPS template: $NGINX_SOURCE (set LIZEN_TRUST_PROXY=true and LIZEN_COOKIE_SECURE=true)"
     exit 0
 fi
@@ -260,8 +262,35 @@ if ! LIZEN_MASTER_KEY="$MASTER_KEY_VALUE" \
 fi
 unset MASTER_KEY_VALUE DATABASE_URL_VALUE DOCTOR_PROBE
 
-log "installing systemd unit /etc/systemd/system/lizen.service"
-install -m 0644 -o root -g root "$SERVICE_SOURCE" /etc/systemd/system/lizen.service
+# `init` and `doctor` run as root under `umask 077`, so SQLite files such as
+# lizen.db / -wal / -shm may have been created as root:root 0600. Hand the
+# whole data directory back to the unprivileged service account before the
+# unit is ever started, otherwise `User=lizen` fails with "Permission denied".
+log "handing data directory ownership to lizen:lizen (mode 0750)"
+chown -R lizen:lizen "$DATA_DIR"
+chmod 0750 "$DATA_DIR"
+
+# Render the unit template so custom --install-dir / --data-dir / --config-dir
+# values are honored by EnvironmentFile, WorkingDirectory, ReadWritePaths and
+# ExecStart. Escape sed replacement metacharacters in the configured paths.
+escape_sed() {
+    printf '%s' "$1" | sed -e 's/[\\&|]/\\&/g'
+}
+UNIT_TARGET="/etc/systemd/system/lizen.service"
+UNIT_TMP="${UNIT_TARGET}.tmp.$$"
+ENV_PATH_REPLACEMENT="$(escape_sed "$CONFIG_DIR/lizen.env")"
+DATA_DIR_REPLACEMENT="$(escape_sed "$DATA_DIR")"
+INSTALL_BIN_REPLACEMENT="$(escape_sed "$INSTALL_DIR/lizen")"
+log "rendering systemd unit for EnvironmentFile=$CONFIG_DIR/lizen.env WorkingDirectory=$DATA_DIR ExecStart=$INSTALL_DIR/lizen serve"
+sed \
+    -e "s|/etc/lizen/lizen.env|$ENV_PATH_REPLACEMENT|g" \
+    -e "s|/var/lib/lizen|$DATA_DIR_REPLACEMENT|g" \
+    -e "s|/usr/local/bin/lizen|$INSTALL_BIN_REPLACEMENT|g" \
+    "$SERVICE_SOURCE" > "$UNIT_TMP"
+chmod 0644 "$UNIT_TMP"
+chown root:root "$UNIT_TMP"
+mv -f "$UNIT_TMP" "$UNIT_TARGET"
+log "installed rendered systemd unit $UNIT_TARGET"
 
 if [[ -d /run/systemd/system ]]; then
     systemctl daemon-reload

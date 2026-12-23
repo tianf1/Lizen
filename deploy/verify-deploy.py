@@ -420,6 +420,18 @@ check_contains(
         "lizen doctor",
         "systemctl",
         "nginx-baota.conf",
+        'chown -R lizen:lizen "$DATA_DIR"',
+        'chmod 0750 "$DATA_DIR"',
+        "UNIT_TARGET=\"/etc/systemd/system/lizen.service\"",
+        "UNIT_TMP=\"${UNIT_TARGET}.tmp.$$\"",
+        "ENV_PATH_REPLACEMENT=\"$(escape_sed \"$CONFIG_DIR/lizen.env\")\"",
+        "DATA_DIR_REPLACEMENT=\"$(escape_sed \"$DATA_DIR\")\"",
+        "INSTALL_BIN_REPLACEMENT=\"$(escape_sed \"$INSTALL_DIR/lizen\")\"",
+        '-e "s|/etc/lizen/lizen.env|$ENV_PATH_REPLACEMENT|g"',
+        '-e "s|/var/lib/lizen|$DATA_DIR_REPLACEMENT|g"',
+        '-e "s|/usr/local/bin/lizen|$INSTALL_BIN_REPLACEMENT|g"',
+        '"$SERVICE_SOURCE" > "$UNIT_TMP"',
+        'mv -f "$UNIT_TMP" "$UNIT_TARGET"',
     ],
     "install.sh",
 )
@@ -436,6 +448,38 @@ if "DRY_RUN" in install and "exit 0" in install:
     ok("install.sh: dry-run exits before host mutation")
 else:
     fail("install.sh: dry-run guard missing")
+ownership_markers = [
+    '"$BIN" init --email "$ADMIN_EMAIL"',
+    'log "running lizen doctor"',
+    'chown -R lizen:lizen "$DATA_DIR"',
+    'chmod 0750 "$DATA_DIR"',
+    'mv -f "$UNIT_TMP" "$UNIT_TARGET"',
+    "systemctl daemon-reload",
+]
+ownership_positions = [install.find(marker) for marker in ownership_markers]
+if any(position < 0 for position in ownership_positions):
+    fail("install.sh: could not locate all init/doctor -> chown -> chmod -> unit -> start markers")
+elif ownership_positions != sorted(ownership_positions):
+    fail(
+        "install.sh: data ownership handoff must run after init/doctor and before unit install/service start"
+    )
+else:
+    ok(
+        "install.sh: chown -R lizen:lizen + chmod 0750 run after init/doctor and before service start"
+    )
+direct_unit_copy = (
+    'install -m 0644 -o root -g root "$SERVICE_SOURCE" /etc/systemd/system/lizen.service'
+)
+if direct_unit_copy in install:
+    fail("install.sh: must render the unit template instead of copying hard-coded paths")
+else:
+    ok("install.sh: systemd unit paths are rendered from --install-dir/--data-dir/--config-dir")
+if "escape_sed()" in install and install.find("escape_sed()") < install.find(
+    '-e "s|/etc/lizen/lizen.env|$ENV_PATH_REPLACEMENT|g"'
+):
+    ok("install.sh: unit template renderer escapes sed replacement metacharacters")
+else:
+    fail("install.sh: unit template renderer missing sed escaping helper")
 
 packager = read("deploy/package-release.sh")
 check_contains(
@@ -465,6 +509,9 @@ check_contains(
         '<div id="root">',
         "mktemp -d",
         "exit 0",
+        "msys*|cygwin*",
+        'SELFCHECK_DB_DIR="$(cygpath -m "$SELFCHECK_DIR")"',
+        'DB_URL="sqlite://$SELFCHECK_DB_DIR/lizen.db?mode=rwc"',
     ],
     "package-release.sh",
 )
@@ -493,12 +540,34 @@ dry_run = run_command(
     ],
 )
 if dry_run.returncode == 0:
-    markers = ["DRY RUN", "admin@example.com", "LIZEN_INIT_PASSWORD", "0750", "0600"]
+    markers = [
+        "DRY RUN",
+        "admin@example.com",
+        "LIZEN_INIT_PASSWORD",
+        "0750",
+        "0600",
+        "plan.permissions_handoff=chown -R lizen:lizen",
+        "plan.unit_rendering=EnvironmentFile=",
+    ]
     missing = [marker for marker in markers if marker not in dry_run.stdout]
     if missing:
         fail("install.sh --dry-run output missing: {}".format(", ".join(missing)))
     else:
         ok("install.sh --dry-run output contains the planned safe steps")
+
+deploy_readme = read("deploy/README.md")
+check_contains(
+    "deploy/README.md",
+    deploy_readme,
+    [
+        "sudo --preserve-env=LIZEN_INIT_PASSWORD bash deploy/install.sh --binary ./lizen --email admin@example.com",
+    ],
+    "deploy README non-interactive install",
+)
+if "sudo -E env LIZEN_INIT_PASSWORD" in deploy_readme:
+    fail("deploy/README.md: do not expose LIZEN_INIT_PASSWORD via env process argv")
+else:
+    ok("deploy/README.md: preserves password only through sudo --preserve-env")
 
 # ---------------------------------------------------------------------------
 # 6. Secret / weak-default scan across deployment surfaces
@@ -584,6 +653,22 @@ check_contains(
         "docs/client-hardening.md",
     ],
     "Chinese README",
+)
+check_contains(
+    "README.md",
+    readme_en,
+    [
+        "| EPL (易语言) | Windows 32-bit x86 DLL (i686-pc-windows-msvc), cdecl | [sdks/epl/README.md](./sdks/epl/README.md) |",
+    ],
+    "English README EPL platform row",
+)
+check_contains(
+    "README.zh-CN.md",
+    readme_zh,
+    [
+        "| 易语言（EPL） | Windows 32 位 x86 DLL（i686-pc-windows-msvc），cdecl | [sdks/epl/README.md](./sdks/epl/README.md) |",
+    ],
+    "Chinese README EPL platform row",
 )
 for rel, text in (("README.md", readme_en), ("README.zh-CN.md", readme_zh)):
     if hardcoded_key.search(text) or hardcoded_password.search(text):

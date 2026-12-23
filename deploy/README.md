@@ -105,8 +105,7 @@ sudo bash deploy/install.sh --binary ./lizen --email admin@example.com
 
 ```bash
 read -r -s LIZEN_INIT_PASSWORD && export LIZEN_INIT_PASSWORD
-sudo -E env LIZEN_INIT_PASSWORD="$LIZEN_INIT_PASSWORD" \
-  bash deploy/install.sh --binary ./lizen --email admin@example.com
+sudo --preserve-env=LIZEN_INIT_PASSWORD bash deploy/install.sh --binary ./lizen --email admin@example.com
 unset LIZEN_INIT_PASSWORD
 ```
 

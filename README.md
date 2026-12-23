@@ -115,7 +115,7 @@ One Rust core (`crates/lizen-sdk-core`) exposes the C ABI declared in [`lizen_co
 | C11 / C++17 | C11 compiler / C++17 compiler, CMake ≥ 3.16 | [sdks/cpp/README.md](./sdks/cpp/README.md) |
 | C# / .NET | .NET 8 SDK (NativeAOT-friendly, zero NuGet dependencies) | [sdks/csharp/README.md](./sdks/csharp/README.md) |
 | Python | Python 3.9+, standard library `ctypes` only | [sdks/python/README.md](./sdks/python/README.md) |
-| EPL (易语言) | 32-bit / 64-bit DLL, cdecl declarations | [sdks/epl/README.md](./sdks/epl/README.md) |
+| EPL (易语言) | Windows 32-bit x86 DLL (i686-pc-windows-msvc), cdecl | [sdks/epl/README.md](./sdks/epl/README.md) |
 
 - SDK overview and ABI contract: [sdks/README.md](./sdks/README.md)
 - Parity & cross-language verification: `python3 sdks/verify_abi_parity.py`, `python3 sdks/run_e2e.py`

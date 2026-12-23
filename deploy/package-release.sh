@@ -267,7 +267,20 @@ PY
 )"
 [[ -n "$PORT" ]] || die "failed to pick a free TCP port"
 
-DB_URL="sqlite://$SELFCHECK_DIR/lizen.db?mode=rwc"
+# Native Windows builds run under Git Bash/MSYS2, where SELFCHECK_DIR is an
+# MSYS virtual path such as /tmp/... that the native lizen.exe cannot open.
+# Convert it to a Windows drive path (forward slashes) before building the
+# SQLite URL; POSIX hosts keep the real path unchanged.
+case "${OSTYPE:-}" in
+    msys*|cygwin*)
+        command -v cygpath >/dev/null 2>&1 || die "cygpath is required under MSYS2/Cygwin"
+        SELFCHECK_DB_DIR="$(cygpath -m "$SELFCHECK_DIR")"
+        ;;
+    *)
+        SELFCHECK_DB_DIR="$SELFCHECK_DIR"
+        ;;
+esac
+DB_URL="sqlite://$SELFCHECK_DB_DIR/lizen.db?mode=rwc"
 MASTER_KEY="$("$PKG_BIN" keygen)"
 case "$MASTER_KEY" in
     *:*) ;;

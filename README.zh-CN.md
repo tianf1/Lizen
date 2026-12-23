@@ -115,7 +115,7 @@ sudo bash deploy/install.sh --binary ./lizen --email admin@example.com
 | C11 / C++17 | C11 / C++17 编译器、CMake ≥ 3.16 | [sdks/cpp/README.md](./sdks/cpp/README.md) |
 | C# / .NET | .NET 8 SDK（兼容 NativeAOT，零第三方 NuGet 依赖） | [sdks/csharp/README.md](./sdks/csharp/README.md) |
 | Python | Python 3.9+，仅标准库 `ctypes` | [sdks/python/README.md](./sdks/python/README.md) |
-| 易语言（EPL） | 32 位 / 64 位 DLL，cdecl 声明 | [sdks/epl/README.md](./sdks/epl/README.md) |
+| 易语言（EPL） | Windows 32 位 x86 DLL（i686-pc-windows-msvc），cdecl | [sdks/epl/README.md](./sdks/epl/README.md) |
 
 - SDK 总览与 ABI 契约：[sdks/README.md](./sdks/README.md)
 - 跨语言一致性校验与真实联调：`python3 sdks/verify_abi_parity.py`、`python3 sdks/run_e2e.py`

@@ -24,11 +24,11 @@
 | `deploy/docker-compose.yml` | 新增 | SQLite 默认编排；`LIZEN_MASTER_KEY` 缺失快速失败；`read_only`、`tmpfs`、`cap_drop: ALL`、`no-new-privileges`、仅绑定 `127.0.0.1` |
 | `deploy/docker-compose.postgres.yml` | 新增 | PostgreSQL 16 overlay，`pg_isready` 健康检查 + `service_healthy` 依赖 + 覆盖 `LIZEN_DATABASE_URL`，密码强制来自环境 |
 | `deploy/docker-compose.mysql.yml` | 新增 | MySQL 8.4 overlay，`mysqladmin ping` 健康检查 + `service_healthy` 依赖 + 覆盖 `LIZEN_DATABASE_URL`，密码强制来自环境 |
-| `deploy/install.sh` | 新增 | `--binary/--install-dir/--data-dir/--config-dir/--email/--dry-run`；`umask 077`、目录 `0750`、`lizen.env` `0600`；密码仅走 `LIZEN_INIT_PASSWORD` 或 `read -rs`；创建 `lizen` nologin 系统账号、`lizen init`、`lizen doctor`、安装并启用 systemd unit、输出宝塔提示 |
+| `deploy/install.sh` | 新增 | `--binary/--install-dir/--data-dir/--config-dir/--email/--dry-run`；`umask 077`、目录 `0750`、`lizen.env` `0600`；密码仅走 `LIZEN_INIT_PASSWORD` 或 `read -rs`；创建 `lizen` nologin 系统账号、`lizen init`、`lizen doctor`、`chown -R lizen:lizen` + `chmod 0750` 数据目录权限交接、按自定义路径渲染 systemd unit、安装并启用服务、输出宝塔提示 |
 | `deploy/lizen.service` | 新增 | 最小权限 systemd unit（`User=lizen`、`ProtectSystem=strict`、`ProtectHome=true`、`PrivateTmp=true`、`NoNewPrivileges=true`、`ReadWritePaths=/var/lib/lizen` 等） |
 | `deploy/nginx-baota.conf` | 新增 | 宝塔/Nginx HTTPS 反代模板；`/`、`/api/`、`/v1/rpc` 与 `/v1/ws` WebSocket 升级；`client_max_body_size 1m`、`/api/` `no-store`、`/assets/` 长缓存；注释提示开启 `LIZEN_TRUST_PROXY=true` / `LIZEN_COOKIE_SECURE=true` |
-| `deploy/package-release.sh` | 新增 | 构建前端与 `--release --features embed-ui` 单二进制 + SDK 核心库；生成服务器/SDK 两个 tar.gz 与 `SHA256SUMS.txt`；解压自检 `init`/`doctor`（断言 `[OK] frontend: embedded`）、随机端口 `serve`、`/healthz` 与 `/` 断言、体积与 RSS 实测、优雅停服并清理临时目录 |
-| `deploy/verify-deploy.py` | 新增 | Python 3.9+ 标准库零依赖静态与 smoke 校验（Dockerfile、.dockerignore、Compose、CI/Release、systemd、Nginx、脚本、dry-run、密钥/弱口令扫描、双语 README 诚实性），36 项全部通过 |
+| `deploy/package-release.sh` | 新增 | 构建前端与 `--release --features embed-ui` 单二进制 + SDK 核心库；生成服务器/SDK 两个 tar.gz 与 `SHA256SUMS.txt`；解压自检 `init`/`doctor`（断言 `[OK] frontend: embedded`）、随机端口 `serve`、`/healthz` 与 `/` 断言、体积与 RSS 实测、优雅停服并清理临时目录；MSYS2/Cygwin 下用 `cygpath -m` 转换自检 SQLite 路径以支持 Windows 自检 |
+| `deploy/verify-deploy.py` | 新增 | Python 3.9+ 标准库零依赖静态与 smoke 校验（Dockerfile、.dockerignore、Compose、CI/Release、systemd、Nginx、脚本、dry-run、密钥/弱口令扫描、双语 README 诚实性、数据目录权限交接与 unit 路径渲染断言），43 项全部通过 |
 | `docs/tasks/T09-report.md` | 新增 | 本报告与完整验收输出 |
 
 未修改任何 Forbidden Paths。
@@ -51,7 +51,7 @@
 
 ### 2.3 裸机 / 宝塔安全红线
 
-- `install.sh` 在任何真实修改前拦截 `--dry-run`，非 root 可直接预览计划。
+- `install.sh` 在任何真实修改前拦截 `--dry-run`，非 root 可直接预览计划；`init`/`doctor` 完成后、启动服务前执行 `chown -R lizen:lizen "$DATA_DIR"` 与 `chmod 0750 "$DATA_DIR"`，并把 systemd unit 模板中的三处默认路径渲染为 `$CONFIG_DIR/lizen.env`、`$DATA_DIR`、`$INSTALL_DIR/lizen`。
 - 真实安装强制 `umask 077`、配置目录 `0750`、`lizen.env` `0600`；`lizen` 为 nologin 系统账号；主密钥用 `lizen keygen` 生成后写入 `lizen.env`；初始管理员密码仅通过环境变量或 `read -r -s` 隐藏输入传入 `lizen` 进程环境，**不出现在任何 argv 参数、日志或持久化文件**。
 - 通过 `lizen doctor` 输出中的 `[OK] admin_initialized:` 判断是否已初始化，避免重复 `init`；安装后再次执行 `lizen doctor` 作为硬性体检。
 - `lizen.service` 使用 `ProtectSystem=strict` + `ReadWritePaths=/var/lib/lizen`、`ProtectHome=true`、`PrivateTmp=true`、空 `CapabilityBoundingSet`、`RestrictAddressFamilies`、`UMask=0077` 等最小权限配置。
@@ -425,3 +425,307 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 - `/tmp/lizen-t09-release-test` 已在实测后删除；`/tmp/lizen-release-stage.*` 无残留；打包脚本 `SERVER_PID` 已优雅停止并 `wait`。
 - 仓库内无新增 `__pycache__` / `.pyc` / C# `bin`/`obj` 跟踪文件；`web/dist` 与 `target` 为既有 `.gitignore` 忽略构建目录，未进入 Git 暂存区。
 - 验证日志由 `python3 deploy/verify-deploy.py`、打包脚本、ABI 校验脚本与 `cargo test` 实测生成，无人工改写测试结果。
+
+---
+
+## 6. 总架构师独立审计修复（第 1 轮）
+
+### 6.1 修复项
+
+| 级别 | 位置 | 修复内容 |
+|---|---|---|
+| P1 | `deploy/install.sh` | 在 `lizen init` / `lizen doctor` 完成后、安装并启动 `lizen.service` 前，显式执行 `chown -R lizen:lizen "$DATA_DIR"` 与 `chmod 0750 "$DATA_DIR"`，解决 root + `umask 077` 创建的 `lizen.db`（`root:root 0600`）导致 `User=lizen` 启动时 `Permission denied` 崩溃循环；dry-run 计划输出同步展示该权限交接步骤 |
+| P1 | `deploy/install.sh` | 写入 `/etc/systemd/system/lizen.service` 前读取 `deploy/lizen.service` 模板并做可转义 sed 渲染：`/etc/lizen/lizen.env` → `$CONFIG_DIR/lizen.env`、`/var/lib/lizen` → `$DATA_DIR`、`/usr/local/bin/lizen` → `$INSTALL_DIR/lizen`；临时文件 `chmod 0644` + `chown root:root` 后 `mv` 原子替换。已用包含 `&`、`|` 的自定义目录模拟验证渲染结果且无默认路径残留 |
+| P1 | `deploy/verify-deploy.py` | 新增静态断言：`chown -R lizen:lizen "$DATA_DIR"` 与 `chmod 0750 "$DATA_DIR"` 必须位于 `lizen init` / `lizen doctor` 之后、unit 安装（`mv "$UNIT_TMP" "$UNIT_TARGET"`）与 `systemctl daemon-reload` 之前；断言三处 unit 路径替换语句、`escape_sed()` 转义 helper 存在且禁止直接复制原始模板；dry-run 输出新增权限交接与 unit 渲染计划检查。检查项由 36 项增至 43 项 |
+| P2 | `deploy/package-release.sh` | 在 `msys*\|cygwin*` 环境下先执行 `SELFCHECK_DB_DIR="$(cygpath -m "$SELFCHECK_DIR")"`，再用 `DB_URL="sqlite://$SELFCHECK_DB_DIR/lizen.db?mode=rwc"`，防止 Windows `release.yml` 的 `x86_64-pc-windows-msvc` 自检因 MSYS2 `/tmp` 虚拟路径失败；POSIX 平台保持原路径 |
+| P3 | `deploy/README.md` | 非交互安装示例改为 `sudo --preserve-env=LIZEN_INIT_PASSWORD bash deploy/install.sh --binary ./lizen --email admin@example.com`，不再通过 `env` 进程 argv 暴露密码 |
+| P3 | `README.md` / `README.zh-CN.md` | 易语言 SDK 平台行修正为 `Windows 32-bit x86 DLL (i686-pc-windows-msvc), cdecl` / `Windows 32 位 x86 DLL（i686-pc-windows-msvc），cdecl`，与 `sdks/epl/README.md` 保持一致；`verify-deploy.py` 同步断言这两行及 deploy README 的 `--preserve-env` 写法 |
+
+本轮修改文件（均在 Allowed Paths 内）：`deploy/install.sh`、`deploy/package-release.sh`、`deploy/verify-deploy.py`、`deploy/README.md`、`README.md`、`README.zh-CN.md`、`docs/tasks/T09-report.md`。未修改 `web/**`、`crates/**`、`sdks/**`、`Cargo.toml`、`Cargo.lock`。
+
+### 6.2 修复后验收命令完整输出
+
+#### 6.2.1 `python3 deploy/verify-deploy.py`（exit 0，43 passed, 0 failed）
+
+```text
+[PASS] Dockerfile: required markers present
+[PASS] Dockerfile: three stages in order (web-builder, rust-builder, runtime)
+[PASS] Dockerfile: no root USER
+[PASS] Dockerfile no hardcoded master key: pattern check passed
+[PASS] .dockerignore: required markers present
+[PASS] Compose base: required markers present
+[PASS] Compose base no hardcoded master key: pattern check passed
+[PASS] Compose PostgreSQL overlay: required markers present
+[PASS] PostgreSQL overlay has no default password: pattern check passed
+[PASS] Compose MySQL overlay: required markers present
+[PASS] MySQL overlay has no default password: pattern check passed
+[PASS] .env.example: required markers present
+[PASS] .env.example: LIZEN_MASTER_KEY left blank
+[PASS] .env.example: no default administrator password
+[PASS] CI workflow: required markers present
+[PASS] ci.yml indentation uses spaces
+[PASS] Release workflow: required markers present
+[PASS] release.yml indentation uses spaces
+[PASS] systemd unit: required markers present
+[PASS] Nginx Baota template: required markers present
+[PASS] install.sh: required markers present
+[PASS] install.sh: password only via environment or hidden prompt
+[PASS] install.sh: init invocation has no password flag
+[PASS] install.sh: dry-run exits before host mutation
+[PASS] install.sh: chown -R lizen:lizen + chmod 0750 run after init/doctor and before service start
+[PASS] install.sh: systemd unit paths are rendered from --install-dir/--data-dir/--config-dir
+[PASS] install.sh: unit template renderer escapes sed replacement metacharacters
+[PASS] package-release.sh: required markers present
+[PASS] package-release.sh: never deletes a hard-coded absolute path
+[PASS] package-release.sh: init uses LIZEN_INIT_PASSWORD env only
+[PASS] bash -n deploy/install.sh: exit 0
+[PASS] bash -n deploy/package-release.sh: exit 0
+[PASS] install.sh --dry-run: exit 0
+[PASS] install.sh --dry-run output contains the planned safe steps
+[PASS] deploy README non-interactive install: required markers present
+[PASS] deploy/README.md: preserves password only through sudo --preserve-env
+[PASS] secret scan: no hardcoded master key, admin password or weak defaults
+[PASS] English README: required markers present
+[PASS] Chinese README: required markers present
+[PASS] English README EPL platform row: required markers present
+[PASS] Chinese README EPL platform row: required markers present
+[PASS] README.md: no hardcoded key or password
+[PASS] README.zh-CN.md: no hardcoded key or password
+
+verify-deploy: 43 passed, 0 failed
+ALL DEPLOYMENT CHECKS PASSED
+```
+
+#### 6.2.2 `bash deploy/package-release.sh --skip-web-install --out-dir /tmp/lizen-t09-release-test && rm -rf /tmp/lizen-t09-release-test`（exit 0）
+
+```text
+[lizen-release] building web dashboard (version 0.1.0, target aarch64-apple-darwin)
+
+> shadcn-admin@2.2.1 build
+> tsc -b && vite build
+
+(!) Your Vite config uses features that are unsupported by `configLoader: 'native'`, which is planned to become the default in a future major version of Vite:
+  - `__dirname` (vite.config.ts:21:25). Use `import.meta.dirname` instead
+Set `VITE_CONFIG_NATIVE_IGNORE_WARNING=true` to suppress this warning.
+vite v8.4.5 building client environment for production...
+transforming...
+✓ 2791 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                            1.46 kB │ gzip:   0.56 kB
+dist/assets/index-mNADh4ZZ.css            96.97 kB │ gzip:  15.65 kB
+dist/assets/404-CeTUQopc.js                0.07 kB │ gzip:   0.08 kB
+dist/assets/500-CofxCEyg.js                0.07 kB │ gzip:   0.08 kB
+dist/assets/plus-D8JOWnr1.js               0.18 kB │ gzip:   0.16 kB
+dist/assets/copy-DkiV17B5.js               0.26 kB │ gzip:   0.22 kB
+dist/assets/refresh-cw-B4aX-J5P.js         0.34 kB │ gzip:   0.24 kB
+dist/assets/logo-Ctv2FGnu.js               0.49 kB │ gzip:   0.34 kB
+dist/assets/content-section-CiboE6kd.js    0.59 kB │ gzip:   0.33 kB
+dist/assets/dist-DjmSolVb.js               0.63 kB │ gzip:   0.44 kB
+dist/assets/textarea-B7W7BSfN.js           0.63 kB │ gzip:   0.39 kB
+dist/assets/503-JtRM6yBa.js                0.67 kB │ gzip:   0.39 kB
+dist/assets/label-9rsvkSYd.js              0.73 kB │ gzip:   0.46 kB
+dist/assets/403-BLpqhfJb.js                0.76 kB │ gzip:   0.44 kB
+dist/assets/401-Cc1pRW3D.js                0.78 kB │ gzip:   0.45 kB
+dist/assets/input-B5bsT_se.js              0.82 kB │ gzip:   0.45 kB
+dist/assets/auth-layout-neeFBS1W.js        0.85 kB │ gzip:   0.46 kB
+dist/assets/separator-CgDYMJL_.js          0.88 kB │ gzip:   0.48 kB
+dist/assets/settings-CrFEm7xB.js           0.99 kB │ gzip:   0.50 kB
+dist/assets/card-Dnr7bHXp.js               1.05 kB │ gzip:   0.42 kB
+dist/assets/table-DelikFkD.js              1.14 kB │ gzip:   0.46 kB
+dist/assets/badge-C72qs0t0.js              1.15 kB │ gzip:   0.55 kB
+dist/assets/theme-switch-EbZsfZXz.js       1.62 kB │ gzip:   0.78 kB
+dist/assets/useMutation-C7M5wRh6.js        2.29 kB │ gzip:   0.95 kB
+dist/assets/route-GtKwzqQy.js              2.80 kB │ gzip:   1.26 kB
+dist/assets/audit-BHQ4Z3YK.js              3.19 kB │ gzip:   1.21 kB
+dist/assets/main-BTFcze2S.js               3.29 kB │ gzip:   1.54 kB
+dist/assets/sign-in-DjeRLJpz.js            3.88 kB │ gzip:   1.78 kB
+dist/assets/sessions-OFbWoCeb.js           3.92 kB │ gzip:   1.52 kB
+dist/assets/_authenticated-C8gDKFyj.js     4.62 kB │ gzip:   1.20 kB
+dist/assets/checkbox-DsBEinU8.js           5.02 kB │ gzip:   2.11 kB
+dist/assets/blacklist-DrOOSsL8.js          6.03 kB │ gzip:   2.09 kB
+dist/assets/status-badge-EtMbwTJV.js       8.46 kB │ gzip:   3.22 kB
+dist/assets/route-6EKbEgee.js              9.61 kB │ gzip:   3.30 kB
+dist/assets/keys-D0DqMdwP.js               9.98 kB │ gzip:   3.12 kB
+dist/assets/users-CILJN4Ov.js             10.81 kB │ gzip:   3.44 kB
+dist/assets/appearance-NWgKZ8A1.js        11.09 kB │ gzip:   3.93 kB
+dist/assets/apps-C3JNBUwe.js              12.55 kB │ gzip:   3.34 kB
+dist/assets/select-CY9SkeM6.js            23.14 kB │ gzip:   7.90 kB
+dist/assets/dist-BlxP9C2z.js              24.08 kB │ gzip:   8.61 kB
+dist/assets/otp-CTtejKS5.js               38.24 kB │ gzip:  14.48 kB
+dist/assets/form-CBE0YKh1.js              46.27 kB │ gzip:  15.92 kB
+dist/assets/search-provider-DSimWzSR.js   70.48 kB │ gzip:  20.84 kB
+dist/assets/dropdown-menu-Dj0Wzgm6.js     72.48 kB │ gzip:  25.41 kB
+dist/assets/index-81XPs-ee.js            564.99 kB │ gzip: 178.71 kB
+
+[plugin builtin:vite-reporter]
+(!) Some chunks are larger than 500 kB after minification. Consider:
+- Using dynamic import() to code-split the application
+- Use build.rolldownOptions.output.codeSplitting to improve chunking: https://rolldown.rs/reference/OutputOptions.codeSplitting
+- Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+✓ built in 437ms
+[lizen-release] web/dist/index.html ready
+[lizen-release] building lizen-server --release --features embed-ui
+   Compiling lizen-server v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-server)
+    Finished `release` profile [optimized] target(s) in 44.27s
+[lizen-release] building lizen-sdk-core --release
+    Finished `release` profile [optimized] target(s) in 0.38s
+[lizen-release] packaging /tmp/lizen-t09-release-test/lizen-0.1.0-aarch64-apple-darwin.tar.gz
+[lizen-release] packaging /tmp/lizen-t09-release-test/lizen-sdk-0.1.0-aarch64-apple-darwin.tar.gz
+[lizen-release] generating SHA256SUMS.txt
+bbde35832e2cc9c8e00d1fba5934f985610f2a2a1da9507faef841eb1571b48a  lizen-0.1.0-aarch64-apple-darwin.tar.gz
+188b516a8e2207b061890caeb0605f677c19bc96c73c57d8b9a575713b41bf05  lizen-sdk-0.1.0-aarch64-apple-darwin.tar.gz
+[lizen-release] running packaged-binary self-check
+[lizen-release] self-check: lizen init (temporary database, password via environment only)
+initialized release-check@example.com
+[lizen-release] self-check: lizen doctor (assert embedded frontend)
+[OK] database: connected
+[OK] sqlite_wal: enabled
+[OK] migrations: all applied
+[OK] master_key: valid (k1)
+[OK] admin_initialized: 1 administrator(s)
+[OK] system_clock: unix_secs=1798047994
+[OK] frontend: embedded
+[lizen-release] self-check: starting packaged lizen serve on 127.0.0.1:53736
+[selfcheck] GET /healthz -> 200 {"protocol_version":1,"status":"ok","version":"0.1.0"}
+[selfcheck] GET / -> 200 (contains <div id="root">)
+[lizen-release] MEASURED binary=6.16 MB (6463632 bytes), idle RSS=10.41 MB (10656 KB)
+target=aarch64-apple-darwin
+version=0.1.0
+binary=lizen
+binary_bytes=6463632
+binary_mb=6.16
+idle_rss_kb=10656
+idle_rss_mb=10.41
+[lizen-release] self-check: stopping server gracefully
+[lizen-release] OK: packaged lizen-0.1.0-aarch64-apple-darwin.tar.gz and lizen-sdk-0.1.0-aarch64-apple-darwin.tar.gz in /tmp/lizen-t09-release-test
+[lizen-release] checksums: /tmp/lizen-t09-release-test/SHA256SUMS.txt
+```
+
+清理确认输出：
+
+```text
+PACKAGE_EXIT=0
+RM_EXIT=0
+TEMP_DIR_CLEANED
+NO_STAGE_DIRS
+```
+
+本轮实测：单二进制 **6.16 MB（6,463,632 字节）**；空载 RSS 本次读数 **10.41 MB（10,656 KB）**（macOS 页面回收导致多次读数在 8.94–74.34 MB 间波动，physical footprint 约 67.4 MB；README 已如实标注范围）。
+
+#### 6.2.3 `python3 sdks/verify_abi_parity.py`（exit 0）
+
+```text
+[OK] parsed lizen_core.h: 16 exported functions (with full signatures), 13 status codes
+[OK] C++ lizen.hpp: 16 functions + 13 status values
+[OK] Python _ffi.py/errors.py: exact 16 prototypes/restypes + 13 statuses + c_void_p release safety
+[OK] C# NativeMethods.cs/LizenStatus.cs: exact 16 DllImports + DLL name + Cdecl + ExactSpelling + per-param I1 + 13 statuses
+[OK] EPL LizenSDK.e.txt: exact 16 @cdecl DLL commands (params/types/参考) + 13 constants
+[OK] EPL example_main.e.txt: valid 如果/否则/如果结束 and logical .判断 conditions
+[OK] verifier mutation self-tests: 12 negative ABI drift mutations rejected
+ABI parity check PASSED: 16 functions x 4 languages, 13 status codes x 4 languages, exact Python/C#/EPL signatures, C# bool marshalling + EPL @cdecl + Python pointer release verified
+```
+
+#### 6.2.4 `cargo test --workspace --quiet`（exit 0，20 个 test target / 98 项测试全部通过）
+
+```text
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.78s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 20 tests
+....................
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 23 tests
+.......................
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+
+
+running 8 tests
+........
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.06s
+
+
+running 1 test
+.
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 9 tests
+.........
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.54s
+
+
+running 3 tests
+...
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+running 13 tests
+.............
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+
+
+running 11 tests
+...........
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.95s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
