@@ -1,4 +1,3 @@
-import { clearCookies } from '@/test-utils/cookies'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 async function importAuthStore() {
@@ -6,71 +5,71 @@ async function importAuthStore() {
   return useAuthStore
 }
 
-const sampleUser = {
-  accountNo: 'ACC-1',
-  email: 'user@example.com',
-  role: ['user'],
-  exp: 1_700_000_000,
+const sampleAdmin = {
+  id: '01950000-0000-7000-8000-000000000001',
+  workspace_id: '01950000-0000-7000-8000-000000000002',
+  email: 'admin@lizen.dev',
+  role: 'owner' as const,
+  status: 'active' as const,
+  has_totp: true,
+  has_passkey: false,
+  created_at_ms: 1735000000000,
+}
+
+const sampleWorkspace = {
+  id: '01950000-0000-7000-8000-000000000002',
+  name: 'Default',
+  slug: 'default',
+  plan_tier: 'self_hosted' as const,
+  quota_json: '{}',
+  status: 'active' as const,
+  created_at_ms: 1735000000000,
 }
 
 describe('useAuthStore', () => {
   beforeEach(() => {
-    clearCookies()
     vi.resetModules()
   })
 
-  it('starts with an empty access token when nothing is persisted', async () => {
+  it('starts unauthenticated with no pending 2FA challenge', async () => {
     const useAuthStore = await importAuthStore()
 
-    expect(useAuthStore.getState().auth.accessToken).toBe('')
-    expect(useAuthStore.getState().auth.user).toBeNull()
+    expect(useAuthStore.getState().auth.admin).toBeNull()
+    expect(useAuthStore.getState().auth.workspace).toBeNull()
+    expect(useAuthStore.getState().auth.pendingChallenge).toBeNull()
   })
 
-  it('persists access token so a new store instance reads it back', async () => {
+  it('stores admin session in memory and clears pending challenge', async () => {
     const useAuthStore = await importAuthStore()
-    useAuthStore.getState().auth.setAccessToken('session-token')
 
-    vi.resetModules()
-    const useAuthStoreAfterReload = await importAuthStore()
+    useAuthStore.getState().auth.setPendingChallenge({
+      status: 'requires_2fa_verification',
+      challengeToken: 'tok-123',
+      hasTotp: true,
+      hasPasskey: false,
+    })
+    useAuthStore.getState().auth.setSession({
+      admin: sampleAdmin,
+      workspace: sampleWorkspace,
+      serverMode: 'self_hosted',
+    })
 
-    expect(useAuthStoreAfterReload.getState().auth.accessToken).toBe(
-      'session-token'
-    )
+    expect(useAuthStore.getState().auth.admin).toEqual(sampleAdmin)
+    expect(useAuthStore.getState().auth.workspace).toEqual(sampleWorkspace)
+    expect(useAuthStore.getState().auth.pendingChallenge).toBeNull()
   })
 
-  it('clears persisted access token when resetAccessToken is used', async () => {
-    const useAuthStore = await importAuthStore()
-    useAuthStore.getState().auth.setAccessToken('to-clear')
-    useAuthStore.getState().auth.resetAccessToken()
-
-    vi.resetModules()
-    const useAuthStoreAfterReload = await importAuthStore()
-
-    expect(useAuthStoreAfterReload.getState().auth.accessToken).toBe('')
-  })
-
-  it('updates the signed-in user via setUser', async () => {
+  it('resets session and challenge cleanly', async () => {
     const useAuthStore = await importAuthStore()
 
-    useAuthStore.getState().auth.setUser({ ...sampleUser })
-
-    expect(useAuthStore.getState().auth.user).toEqual(sampleUser)
-  })
-
-  it('reset clears user and access token and drops persistence', async () => {
-    const useAuthStore = await importAuthStore()
-    useAuthStore.getState().auth.setAccessToken('will-be-cleared')
-    useAuthStore.getState().auth.setUser({ ...sampleUser })
-
+    useAuthStore.getState().auth.setSession({
+      admin: sampleAdmin,
+      workspace: sampleWorkspace,
+    })
     useAuthStore.getState().auth.reset()
 
-    expect(useAuthStore.getState().auth.user).toBeNull()
-    expect(useAuthStore.getState().auth.accessToken).toBe('')
-
-    vi.resetModules()
-    const useAuthStoreAfterReload = await importAuthStore()
-
-    expect(useAuthStoreAfterReload.getState().auth.user).toBeNull()
-    expect(useAuthStoreAfterReload.getState().auth.accessToken).toBe('')
+    expect(useAuthStore.getState().auth.admin).toBeNull()
+    expect(useAuthStore.getState().auth.workspace).toBeNull()
+    expect(useAuthStore.getState().auth.pendingChallenge).toBeNull()
   })
 })

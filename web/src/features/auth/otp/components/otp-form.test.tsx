@@ -1,17 +1,26 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { render, type RenderResult } from 'vitest-browser-react'
 import { type Locator, userEvent } from 'vitest/browser'
-import { showSubmittedData } from '@/lib/show-submitted-data'
+import { I18nProvider } from '@/context/i18n-provider'
+import { useAuthStore } from '@/stores/auth-store'
 import { OtpForm } from './otp-form'
 
 const navigate = vi.fn()
+const verify2faMock = vi.fn()
+
+vi.mock('@/lib/api', () => ({
+  authApi: {
+    verify2fa: (...args: unknown[]) => verify2faMock(...args),
+    enroll2fa: vi.fn(),
+  },
+  extractApiError: () => ({ message: 'failed' }),
+}))
 
 vi.mock('@tanstack/react-router', async (orig) => {
   const actual = await orig<typeof import('@tanstack/react-router')>()
   return { ...actual, useNavigate: () => navigate }
 })
-
-vi.mock('@/lib/show-submitted-data', () => ({ showSubmittedData: vi.fn() }))
 
 describe('OtpForm', () => {
   let screen: RenderResult
@@ -20,36 +29,51 @@ describe('OtpForm', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks()
+    window.localStorage.setItem('lizen-locale', 'en')
+    useAuthStore.getState().auth.setPendingChallenge({
+      status: 'requires_2fa_verification',
+      challengeToken: 'ch-verify-1',
+      hasTotp: true,
+      hasPasskey: false,
+      redirect: '/keys',
+    })
 
-    screen = await render(<OtpForm />)
-    otpInput = screen.getByLabelText(/^One-Time Password$/i)
+    const queryClient = new QueryClient()
+    screen = await render(
+      <QueryClientProvider client={queryClient}>
+        <I18nProvider>
+          <OtpForm />
+        </I18nProvider>
+      </QueryClientProvider>
+    )
+    otpInput = screen.getByLabelText(/^Two-Factor Auth$/i)
     verifyButton = screen.getByRole('button', { name: /^Verify$/i })
   })
 
-  afterEach(() => {
-    vi.useRealTimers()
-  })
+  it('disables Verify until 6 digits are entered and verifies 2FA', async () => {
+    verify2faMock.mockResolvedValueOnce({
+      admin: {
+        id: 'adm-1',
+        workspace_id: 'ws-1',
+        email: 'admin@lizen.dev',
+        role: 'owner',
+        status: 'active',
+        has_totp: true,
+        has_passkey: false,
+        created_at_ms: 1735000000000,
+      },
+    })
 
-  it('disables Verify until 6 digits are entered', async () => {
     await expect.element(verifyButton).toBeDisabled()
-
-    await userEvent.fill(otpInput, '12345')
-    await expect.element(verifyButton).toBeDisabled()
-
     await userEvent.fill(otpInput, '123456')
     await expect.element(verifyButton).toBeEnabled()
-  })
-
-  it('submits the OTP and navigates after timeout', async () => {
-    vi.useFakeTimers()
-
-    await userEvent.fill(otpInput, '123456')
     await userEvent.click(verifyButton)
 
-    expect(showSubmittedData).toHaveBeenCalledOnce()
-    expect(showSubmittedData).toHaveBeenCalledWith({ otp: '123456' })
-
-    await vi.advanceTimersByTimeAsync(1000)
-    expect(navigate).toHaveBeenCalledWith({ to: '/' })
+    await vi.waitFor(() =>
+      expect(verify2faMock).toHaveBeenCalledWith('ch-verify-1', '123456')
+    )
+    await vi.waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith({ to: '/keys', replace: true })
+    )
   })
 })
