@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -809,6 +809,36 @@ async fn test_sdk_c_abi_full_lifecycle_and_header_compile() {
         "header compile failed: {}",
         String::from_utf8_lossy(&header_compile.stderr)
     );
+    let c99_compile = Command::new("cc")
+        .args(["-fsyntax-only", "-std=c99", "-Wall", "-Wextra", "-Werror"])
+        .arg(&header_path)
+        .output()
+        .expect("run cc c99");
+    assert!(
+        c99_compile.status.success(),
+        "C99 header compile failed: {}",
+        String::from_utf8_lossy(&c99_compile.stderr)
+    );
+    if Command::new("c++").arg("--version").output().is_ok() {
+        let cxx_compile = Command::new("c++")
+            .args([
+                "-x",
+                "c++",
+                "-fsyntax-only",
+                "-std=c++11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ])
+            .arg(&header_path)
+            .output()
+            .expect("run c++11");
+        assert!(
+            cxx_compile.status.success(),
+            "C++11 header compile failed: {}",
+            String::from_utf8_lossy(&cxx_compile.stderr)
+        );
+    }
 
     let server = start_server("cabi").await;
     let http = http_client();
@@ -894,4 +924,104 @@ async fn test_sdk_c_abi_full_lifecycle_and_header_compile() {
 
     lizen_client_free(client);
     assert_eq!(lizen_ws_disconnect(ptr::null_mut()), -1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sdk_websocket_concurrent_connect_lifecycle() {
+    let server = start_server("ws-concurrent").await;
+    let http = http_client();
+    let token = login_and_enroll(&http, &server.base).await;
+    let app = create_app(
+        &http,
+        &server.base,
+        &token,
+        json!({
+            "name": "SDK WS Concurrent",
+            "slug": "sdk-ws-concurrent",
+            "auth_mode": "license_key",
+            "heartbeat_mode": "websocket",
+            "hwid_match_mode": "strict",
+        }),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("uuid");
+    let keys = mint_keys(
+        &http,
+        &server.base,
+        &token,
+        &app_id,
+        json!({
+            "prefix": "WC",
+            "quantity": 1,
+            "kind": "duration",
+            "grant_duration_sec": 3600,
+            "plan_code": "ws-concurrent",
+        }),
+    )
+    .await;
+    let license_key = keys["plaintext_keys"][0].as_str().expect("key").to_owned();
+
+    let client = Arc::new(
+        RustClient::new(&config_for(&app, &server.base, BTreeMap::new()))
+            .expect("client")
+            .with_hwid_factors(factors_with(app_uuid, "ws-concurrent")),
+    );
+    let activation = client
+        .activate_key(&license_key, false, false)
+        .expect("activate");
+    let session_id = activation["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let (tx, rx) = mpsc::sync_channel::<String>(16);
+    let barrier = Arc::new(Barrier::new(3));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let client = Arc::clone(&client);
+        let sender = tx.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            client.ws_connect(move |event| {
+                let _ = sender.try_send(event.to_owned());
+            })
+        }));
+    }
+    barrier.wait();
+    for handle in handles {
+        handle
+            .join()
+            .expect("ws_connect thread")
+            .expect("ws_connect result");
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "no callback expected before server push"
+    );
+
+    let response = admin_http(
+        &http,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/sessions/{session_id}/kick"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let event_text = rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("active connection callback missing");
+    let event: Value = serde_json::from_str(&event_text).expect("event JSON");
+    assert_eq!(event["command"], "kick");
+    assert_eq!(event["session_id"], session_id);
+    assert!(
+        rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "stale superseded WebSocket connection must not deliver duplicate callbacks"
+    );
+    assert!(!client.has_session());
+    client.ws_disconnect().expect("ws_disconnect");
+    drop(tx);
 }

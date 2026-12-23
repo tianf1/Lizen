@@ -7,7 +7,6 @@
 //! All raw-pointer access is isolated in this module, every unsafe block is
 //! documented, and every exported function catches unwinding panics.
 
-use std::any::Any;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
@@ -80,14 +79,15 @@ fn status_for(error: &SdkError) -> i32 {
         SdkError::Network(_) => LizenStatus::LIZEN_ERR_NETWORK as i32,
         SdkError::TlsPinMismatch => LizenStatus::LIZEN_ERR_TLS_PIN_MISMATCH as i32,
         SdkError::CryptoVerify(_) => LizenStatus::LIZEN_ERR_CRYPTO_VERIFY as i32,
-        SdkError::Server { .. } => LizenStatus::LIZEN_ERR_SERVER as i32,
+        // -99 is reserved for panics caught at the FFI boundary; ordinary
+        // server and internal failures use the stable generic error status.
+        SdkError::Server { .. } | SdkError::Internal(_) => LizenStatus::LIZEN_ERR_SERVER as i32,
         SdkError::SessionKicked(_) => LizenStatus::LIZEN_ERR_SESSION_KICKED as i32,
         SdkError::LeaseInvalid(_) => LizenStatus::LIZEN_ERR_LEASE_INVALID as i32,
         SdkError::LeaseExpired(_) => LizenStatus::LIZEN_ERR_LEASE_EXPIRED as i32,
         SdkError::HwidMismatch(_) => LizenStatus::LIZEN_ERR_HWID_MISMATCH as i32,
         SdkError::ClockRollback(_) => LizenStatus::LIZEN_ERR_CLOCK_ROLLBACK as i32,
         SdkError::NoSession => LizenStatus::LIZEN_ERR_NO_SESSION as i32,
-        SdkError::Internal(_) => LizenStatus::LIZEN_ERR_INTERNAL_PANIC as i32,
     }
 }
 
@@ -140,14 +140,21 @@ fn write_string_out(out: *mut *mut c_char, value: &str) {
     }
 }
 
+const MAX_FFI_STRING_BYTES: usize = 1024 * 1024;
+
 fn optional_string(ptr: *const c_char, argument: &str) -> Result<Option<String>, SdkError> {
     if ptr.is_null() {
         return Ok(None);
     }
     // SAFETY: Caller-supplied non-null C strings are NUL-terminated and valid
     // for the duration of the FFI call by the C ABI contract.
-    let text = unsafe { CStr::from_ptr(ptr) }
-        .to_str()
+    let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
+    if bytes.len() > MAX_FFI_STRING_BYTES {
+        return Err(SdkError::InvalidArgument(format!(
+            "{argument} exceeds {MAX_FFI_STRING_BYTES} bytes"
+        )));
+    }
+    let text = std::str::from_utf8(bytes)
         .map_err(|_| SdkError::InvalidArgument(format!("{argument} is not valid UTF-8")))?;
     Ok(Some(text.to_owned()))
 }
@@ -168,52 +175,116 @@ fn client_ref<'a>(client: *const LizenClient) -> Result<&'a LizenClient, SdkErro
     Ok(unsafe { &*client })
 }
 
-fn finish_json(
-    result: Result<Result<String, SdkError>, Box<dyn Any + Send>>,
-    out_json: *mut *mut c_char,
-    out_err_json: *mut *mut c_char,
-) -> i32 {
+fn panic_finalize_json(out_json: *mut *mut c_char, out_err_json: *mut *mut c_char) -> i32 {
     clear_out(out_json);
     clear_out(out_err_json);
-    match result {
-        Ok(Ok(value)) => {
-            write_string_out(out_json, &value);
-            LizenStatus::LIZEN_OK as i32
-        }
-        Ok(Err(error)) => {
-            write_string_out(out_err_json, &serialize_error(&error));
-            status_for(&error)
-        }
-        Err(_) => {
-            write_string_out(out_err_json, &panic_error_json());
-            LizenStatus::LIZEN_ERR_INTERNAL_PANIC as i32
-        }
+    if !out_err_json.is_null() {
+        write_string_out(out_err_json, &panic_error_json());
     }
+    LizenStatus::LIZEN_ERR_INTERNAL_PANIC as i32
 }
 
-fn finish_error_only(
-    result: Result<Result<(), SdkError>, Box<dyn Any + Send>>,
-    out_err_json: *mut *mut c_char,
-) -> i32 {
+fn panic_finalize_error(out_err_json: *mut *mut c_char) -> i32 {
     clear_out(out_err_json);
-    match result {
-        Ok(Ok(())) => LizenStatus::LIZEN_OK as i32,
-        Ok(Err(error)) => {
-            write_string_out(out_err_json, &serialize_error(&error));
-            status_for(&error)
+    if !out_err_json.is_null() {
+        write_string_out(out_err_json, &panic_error_json());
+    }
+    LizenStatus::LIZEN_ERR_INTERNAL_PANIC as i32
+}
+
+fn guard_json<F>(out_json: *mut *mut c_char, out_err_json: *mut *mut c_char, body: F) -> i32
+where
+    F: FnOnce() -> Result<String, SdkError>,
+{
+    match catch_unwind(AssertUnwindSafe(|| -> i32 {
+        if let Some(status) = begin_json_call(out_json, out_err_json) {
+            return status;
         }
-        Err(_) => {
-            write_string_out(out_err_json, &panic_error_json());
-            LizenStatus::LIZEN_ERR_INTERNAL_PANIC as i32
+        match body() {
+            Ok(value) => {
+                write_string_out(out_json, &value);
+                LizenStatus::LIZEN_OK as i32
+            }
+            Err(error) => {
+                write_string_out(out_err_json, &serialize_error(&error));
+                status_for(&error)
+            }
         }
+    })) {
+        Ok(status) => status,
+        Err(_) => panic_finalize_json(out_json, out_err_json),
     }
 }
 
-fn finish_status(result: Result<Result<(), SdkError>, Box<dyn Any + Send>>) -> i32 {
-    match result {
+fn guard_error_only<F>(out_err_json: *mut *mut c_char, body: F) -> i32
+where
+    F: FnOnce() -> Result<(), SdkError>,
+{
+    match catch_unwind(AssertUnwindSafe(|| -> i32 {
+        clear_out(out_err_json);
+        if out_err_json.is_null() {
+            return LizenStatus::LIZEN_ERR_INVALID_ARG as i32;
+        }
+        match body() {
+            Ok(()) => LizenStatus::LIZEN_OK as i32,
+            Err(error) => {
+                write_string_out(out_err_json, &serialize_error(&error));
+                status_for(&error)
+            }
+        }
+    })) {
+        Ok(status) => status,
+        Err(_) => panic_finalize_error(out_err_json),
+    }
+}
+
+fn guard_status<F>(body: F) -> i32
+where
+    F: FnOnce() -> Result<(), SdkError>,
+{
+    match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(())) => LizenStatus::LIZEN_OK as i32,
         Ok(Err(error)) => status_for(&error),
         Err(_) => LizenStatus::LIZEN_ERR_INTERNAL_PANIC as i32,
+    }
+}
+
+fn guard_client_create<F>(
+    out_client: *mut *mut LizenClient,
+    out_err_json: *mut *mut c_char,
+    body: F,
+) -> i32
+where
+    F: FnOnce() -> Result<(), SdkError>,
+{
+    if let Ok(status) = catch_unwind(AssertUnwindSafe(|| -> i32 {
+        clear_out(out_client);
+        clear_out(out_err_json);
+        if out_err_json.is_null() {
+            return LizenStatus::LIZEN_ERR_INVALID_ARG as i32;
+        }
+        if out_client.is_null() {
+            write_string_out(
+                out_err_json,
+                &serialize_error(&SdkError::InvalidArgument(
+                    "out_client must not be NULL".to_owned(),
+                )),
+            );
+            return LizenStatus::LIZEN_ERR_INVALID_ARG as i32;
+        }
+        match body() {
+            Ok(()) => LizenStatus::LIZEN_OK as i32,
+            Err(error) => {
+                clear_out(out_client);
+                write_string_out(out_err_json, &serialize_error(&error));
+                status_for(&error)
+            }
+        }
+    })) {
+        status
+    } else {
+        clear_out(out_client);
+        panic_finalize_error(out_err_json)
     }
 }
 
@@ -280,44 +351,18 @@ pub extern "C" fn lizen_client_create(
     out_client: *mut *mut LizenClient,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    clear_out(out_err_json);
-    if out_err_json.is_null() {
-        clear_out(out_client);
-        return LizenStatus::LIZEN_ERR_INVALID_ARG as i32;
-    }
-    if out_client.is_null() {
-        write_string_out(
-            out_err_json,
-            &serialize_error(&SdkError::InvalidArgument(
-                "out_client must not be NULL".to_owned(),
-            )),
-        );
-        return LizenStatus::LIZEN_ERR_INVALID_ARG as i32;
-    }
-    clear_out(out_client);
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    guard_client_create(out_client, out_err_json, || {
         let raw = required_string(config_json, "config_json")?;
         let config = SdkConfig::from_json(&raw)?;
         let inner = SdkClient::new(&config)?;
         let handle = Box::into_raw(Box::new(LizenClient { inner }));
-        // SAFETY: `out_client` was validated non-null above and points to a
-        // writable `LizenClient*` output slot for this call.
+        // SAFETY: `out_client` was validated non-null inside guard_client_create
+        // and points to a writable `LizenClient*` output slot for this call.
         unsafe {
             *out_client = handle;
         }
         Ok(())
-    }));
-    match result {
-        Ok(Ok(())) => LizenStatus::LIZEN_OK as i32,
-        Ok(Err(error)) => {
-            write_string_out(out_err_json, &serialize_error(&error));
-            status_for(&error)
-        }
-        Err(_) => {
-            write_string_out(out_err_json, &panic_error_json());
-            LizenStatus::LIZEN_ERR_INTERNAL_PANIC as i32
-        }
-    }
+    })
 }
 
 /// Destroys a client handle and stops its background WebSocket thread.
@@ -339,14 +384,10 @@ pub extern "C" fn lizen_collect_hwid_json(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         to_json(&client.inner.collect_hwid())
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 /// Activates or re-authenticates a license key.
@@ -359,18 +400,14 @@ pub extern "C" fn lizen_activate_key(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let key = required_string(license_key, "license_key")?;
         let value = client
             .inner
             .activate_key(&key, allow_rebind, request_offline_lease)?;
         to_json(&value)
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 /// Registers an end-user account.
@@ -383,10 +420,7 @@ pub extern "C" fn lizen_register_account(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let username = required_string(username, "username")?;
         let email = optional_string(email_nullable, "email")?;
@@ -395,8 +429,7 @@ pub extern "C" fn lizen_register_account(
             .inner
             .register_account(&username, email.as_deref(), &password)?;
         to_json(&value)
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 /// Logs in an end-user account.
@@ -412,10 +445,7 @@ pub extern "C" fn lizen_login_account(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let username = required_string(username, "username")?;
         let password = required_string(password, "password")?;
@@ -428,8 +458,7 @@ pub extern "C" fn lizen_login_account(
             request_offline_lease,
         )?;
         to_json(&value)
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 /// Recharges an account with a license key.
@@ -442,10 +471,7 @@ pub extern "C" fn lizen_recharge_key(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let subject_text = optional_string(subject_id_nullable, "subject_id")?;
         let subject_id = match subject_text {
@@ -460,8 +486,7 @@ pub extern "C" fn lizen_recharge_key(
             .inner
             .recharge_key(subject_id, &license_key, password.as_deref())?;
         to_json(&value)
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 /// Sends a heartbeat and rotates the local session token.
@@ -471,15 +496,11 @@ pub extern "C" fn lizen_heartbeat(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let value = client.inner.heartbeat()?;
         to_json(&value)
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 /// Consumes usage quota from the active entitlement.
@@ -491,16 +512,12 @@ pub extern "C" fn lizen_consume_usage(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let request_id = optional_string(request_id_nullable, "request_id")?;
         let value = client.inner.consume_usage(amount, request_id.as_deref())?;
         to_json(&value)
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 /// Logs out and clears the active local session.
@@ -510,15 +527,11 @@ pub extern "C" fn lizen_logout(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let value = client.inner.logout()?;
         to_json(&value)
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 /// Verifies a signed offline lease without network access.
@@ -531,10 +544,7 @@ pub extern "C" fn lizen_verify_offline_lease(
     out_json: *mut *mut c_char,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    if let Some(status) = begin_json_call(out_json, out_err_json) {
-        return status;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, SdkError> {
+    guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let lease = required_string(lease_str, "lease_str")?;
         let verified = client.inner.verify_offline_lease(
@@ -543,8 +553,7 @@ pub extern "C" fn lizen_verify_offline_lease(
             max_rollback_jitter_secs,
         )?;
         to_json(&verified)
-    }));
-    finish_json(result, out_json, out_err_json)
+    })
 }
 
 struct CPushCallback {
@@ -553,8 +562,8 @@ struct CPushCallback {
 }
 
 // SAFETY: The host owns `user_data` and is responsible for keeping it valid
-// until lizen_ws_disconnect/lizen_client_free. The raw pointer is never
-// dereferenced by the SDK and is forwarded verbatim on the callback thread.
+// until lizen_ws_disconnect/lizen_client_free and for synchronizing access.
+// The raw pointer is never dereferenced by the SDK.
 unsafe impl Send for CPushCallback {}
 // SAFETY: `function` is an immutable C function pointer; synchronizing calls is
 // the host's responsibility if it shares mutable `user_data` state.
@@ -585,11 +594,7 @@ pub extern "C" fn lizen_ws_connect(
     user_data: *mut c_void,
     out_err_json: *mut *mut c_char,
 ) -> i32 {
-    clear_out(out_err_json);
-    if out_err_json.is_null() {
-        return LizenStatus::LIZEN_ERR_INVALID_ARG as i32;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), SdkError> {
+    guard_error_only(out_err_json, || {
         let client = client_ref(client)?;
         let function = callback
             .ok_or_else(|| SdkError::InvalidArgument("callback must not be NULL".to_owned()))?;
@@ -598,18 +603,16 @@ pub extern "C" fn lizen_ws_connect(
             user_data: user_data as usize,
         };
         client.inner.ws_connect(move |event| bridge.invoke(event))
-    }));
-    finish_error_only(result, out_err_json)
+    })
 }
 
 /// Stops the background WebSocket listener. Safe to call when disconnected.
 #[no_mangle]
 pub extern "C" fn lizen_ws_disconnect(client: *mut LizenClient) -> i32 {
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(), SdkError> {
+    guard_status(|| {
         let client = client_ref(client)?;
         client.inner.ws_disconnect()
-    }));
-    finish_status(result)
+    })
 }
 
 #[cfg(test)]
@@ -679,8 +682,12 @@ mod tests {
         );
         assert_eq!(status, -1);
         assert!(client.is_null());
-        let text = take_string(err2);
-        assert!(text.contains("UTF-8"));
+        let body: serde_json::Value = serde_json::from_str(&take_string(err2)).expect("err json");
+        assert_eq!(body["status"], -1);
+        assert_eq!(body["code"], "INVALID_ARG");
+        assert!(body["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("UTF-8")));
     }
 
     #[test]
@@ -691,7 +698,12 @@ mod tests {
         let status = lizen_client_create(bad.as_ptr(), &mut client, &mut err);
         assert_eq!(status, -1);
         assert!(client.is_null());
-        let _ = take_string(err);
+        let body: serde_json::Value = serde_json::from_str(&take_string(err)).expect("err json");
+        assert_eq!(body["status"], -1);
+        assert_eq!(body["code"], "INVALID_ARG");
+        assert!(body["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("JSON")));
 
         let mut null_out_err: *mut c_char = ptr::null_mut();
         let status = lizen_heartbeat(ptr::null_mut(), ptr::null_mut(), &mut null_out_err);
@@ -755,5 +767,101 @@ mod tests {
             serde_json::from_str(&take_string(hwid_json)).expect("hwid json");
         assert!(factors.as_object().is_some_and(|object| !object.is_empty()));
         lizen_client_free(client);
+    }
+
+    #[test]
+    fn ffi_rejects_invalid_uuid_null_ws_args_and_oversized_inputs() {
+        let config = CString::new(valid_config_json()).expect("config");
+        let mut client: *mut LizenClient = ptr::null_mut();
+        let mut err: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            lizen_client_create(config.as_ptr(), &mut client, &mut err),
+            0
+        );
+        assert!(err.is_null());
+
+        let bad_uuid = CString::new("not-a-uuid").expect("uuid");
+        let key = CString::new("LZN-KEY").expect("key");
+        let password = CString::new("secret").expect("password");
+        let mut out_json: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut c_char = ptr::null_mut();
+        let status = lizen_recharge_key(
+            client,
+            bad_uuid.as_ptr(),
+            key.as_ptr(),
+            password.as_ptr(),
+            &mut out_json,
+            &mut out_err,
+        );
+        assert_eq!(status, -1);
+        assert!(out_json.is_null());
+        let body: serde_json::Value =
+            serde_json::from_str(&take_string(out_err)).expect("err json");
+        assert_eq!(body["code"], "INVALID_ARG");
+        assert!(body["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("UUID")));
+
+        let mut ws_err: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            lizen_ws_connect(client, None, ptr::null_mut(), &mut ws_err),
+            -1
+        );
+        let body: serde_json::Value = serde_json::from_str(&take_string(ws_err)).expect("err json");
+        assert_eq!(body["code"], "INVALID_ARG");
+        assert_eq!(
+            lizen_ws_connect(client, None, ptr::null_mut(), ptr::null_mut()),
+            -1
+        );
+
+        let mut null_client_err: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            lizen_client_create(config.as_ptr(), ptr::null_mut(), &mut null_client_err),
+            -1
+        );
+        let body: serde_json::Value =
+            serde_json::from_str(&take_string(null_client_err)).expect("err json");
+        assert!(body["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("out_client")));
+
+        let oversized = CString::new("x".repeat(MAX_FFI_STRING_BYTES + 1)).expect("oversized");
+        let mut oversized_client: *mut LizenClient = ptr::null_mut();
+        let mut oversized_err: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            lizen_client_create(
+                oversized.as_ptr(),
+                &mut oversized_client,
+                &mut oversized_err
+            ),
+            -1
+        );
+        assert!(oversized_client.is_null());
+        let body: serde_json::Value =
+            serde_json::from_str(&take_string(oversized_err)).expect("err json");
+        assert!(body["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("exceeds")));
+
+        lizen_client_free(client);
+    }
+
+    #[test]
+    fn ffi_guard_converts_panics_into_internal_panic_status() {
+        let mut out_json: *mut c_char = ptr::null_mut();
+        let mut out_err: *mut c_char = ptr::null_mut();
+        let status = guard_json(
+            &mut out_json,
+            &mut out_err,
+            || -> Result<String, SdkError> {
+                panic!("injected panic");
+            },
+        );
+        assert_eq!(status, LizenStatus::LIZEN_ERR_INTERNAL_PANIC as i32);
+        assert!(out_json.is_null());
+        let body: serde_json::Value =
+            serde_json::from_str(&take_string(out_err)).expect("err json");
+        assert_eq!(body["status"], -99);
+        assert_eq!(body["code"], "INTERNAL_PANIC");
     }
 }

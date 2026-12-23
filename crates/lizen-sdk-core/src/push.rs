@@ -62,6 +62,11 @@ pub fn verify_push_frame(
             "push frame header does not match protocol or application".to_owned(),
         ));
     }
+    if frame.command == HeartbeatCommand::Kick && frame.session_id.is_none() {
+        return Err(SdkError::CryptoVerify(
+            "kick push frame must bind an explicit session_id".to_owned(),
+        ));
+    }
     let payload_bytes = serde_json::to_vec(&frame.payload).map_err(|error| {
         SdkError::CryptoVerify(format!("payload serialization failed: {error}"))
     })?;
@@ -78,6 +83,15 @@ pub fn verify_push_frame(
         .verify_strict(&transcript, &signature)
         .map_err(|error| SdkError::CryptoVerify(error.to_string()))?;
     Ok(frame)
+}
+
+/// Checks whether a verified push timestamp is within the client freshness window.
+pub(crate) fn push_frame_is_fresh(
+    frame: &PushFrame,
+    now_unix_secs: i64,
+    max_skew_secs: u64,
+) -> bool {
+    frame.ts.abs_diff(now_unix_secs) <= max_skew_secs
 }
 
 #[cfg(test)]
@@ -181,5 +195,36 @@ mod tests {
             &serde_json::json!({}),
         );
         assert!(verify_push_frame(&raw, app_id, &wrong.public_key()).is_err());
+    }
+
+    #[test]
+    fn websocket_push_kick_requires_session_and_fresh_timestamp() {
+        let keypair = AppSignKeypair::generate();
+        let app_id = Uuid::now_v7();
+        let missing_session = signed_frame(
+            &keypair,
+            app_id,
+            Uuid::nil(),
+            HeartbeatCommand::Kick,
+            1_764_720_000,
+            &serde_json::json!({}),
+        );
+        let mut value: Value = serde_json::from_str(&missing_session).expect("frame");
+        value["session_id"] = Value::Null;
+        assert!(verify_push_frame(&value.to_string(), app_id, &keypair.public_key()).is_err());
+
+        let raw = signed_frame(
+            &keypair,
+            app_id,
+            Uuid::now_v7(),
+            HeartbeatCommand::Kick,
+            1_764_720_000,
+            &serde_json::json!({}),
+        );
+        let frame =
+            verify_push_frame(&raw, app_id, &keypair.public_key()).expect("signed kick frame");
+        assert!(push_frame_is_fresh(&frame, 1_764_720_100, 300));
+        assert!(!push_frame_is_fresh(&frame, 1_764_720_301, 300));
+        assert!(!push_frame_is_fresh(&frame, 1_764_719_000, 300));
     }
 }

@@ -81,8 +81,7 @@ impl SdkConfig {
         }
         let config: Self = serde_json::from_str(config_json)
             .map_err(|error| SdkError::InvalidArgument(format!("invalid config JSON: {error}")))?;
-        config.validate()?;
-        Ok(config)
+        config.validate()
     }
 
     /// Validates every security-relevant field and returns a normalized config.
@@ -95,6 +94,15 @@ impl SdkConfig {
         if self.client_version.is_empty() || self.client_version.len() > 256 {
             return Err(SdkError::Config(
                 "client_version must be 1..=256 bytes".to_owned(),
+            ));
+        }
+        if !self
+            .client_version
+            .bytes()
+            .all(|byte| (0x21..=0x7e).contains(&byte))
+        {
+            return Err(SdkError::Config(
+                "client_version must contain only visible ASCII without whitespace".to_owned(),
             ));
         }
         if self
@@ -126,7 +134,15 @@ impl SdkConfig {
         for pin in &self.spki_pins {
             let _ = parse_spki_pin(pin)?;
         }
+        if self.spki_pins.len() > 16 {
+            return Err(SdkError::Config("spki_pins exceeds 16 entries".to_owned()));
+        }
         let normalized_url = normalize_base_url(&self.base_url)?;
+        if !self.spki_pins.is_empty() && !normalized_url.starts_with("https://") {
+            return Err(SdkError::Config(
+                "spki_pins requires an https:// base_url".to_owned(),
+            ));
+        }
         let mut normalized = self.clone();
         normalized.base_url = normalized_url;
         normalized.spki_pins = self
@@ -176,9 +192,6 @@ impl ValidatedConfig {
         let base_url = normalize_base_url(&normalized.base_url)?;
         let parsed = Url::parse(&base_url)
             .map_err(|error| SdkError::Config(format!("invalid base_url: {error}")))?;
-        if normalized.spki_pins.len() > 16 {
-            return Err(SdkError::Config("spki_pins exceeds 16 entries".to_owned()));
-        }
         let sign_pub = AppSignPublicKey::from_base64url(&normalized.sign_pub_key)
             .map_err(|error| SdkError::Config(format!("invalid sign_pub_key: {error}")))?;
         let kex_pub = AppKexPublicKey::from_base64url(&normalized.kex_pub_key)
@@ -297,7 +310,8 @@ pub(crate) fn spki_sha256(spki_der: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lizen_proto::encode_base64url;
+    use lizen_proto::{encode_base64url, AppKexKeypair, AppSignKeypair};
+    use serde_json::json;
 
     #[test]
     fn pin_parsing_supports_base64url_and_lowercase_hex() {
@@ -334,5 +348,47 @@ mod tests {
             normalize_base_url("https://example.com/api///").expect("normalize"),
             "https://example.com/api"
         );
+    }
+
+    #[test]
+    fn from_json_returns_normalized_defaults_and_rejects_unsafe_configs() {
+        let sign = AppSignKeypair::generate();
+        let kex = AppKexKeypair::generate();
+        let valid = json!({
+            "base_url": "https://example.com/api///",
+            "app_id": Uuid::now_v7(),
+            "sign_pub_key": sign.public_key().to_base64url(),
+            "kex_pub_key": encode_base64url(kex.public_key().as_bytes()),
+        });
+        let parsed = SdkConfig::from_json(&valid.to_string()).expect("valid config");
+        assert_eq!(parsed.base_url, "https://example.com/api");
+        assert_eq!(parsed.client_version, DEFAULT_CLIENT_VERSION);
+        assert_eq!(parsed.timeout_ms, DEFAULT_TIMEOUT_MS);
+        assert!(parsed.spki_pins.is_empty());
+        assert!(parsed.device_label.is_none());
+        assert!(parsed.custom_hwid_factors.is_empty());
+
+        let mut bad_version = valid.clone();
+        bad_version["client_version"] = json!("bad\r\nInjected: yes");
+        assert!(matches!(
+            SdkConfig::from_json(&bad_version.to_string()),
+            Err(SdkError::Config(_))
+        ));
+
+        let pin = "ab".repeat(32);
+        let mut http_pin = valid.clone();
+        http_pin["base_url"] = json!("http://example.com");
+        http_pin["spki_pins"] = json!([pin]);
+        assert!(matches!(
+            SdkConfig::from_json(&http_pin.to_string()),
+            Err(SdkError::Config(_))
+        ));
+
+        let mut too_many_pins = valid;
+        too_many_pins["spki_pins"] = json!(vec![pin; 17]);
+        assert!(matches!(
+            SdkConfig::from_json(&too_many_pins.to_string()),
+            Err(SdkError::Config(_))
+        ));
     }
 }

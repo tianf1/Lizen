@@ -1,31 +1,102 @@
 #![forbid(unsafe_code)]
 
-//! Thread-safe synchronous SDK client: encrypted RPC, clock recovery, session
-//! rotation, offline lease verification, and signed WebSocket callbacks.
+//! Thread-safe synchronous SDK client: encrypted RPC, zeroized request
+//! plaintext, clock recovery, session rotation, offline lease verification,
+//! and a serialized signed WebSocket lifecycle.
 
+use std::collections::VecDeque;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lizen_proto::{
-    seal_json_request, verify_offline_lease, HwidFactors, HwidMatchResult, OfflineLeasePayload,
-    ResponseEnvelope, RpcRequest, RpcResponse,
+    seal_request, verify_offline_lease, HwidFactors, HwidMatchResult, OfflineLeasePayload,
+    ResponseEnvelope, RpcResponse,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::config::{SdkConfig, ValidatedConfig};
 use crate::error::SdkError;
 use crate::hwid::collect_hwid_factors;
-use crate::push::{verify_push_frame, PushFrame};
+use crate::push::{push_frame_is_fresh, verify_push_frame, PushFrame};
 use crate::transport::{read_ws_text, Transport};
 
 const WS_HANDSHAKE_GRACE_MS: u64 = 1_000;
+const WS_PUSH_MAX_SKEW_SECS: u64 = 300;
+const WS_RECENT_SIGNATURE_LIMIT: usize = 64;
+
+#[derive(Serialize)]
+struct WireRequest<'a, T: Serialize> {
+    op: &'a str,
+    sdk_version: &'a str,
+    payload: &'a T,
+}
+
+#[derive(Serialize)]
+struct ActivatePayload<'a> {
+    license_key: &'a str,
+    hwid_factors: &'a HwidFactors,
+    client_version: &'a str,
+    allow_rebind: bool,
+    request_offline_lease: bool,
+    device_label: &'a Option<String>,
+}
+
+#[derive(Serialize)]
+struct RegisterPayload<'a> {
+    username: &'a str,
+    email: Option<&'a str>,
+    password: &'a str,
+}
+
+#[derive(Serialize)]
+struct LoginPayload<'a> {
+    username: &'a str,
+    password: &'a str,
+    plan_code: Option<&'a str>,
+    hwid_factors: &'a HwidFactors,
+    client_version: &'a str,
+    allow_rebind: bool,
+    request_offline_lease: bool,
+    device_label: &'a Option<String>,
+}
+
+#[derive(Serialize)]
+struct RechargePayload<'a> {
+    subject_id: Uuid,
+    license_key: &'a str,
+    password: Option<&'a str>,
+    session_id: Option<Uuid>,
+    session_token: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct HeartbeatPayload<'a> {
+    session_id: Uuid,
+    session_token: &'a str,
+    rotation_seq: i32,
+    client_version: &'a str,
+}
+
+#[derive(Serialize)]
+struct ConsumePayload<'a> {
+    session_id: Uuid,
+    session_token: &'a str,
+    amount: i64,
+    request_id: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct SessionPayload<'a> {
+    session_id: Uuid,
+    session_token: &'a str,
+}
 
 struct SessionState {
     session_id: Option<Uuid>,
@@ -57,8 +128,10 @@ struct ClientInner {
     config: ValidatedConfig,
     transport: Transport,
     session: Mutex<SessionState>,
+    session_ops: Mutex<()>,
     clock_offset_secs: AtomicI64,
     hwid_override: RwLock<Option<HwidFactors>>,
+    recent_push_sigs: Mutex<VecDeque<String>>,
 }
 
 impl ClientInner {
@@ -72,9 +145,60 @@ impl ClientInner {
     }
 
     fn clear_session(&self) {
-        if let Ok(mut session) = self.session.lock() {
-            *session = SessionState::default();
+        match self.session.lock() {
+            Ok(mut session) => *session = SessionState::default(),
+            Err(poisoned) => *poisoned.into_inner() = SessionState::default(),
         }
+    }
+
+    fn clear_session_if(&self, session_id: Uuid, rotation_seq: i32) -> bool {
+        match self.session.lock() {
+            Ok(mut session) => {
+                if session.session_id == Some(session_id) && session.rotation_seq == rotation_seq {
+                    *session = SessionState::default();
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(poisoned) => {
+                let mut session = poisoned.into_inner();
+                if session.session_id == Some(session_id) && session.rotation_seq == rotation_seq {
+                    *session = SessionState::default();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn session_snapshot(&self) -> Result<Option<(Uuid, Zeroizing<String>, i32)>, SdkError> {
+        let session = self
+            .session
+            .lock()
+            .map_err(|_| SdkError::Internal("session lock poisoned".to_owned()))?;
+        Ok(session.session_id.map(|session_id| {
+            (
+                session_id,
+                session.session_token.clone(),
+                session.rotation_seq,
+            )
+        }))
+    }
+
+    fn accept_push_signature(&self, signature: &str) -> bool {
+        let Ok(mut recent) = self.recent_push_sigs.lock() else {
+            return false;
+        };
+        if recent.iter().any(|known| known == signature) {
+            return false;
+        }
+        if recent.len() >= WS_RECENT_SIGNATURE_LIMIT {
+            recent.pop_front();
+        }
+        recent.push_back(signature.to_owned());
+        true
     }
 }
 
@@ -100,6 +224,7 @@ pub struct OfflineLeaseVerification {
 pub struct LizenClient {
     inner: Arc<ClientInner>,
     ws: Mutex<Option<WsRuntime>>,
+    ws_lifecycle: Mutex<()>,
 }
 
 impl std::fmt::Debug for LizenClient {
@@ -133,10 +258,13 @@ impl LizenClient {
                 config: validated,
                 transport,
                 session: Mutex::new(SessionState::default()),
+                session_ops: Mutex::new(()),
                 clock_offset_secs: AtomicI64::new(0),
                 hwid_override: RwLock::new(None),
+                recent_push_sigs: Mutex::new(VecDeque::new()),
             }),
             ws: Mutex::new(None),
+            ws_lifecycle: Mutex::new(()),
         })
     }
 
@@ -234,16 +362,19 @@ impl LizenClient {
         allow_rebind: bool,
         request_offline_lease: bool,
     ) -> Result<Value, SdkError> {
-        let payload = json!({
-            "license_key": license_key,
-            "hwid_factors": self.collect_hwid(),
-            "client_version": self.inner.config.client_version,
-            "allow_rebind": allow_rebind,
-            "request_offline_lease": request_offline_lease,
-            "device_label": self.inner.config.device_label,
-        });
-        let data = self.rpc_call("activate_key", payload)?;
+        let ops_guard = self.lock_session_ops()?;
+        let factors = self.collect_hwid();
+        let payload = ActivatePayload {
+            license_key,
+            hwid_factors: &factors,
+            client_version: &self.inner.config.client_version,
+            allow_rebind,
+            request_offline_lease,
+            device_label: &self.inner.config.device_label,
+        };
+        let data = self.rpc_call("activate_key", &payload)?;
         self.store_auth_session(&data)?;
+        drop(ops_guard);
         Ok(data)
     }
 
@@ -254,12 +385,12 @@ impl LizenClient {
         email: Option<&str>,
         password: &str,
     ) -> Result<Value, SdkError> {
-        let payload = json!({
-            "username": username,
-            "email": email,
-            "password": password,
-        });
-        self.rpc_call("register", payload)
+        let payload = RegisterPayload {
+            username,
+            email,
+            password,
+        };
+        self.rpc_call("register", &payload)
     }
 
     /// Logs in an account and stores the issued session.
@@ -271,18 +402,21 @@ impl LizenClient {
         allow_rebind: bool,
         request_offline_lease: bool,
     ) -> Result<Value, SdkError> {
-        let payload = json!({
-            "username": username,
-            "password": password,
-            "plan_code": plan_code,
-            "hwid_factors": self.collect_hwid(),
-            "client_version": self.inner.config.client_version,
-            "allow_rebind": allow_rebind,
-            "request_offline_lease": request_offline_lease,
-            "device_label": self.inner.config.device_label,
-        });
-        let data = self.rpc_call("login", payload)?;
+        let ops_guard = self.lock_session_ops()?;
+        let factors = self.collect_hwid();
+        let payload = LoginPayload {
+            username,
+            password,
+            plan_code,
+            hwid_factors: &factors,
+            client_version: &self.inner.config.client_version,
+            allow_rebind,
+            request_offline_lease,
+            device_label: &self.inner.config.device_label,
+        };
+        let data = self.rpc_call("login", &payload)?;
         self.store_auth_session(&data)?;
+        drop(ops_guard);
         Ok(data)
     }
 
@@ -293,50 +427,54 @@ impl LizenClient {
         license_key: &str,
         password: Option<&str>,
     ) -> Result<Value, SdkError> {
-        let session = self
-            .inner
-            .session
-            .lock()
-            .map_err(|_| SdkError::Internal("session lock poisoned".to_owned()))?;
-        let mut payload = json!({
-            "subject_id": subject_id.unwrap_or_else(Uuid::nil),
-            "license_key": license_key,
-            "password": password,
-        });
-        if let Some(session_id) = session.session_id {
-            payload["session_id"] = json!(session_id);
-            payload["session_token"] = json!(session.session_token.as_str());
-            return self.rpc_call("recharge_key", payload);
+        if self.inner.session_snapshot()?.is_some() {
+            let ops_guard = self.lock_session_ops()?;
+            if let Some((session_id, token, _seq)) = self.inner.session_snapshot()? {
+                let payload = RechargePayload {
+                    subject_id: subject_id.unwrap_or_else(Uuid::nil),
+                    license_key,
+                    password,
+                    session_id: Some(session_id),
+                    session_token: Some(token.as_str()),
+                };
+                let result = self.rpc_call("recharge_key", &payload);
+                drop(ops_guard);
+                return result;
+            }
+            drop(ops_guard);
         }
-        drop(session);
         if subject_id.is_none() || password.is_none() {
             return Err(SdkError::InvalidArgument(
                 "without an active session, subject_id and password are required".to_owned(),
             ));
         }
-        self.rpc_call("recharge_key", payload)
+        let payload = RechargePayload {
+            subject_id: subject_id.unwrap_or_else(Uuid::nil),
+            license_key,
+            password,
+            session_id: None,
+            session_token: None,
+        };
+        self.rpc_call("recharge_key", &payload)
     }
 
     /// Sends one heartbeat and atomically rotates the local session token.
     pub fn heartbeat(&self) -> Result<Value, SdkError> {
-        let mut session = self
-            .inner
-            .session
-            .lock()
-            .map_err(|_| SdkError::Internal("session lock poisoned".to_owned()))?;
-        let Some(session_id) = session.session_id else {
+        let ops_guard = self.lock_session_ops()?;
+        let Some((session_id, token, rotation_seq)) = self.inner.session_snapshot()? else {
             return Err(SdkError::NoSession);
         };
-        let payload = json!({
-            "session_id": session_id,
-            "session_token": session.session_token.as_str(),
-            "rotation_seq": session.rotation_seq,
-            "client_version": self.inner.config.client_version,
-        });
-        let data = match self.rpc_call("heartbeat", payload) {
+        let payload = HeartbeatPayload {
+            session_id,
+            session_token: token.as_str(),
+            rotation_seq,
+            client_version: &self.inner.config.client_version,
+        };
+        let data = match self.rpc_call("heartbeat", &payload) {
             Ok(data) => data,
             Err(SdkError::Server { code, message }) if code == "TOKEN_ROTATION_CONFLICT" => {
-                *session = SessionState::default();
+                let _ = self.inner.clear_session_if(session_id, rotation_seq);
+                drop(ops_guard);
                 return Err(SdkError::SessionKicked(message));
             }
             Err(error) => return Err(error),
@@ -355,39 +493,52 @@ impl LizenClient {
             .get("commands")
             .and_then(Value::as_array)
             .is_some_and(|commands| commands.iter().any(|item| item.as_str() == Some("kick")));
-        session.session_token = new_token;
-        session.rotation_seq = new_seq;
         if kick {
-            *session = SessionState::default();
+            let _ = self.inner.clear_session_if(session_id, rotation_seq);
+            drop(ops_guard);
             return Err(SdkError::SessionKicked(
                 "server returned kick command in heartbeat".to_owned(),
             ));
         }
+        let mut session = self
+            .inner
+            .session
+            .lock()
+            .map_err(|_| SdkError::Internal("session lock poisoned".to_owned()))?;
+        if session.session_id != Some(session_id) || session.rotation_seq != rotation_seq {
+            drop(session);
+            drop(ops_guard);
+            return Err(SdkError::SessionKicked(
+                "local session changed while heartbeat was in flight".to_owned(),
+            ));
+        }
+        session.session_token = new_token;
+        session.rotation_seq = new_seq;
+        drop(session);
+        drop(ops_guard);
         Ok(data)
     }
 
     /// Consumes usage quota from the active entitlement.
     pub fn consume_usage(&self, amount: i64, request_id: Option<&str>) -> Result<Value, SdkError> {
-        let session = self
-            .inner
-            .session
-            .lock()
-            .map_err(|_| SdkError::Internal("session lock poisoned".to_owned()))?;
-        let Some(session_id) = session.session_id else {
+        let ops_guard = self.lock_session_ops()?;
+        let Some((session_id, token, _seq)) = self.inner.session_snapshot()? else {
             return Err(SdkError::NoSession);
         };
-        let payload = json!({
-            "session_id": session_id,
-            "session_token": session.session_token.as_str(),
-            "amount": amount,
-            "request_id": request_id,
-        });
-        self.rpc_call("consume_usage", payload)
+        let payload = ConsumePayload {
+            session_id,
+            session_token: token.as_str(),
+            amount,
+            request_id,
+        };
+        let result = self.rpc_call("consume_usage", &payload);
+        drop(ops_guard);
+        result
     }
 
     /// Logs out remotely and immediately destroys the local session state.
     pub fn logout(&self) -> Result<Value, SdkError> {
-        let snapshot = {
+        let (session_id, token) = {
             let mut session = self
                 .inner
                 .session
@@ -400,13 +551,11 @@ impl LizenClient {
             *session = SessionState::default();
             (session_id, token)
         };
-        self.rpc_call(
-            "logout",
-            json!({
-                "session_id": snapshot.0,
-                "session_token": snapshot.1.as_str(),
-            }),
-        )
+        let payload = SessionPayload {
+            session_id,
+            session_token: token.as_str(),
+        };
+        self.rpc_call("logout", &payload)
     }
 
     /// Verifies a signed offline lease without any network access.
@@ -436,27 +585,26 @@ impl LizenClient {
 
     /// Connects the background signed WebSocket push listener.
     ///
-    /// Blocks until the WebSocket upgrade completes or fails, so a subsequent
-    /// server kick cannot race ahead of subscription.
+    /// Lifecycle operations are serialized; on every return path the worker is
+    /// either installed and later joinable, or already shut down and joined.
     #[allow(clippy::too_many_lines)]
     pub fn ws_connect<F>(&self, callback: F) -> Result<(), SdkError>
     where
         F: Fn(&str) + Send + Sync + 'static,
     {
-        self.ws_disconnect()?;
-        let session = self
-            .inner
-            .session
-            .lock()
-            .map_err(|_| SdkError::Internal("session lock poisoned".to_owned()))?;
-        let Some(session_id) = session.session_id else {
+        let lifecycle_guard = self.lock_ws_lifecycle();
+        self.stop_ws_runtime();
+
+        let ops_guard = self.lock_session_ops()?;
+        let Some((session_id, token, _seq)) = self.inner.session_snapshot()? else {
             return Err(SdkError::NoSession);
         };
-        let ticket_data = self.rpc_call(
-            "ws_ticket",
-            json!({"session_id": session_id, "session_token": session.session_token.as_str()}),
-        )?;
-        drop(session);
+        let ticket_payload = SessionPayload {
+            session_id,
+            session_token: token.as_str(),
+        };
+        let ticket_data = self.rpc_call("ws_ticket", &ticket_payload)?;
+        drop(ops_guard);
         let ticket = ticket_data
             .get("ticket")
             .and_then(Value::as_str)
@@ -473,15 +621,28 @@ impl LizenClient {
         let handle = thread::Builder::new()
             .name("lizen-sdk-ws".to_owned())
             .spawn(move || {
-                let (mut socket, shutdown) = match inner.transport.connect_websocket(&ticket) {
-                    Ok(pair) => pair,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
-                    }
-                };
+                let cancel_slot = Arc::clone(&thread_shutdown);
+                let (mut socket, shutdown) =
+                    match inner
+                        .transport
+                        .connect_websocket(&ticket, move |cancel_handle| {
+                            let mut slot = cancel_slot.lock().map_err(|_| {
+                                SdkError::Internal("WS shutdown lock poisoned".to_owned())
+                            })?;
+                            *slot = Some(cancel_handle);
+                            Ok(())
+                        }) {
+                        Ok(pair) => pair,
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(error));
+                            return;
+                        }
+                    };
                 if let Ok(mut slot) = thread_shutdown.lock() {
                     *slot = Some(shutdown);
+                }
+                if thread_stop.load(Ordering::SeqCst) {
+                    return;
                 }
                 if ready_tx.send(Ok(())).is_err() {
                     return;
@@ -495,7 +656,15 @@ impl LizenClient {
                     else {
                         continue;
                     };
+                    let now = local_unix_secs()
+                        .saturating_add(inner.clock_offset_secs.load(Ordering::SeqCst));
+                    if !push_frame_is_fresh(&frame, now, WS_PUSH_MAX_SKEW_SECS) {
+                        continue;
+                    }
                     if !frame_matches_session(&inner, &frame) {
+                        continue;
+                    }
+                    if !inner.accept_push_signature(&frame.sig) {
                         continue;
                     }
                     let is_kick = frame.command == lizen_proto::HeartbeatCommand::Kick;
@@ -522,57 +691,75 @@ impl LizenClient {
                 .timeout_ms
                 .saturating_add(WS_HANDSHAKE_GRACE_MS),
         );
-        match ready_rx.recv_timeout(wait) {
+        let status = match ready_rx.recv_timeout(wait) {
             Ok(Ok(())) => {
-                let mut guard = self
-                    .ws
-                    .lock()
-                    .map_err(|_| SdkError::Internal("WS runtime lock poisoned".to_owned()))?;
+                let mut guard = match self.ws.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
                 *guard = Some(WsRuntime {
-                    stop,
-                    shutdown: shutdown_slot,
+                    stop: Arc::clone(&stop),
+                    shutdown: Arc::clone(&shutdown_slot),
                     handle,
                 });
-                Ok(())
+                drop(guard);
+                drop(lifecycle_guard);
+                return Ok(());
             }
             Ok(Err(error)) => {
                 stop.store(true, Ordering::SeqCst);
+                shutdown_ws_socket(&shutdown_slot);
                 let _ = handle.join();
                 Err(error)
             }
             Err(_) => {
                 stop.store(true, Ordering::SeqCst);
-                if let Ok(mut slot) = shutdown_slot.lock() {
-                    if let Some(tcp) = slot.take() {
-                        let _ = tcp.shutdown(Shutdown::Both);
-                    }
-                }
+                shutdown_ws_socket(&shutdown_slot);
+                let _ = handle.join();
                 Err(SdkError::Network(
                     "WebSocket connection timed out".to_owned(),
                 ))
             }
-        }
+        };
+        drop(lifecycle_guard);
+        status
     }
 
     /// Stops the background WebSocket thread and closes its socket.
     pub fn ws_disconnect(&self) -> Result<(), SdkError> {
+        let lifecycle_guard = self.lock_ws_lifecycle();
+        self.stop_ws_runtime();
+        drop(lifecycle_guard);
+        Ok(())
+    }
+
+    fn lock_ws_lifecycle(&self) -> MutexGuard<'_, ()> {
+        match self.ws_lifecycle.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn lock_session_ops(&self) -> Result<MutexGuard<'_, ()>, SdkError> {
+        self.inner
+            .session_ops
+            .lock()
+            .map_err(|_| SdkError::Internal("session operation lock poisoned".to_owned()))
+    }
+
+    fn stop_ws_runtime(&self) {
         let runtime = match self.ws.lock() {
             Ok(mut guard) => guard.take(),
             Err(poisoned) => poisoned.into_inner().take(),
         };
         let Some(runtime) = runtime else {
-            return Ok(());
+            return;
         };
         runtime.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut slot) = runtime.shutdown.lock() {
-            if let Some(tcp) = slot.take() {
-                let _ = tcp.shutdown(Shutdown::Both);
-            }
-        }
+        shutdown_ws_socket(&runtime.shutdown);
         if thread::current().id() != runtime.handle.thread().id() {
             let _ = runtime.handle.join();
         }
-        Ok(())
     }
 
     fn store_auth_session(&self, data: &Value) -> Result<(), SdkError> {
@@ -609,21 +796,24 @@ impl LizenClient {
         Ok(())
     }
 
-    fn rpc_call(&self, op: &str, payload: Value) -> Result<Value, SdkError> {
-        let request = RpcRequest {
-            op: op.to_owned(),
-            sdk_version: self.inner.config.client_version.clone(),
+    fn rpc_call<T: Serialize>(&self, op: &str, payload: &T) -> Result<Value, SdkError> {
+        let request = WireRequest {
+            op,
+            sdk_version: &self.inner.config.client_version,
             payload,
         };
+        let plaintext = Zeroizing::new(serde_json::to_vec(&request).map_err(|error| {
+            SdkError::InvalidArgument(format!("request serialization failed: {error}"))
+        })?);
         for attempt in 0..=1 {
             let timestamp = local_unix_secs()
                 .saturating_add(self.inner.clock_offset_secs.load(Ordering::SeqCst));
-            let (envelope, request_session) = seal_json_request(
+            let (envelope, request_session) = seal_request(
                 self.inner.config.app_id,
                 &self.inner.config.kex_pub,
                 self.inner.config.sign_pub,
                 timestamp,
-                &request,
+                &plaintext,
             )
             .map_err(|error| SdkError::CryptoVerify(error.to_string()))?;
             let body = serde_json::to_vec(&envelope)
@@ -633,9 +823,15 @@ impl LizenClient {
                 .map_err(|error| {
                     SdkError::CryptoVerify(format!("malformed signed response envelope: {error}"))
                 })?;
-            let response: RpcResponse<Value> = request_session
-                .open_json_response(&response_envelope)
-                .map_err(|error| SdkError::from_response_proto(&error))?;
+            let response_plaintext = Zeroizing::new(
+                request_session
+                    .open_response(&response_envelope)
+                    .map_err(|error| SdkError::from_response_proto(&error))?,
+            );
+            let response: RpcResponse<Value> = serde_json::from_slice(&response_plaintext)
+                .map_err(|error| {
+                    SdkError::CryptoVerify(format!("malformed response payload: {error}"))
+                })?;
             if response.ok {
                 return Ok(response.data.unwrap_or(Value::Null));
             }
@@ -658,13 +854,23 @@ impl LizenClient {
     }
 }
 
+fn shutdown_ws_socket(slot: &Arc<Mutex<Option<TcpStream>>>) {
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(tcp) = guard.take() {
+        let _ = tcp.shutdown(Shutdown::Both);
+    }
+}
+
 fn frame_matches_session(inner: &ClientInner, frame: &PushFrame) -> bool {
     let Ok(session) = inner.session.lock() else {
         return false;
     };
     match (session.session_id, frame.session_id) {
         (Some(local), Some(remote)) => local == remote,
-        (Some(_), None) => true,
+        (Some(_), None) => frame.command != lizen_proto::HeartbeatCommand::Kick,
         _ => false,
     }
 }

@@ -268,10 +268,14 @@ impl Transport {
     ///
     /// Returns the socket and a cloned TCP handle that can be shut down to wake
     /// a blocked reader during `ws_disconnect`.
-    pub(crate) fn connect_websocket(
+    pub(crate) fn connect_websocket<F>(
         &self,
         ticket: &str,
-    ) -> Result<(WebSocket<TransportStream>, TcpStream), SdkError> {
+        on_tcp: F,
+    ) -> Result<(WebSocket<TransportStream>, TcpStream), SdkError>
+    where
+        F: FnOnce(TcpStream) -> Result<(), SdkError>,
+    {
         if ticket.is_empty() || ticket.len() > 512 {
             return Err(SdkError::InvalidArgument(
                 "invalid WebSocket ticket".to_owned(),
@@ -296,6 +300,10 @@ impl Transport {
         let shutdown = tcp
             .try_clone()
             .map_err(|error| SdkError::Network(format!("TCP clone failed: {error}")))?;
+        let cancel_handle = shutdown
+            .try_clone()
+            .map_err(|error| SdkError::Network(format!("TCP cancel clone failed: {error}")))?;
+        on_tcp(cancel_handle)?;
 
         let (stream, mismatch) = if url.scheme() == "wss" {
             self.tls_handshake(tcp, &host)?

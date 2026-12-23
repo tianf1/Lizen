@@ -20,7 +20,11 @@ pub const FACTOR_FALLBACK_HOST: &str = "fallback_host";
 /// Prefix applied to author-supplied custom business factors.
 pub const CUSTOM_FACTOR_PREFIX: &str = "custom:";
 
-fn push_raw(raw: &mut Vec<(String, Zeroizing<String>)>, name: &str, value: Option<String>) {
+fn push_raw(
+    raw: &mut Vec<(String, Zeroizing<String>)>,
+    name: &str,
+    value: Option<Zeroizing<String>>,
+) {
     if let Some(value) = value {
         let cleaned = Zeroizing::new(value.trim().to_owned());
         if !cleaned.is_empty() {
@@ -59,7 +63,7 @@ pub fn collect_hwid_factors(
         ) {
             continue;
         }
-        push_raw(&mut raw, &factor_name, Some(value.clone()));
+        push_raw(&mut raw, &factor_name, Some(Zeroizing::new(value.clone())));
     }
 
     let mut factors = build_hwid_factors(
@@ -79,9 +83,10 @@ pub fn collect_hwid_factors(
 
 fn fallback_host_signature() -> Zeroizing<String> {
     let hostname = std::env::var("HOSTNAME")
-        .or_else(|_| std::env::var("COMPUTERNAME"))
-        .or_else(|_| std::fs::read_to_string("/etc/hostname"))
-        .unwrap_or_else(|_| "unknown-host".to_owned());
+        .map(Zeroizing::new)
+        .or_else(|_| std::env::var("COMPUTERNAME").map(Zeroizing::new))
+        .or_else(|_| std::fs::read_to_string("/etc/hostname").map(Zeroizing::new))
+        .unwrap_or_else(|_| Zeroizing::new("unknown-host".to_owned()));
     let trimmed = hostname.trim();
     Zeroizing::new(format!(
         "{trimmed}|{}|{}|lizen-fallback-host-v1",
@@ -91,19 +96,23 @@ fn fallback_host_signature() -> Zeroizing<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
+fn command_output(program: &str, args: &[&str]) -> Option<Zeroizing<String>> {
+    let mut output = std::process::Command::new(program)
         .args(args)
         .output()
         .ok()?;
-    if !output.status.success() {
+    let success = output.status.success();
+    let stdout = Zeroizing::new(std::mem::take(&mut output.stdout));
+    let _stderr = Zeroizing::new(std::mem::take(&mut output.stderr));
+    if !success {
         return None;
     }
-    String::from_utf8(output.stdout).ok()
+    let text = std::str::from_utf8(&stdout).ok()?;
+    Some(Zeroizing::new(text.to_owned()))
 }
 
 #[cfg(target_os = "macos")]
-fn extract_quoted_ioreg_value(output: &str, key: &str) -> Option<String> {
+fn extract_quoted_ioreg_value(output: &str, key: &str) -> Option<Zeroizing<String>> {
     for line in output.lines() {
         if !line.contains(key) {
             continue;
@@ -115,21 +124,21 @@ fn extract_quoted_ioreg_value(output: &str, key: &str) -> Option<String> {
         let end = rest.find('"')?;
         let value = rest.get(..end)?.trim();
         if !value.is_empty() {
-            return Some(value.to_owned());
+            return Some(Zeroizing::new(value.to_owned()));
         }
     }
     None
 }
 
 #[cfg(target_os = "macos")]
-fn extract_colon_value(output: &str, key: &str) -> Option<String> {
+fn extract_colon_value(output: &str, key: &str) -> Option<Zeroizing<String>> {
     for line in output.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix(key) {
             if let Some(value) = rest.strip_prefix(':') {
                 let value = value.trim();
                 if !value.is_empty() {
-                    return Some(value.to_owned());
+                    return Some(Zeroizing::new(value.to_owned()));
                 }
             }
         }
@@ -138,32 +147,33 @@ fn extract_colon_value(output: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn probe_board_uuid() -> Option<String> {
+fn probe_board_uuid() -> Option<Zeroizing<String>> {
     let output = command_output("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"])?;
     extract_quoted_ioreg_value(&output, "IOPlatformUUID")
 }
 
 #[cfg(target_os = "macos")]
-fn probe_os_machine_id() -> Option<String> {
+fn probe_os_machine_id() -> Option<Zeroizing<String>> {
     let output = command_output("ioreg", &["-rd1", "-c", "IOPlatformExpertDevice"])?;
     extract_quoted_ioreg_value(&output, "IOPlatformSerialNumber")
 }
 
 #[cfg(target_os = "macos")]
-fn probe_cpu_sig() -> Option<String> {
+fn probe_cpu_sig() -> Option<Zeroizing<String>> {
     let brand = command_output("sysctl", &["-n", "machdep.cpu.brand_string"])?;
     let brand = brand.trim();
     if brand.is_empty() {
         None
     } else {
-        Some(brand.to_owned())
+        Some(Zeroizing::new(brand.to_owned()))
     }
 }
 
 #[cfg(target_os = "macos")]
-fn probe_disk_serial() -> Option<String> {
+fn probe_disk_serial() -> Option<Zeroizing<String>> {
     let output = command_output("diskutil", &["info", "/"])?;
-    if output.to_ascii_lowercase().contains("removable media: yes") {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("removable media: yes") || lower.contains("internal: no") {
         return None;
     }
     extract_colon_value(&output, "Volume UUID")
@@ -171,43 +181,43 @@ fn probe_disk_serial() -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_trimmed(path: &str) -> Option<String> {
-    let value = std::fs::read_to_string(path).ok()?;
+fn read_trimmed(path: &str) -> Option<Zeroizing<String>> {
+    let value = Zeroizing::new(std::fs::read_to_string(path).ok()?);
     let trimmed = value.trim();
     if trimmed.is_empty() {
         None
     } else {
-        Some(trimmed.to_owned())
+        Some(Zeroizing::new(trimmed.to_owned()))
     }
 }
 
 #[cfg(target_os = "linux")]
-fn probe_board_uuid() -> Option<String> {
+fn probe_board_uuid() -> Option<Zeroizing<String>> {
     read_trimmed("/sys/class/dmi/id/product_uuid")
 }
 
 #[cfg(target_os = "linux")]
-fn probe_os_machine_id() -> Option<String> {
+fn probe_os_machine_id() -> Option<Zeroizing<String>> {
     read_trimmed("/etc/machine-id").or_else(|| read_trimmed("/var/lib/dbus/machine-id"))
 }
 
 #[cfg(target_os = "linux")]
-fn probe_cpu_sig() -> Option<String> {
-    let content = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+fn probe_cpu_sig() -> Option<Zeroizing<String>> {
+    let content = Zeroizing::new(std::fs::read_to_string("/proc/cpuinfo").ok()?);
     let mut model = None;
     let mut flags = None;
     for line in content.lines() {
         if model.is_none() {
             if let Some((key, value)) = line.split_once(':') {
                 if key.trim() == "model name" {
-                    model = Some(value.trim().to_owned());
+                    model = Some(value.trim());
                 }
             }
         }
         if flags.is_none() {
             if let Some((key, value)) = line.split_once(':') {
                 if key.trim() == "flags" {
-                    flags = Some(value.trim().to_owned());
+                    flags = Some(value.trim());
                 }
             }
         }
@@ -216,20 +226,22 @@ fn probe_cpu_sig() -> Option<String> {
         }
     }
     match (model, flags) {
-        (Some(model), Some(flags)) if !model.is_empty() => Some(format!("{model}|{flags}")),
-        (Some(model), None) if !model.is_empty() => Some(model),
+        (Some(model), Some(flags)) if !model.is_empty() => {
+            Some(Zeroizing::new(format!("{model}|{flags}")))
+        }
+        (Some(model), None) if !model.is_empty() => Some(Zeroizing::new(model.to_owned())),
         _ => None,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn probe_disk_serial() -> Option<String> {
-    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+fn probe_disk_serial() -> Option<Zeroizing<String>> {
+    let mounts = Zeroizing::new(std::fs::read_to_string("/proc/mounts").ok()?);
     let root_device = mounts.lines().find_map(|line| {
         let mut fields = line.split_whitespace();
         let device = fields.next()?;
         let mount = fields.next()?;
-        (mount == "/").then(|| device.to_owned())
+        (mount == "/").then_some(device)
     })?;
     let name = root_device.rsplit('/').next()?;
     if name.is_empty() {
@@ -241,6 +253,19 @@ fn probe_disk_serial() -> Option<String> {
     if canonical_text.to_ascii_lowercase().contains("/usb") {
         return None;
     }
+    if let Ok(slaves) = std::fs::read_dir(canonical.join("slaves")) {
+        for slave in slaves.flatten() {
+            if let Ok(slave_path) = std::fs::canonicalize(slave.path()) {
+                if slave_path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("/usb")
+                {
+                    return None;
+                }
+            }
+        }
+    }
     let mut candidates = vec![
         canonical.join("device/serial"),
         canonical.join("device/wwid"),
@@ -251,31 +276,35 @@ fn probe_disk_serial() -> Option<String> {
         candidates.push(parent.join("device/wwid"));
     }
     for candidate in candidates {
-        if let Some(value) = std::fs::read_to_string(&candidate)
-            .ok()
-            .map(|text| text.trim().to_owned())
-            .filter(|text| !text.is_empty())
-        {
-            return Some(value);
+        if let Ok(text) = std::fs::read_to_string(&candidate) {
+            let text = Zeroizing::new(text);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(Zeroizing::new(trimmed.to_owned()));
+            }
         }
     }
     None
 }
 
 #[cfg(target_os = "windows")]
-fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program)
+fn command_stdout(program: &str, args: &[&str]) -> Option<Zeroizing<String>> {
+    let mut output = std::process::Command::new(program)
         .args(args)
         .output()
         .ok()?;
-    if !output.status.success() {
+    let success = output.status.success();
+    let stdout = Zeroizing::new(std::mem::take(&mut output.stdout));
+    let _stderr = Zeroizing::new(std::mem::take(&mut output.stderr));
+    if !success {
         return None;
     }
-    String::from_utf8(output.stdout).ok()
+    let text = std::str::from_utf8(&stdout).ok()?;
+    Some(Zeroizing::new(text.to_owned()))
 }
 
 #[cfg(target_os = "windows")]
-fn probe_os_machine_id() -> Option<String> {
+fn probe_os_machine_id() -> Option<Zeroizing<String>> {
     let output = command_stdout(
         "reg",
         &[
@@ -289,7 +318,7 @@ fn probe_os_machine_id() -> Option<String> {
         if let Some(index) = line.find("REG_SZ") {
             let value = line.get(index + "REG_SZ".len()..)?.trim();
             if !value.is_empty() {
-                return Some(value.to_owned());
+                return Some(Zeroizing::new(value.to_owned()));
             }
         }
     }
@@ -297,7 +326,7 @@ fn probe_os_machine_id() -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-fn probe_board_uuid() -> Option<String> {
+fn probe_board_uuid() -> Option<Zeroizing<String>> {
     let output = command_stdout(
         "powershell",
         &[
@@ -311,59 +340,65 @@ fn probe_board_uuid() -> Option<String> {
     if value.is_empty() {
         None
     } else {
-        Some(value.to_owned())
+        Some(Zeroizing::new(value.to_owned()))
     }
 }
 
 #[cfg(target_os = "windows")]
-fn probe_cpu_sig() -> Option<String> {
-    let identifier = std::env::var("PROCESSOR_IDENTIFIER").ok();
-    let count = std::env::var("NUMBER_OF_PROCESSORS").ok();
+fn probe_cpu_sig() -> Option<Zeroizing<String>> {
+    let identifier = std::env::var("PROCESSOR_IDENTIFIER")
+        .ok()
+        .map(Zeroizing::new);
+    let count = std::env::var("NUMBER_OF_PROCESSORS")
+        .ok()
+        .map(Zeroizing::new);
     match (identifier, count) {
-        (Some(identifier), Some(count)) if !identifier.trim().is_empty() => {
-            Some(format!("{identifier}|{count}"))
+        (Some(identifier), Some(count)) if !identifier.trim().is_empty() => Some(Zeroizing::new(
+            format!("{}|{}", identifier.trim(), count.trim()),
+        )),
+        (Some(identifier), None) if !identifier.trim().is_empty() => {
+            Some(Zeroizing::new(identifier.trim().to_owned()))
         }
-        (Some(identifier), None) if !identifier.trim().is_empty() => Some(identifier),
         _ => None,
     }
 }
 
 #[cfg(target_os = "windows")]
-fn probe_disk_serial() -> Option<String> {
+fn probe_disk_serial() -> Option<Zeroizing<String>> {
     let output = command_stdout(
         "powershell",
         &[
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "(Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\" | Where-Object { $_.DriveType -eq 3 } | Select-Object -ExpandProperty VolumeSerialNumber)",
+            "$ld = Get-CimInstance Win32_LogicalDisk -Filter \"DeviceID='C:'\"; $part = Get-CimAssociatedInstance -InputObject $ld -Association Win32_LogicalDiskToPartition; $disk = Get-CimAssociatedInstance -InputObject $part -Association Win32_DiskDriveToDiskPartition; if ($disk -and $disk.InterfaceType -notmatch 'USB') { $disk.SerialNumber.Trim() }",
         ],
     )?;
     let value = output.trim();
     if value.is_empty() {
         None
     } else {
-        Some(value.to_owned())
+        Some(Zeroizing::new(value.to_owned()))
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn probe_board_uuid() -> Option<String> {
+fn probe_board_uuid() -> Option<Zeroizing<String>> {
     None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn probe_os_machine_id() -> Option<String> {
+fn probe_os_machine_id() -> Option<Zeroizing<String>> {
     None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn probe_cpu_sig() -> Option<String> {
+fn probe_cpu_sig() -> Option<Zeroizing<String>> {
     None
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn probe_disk_serial() -> Option<String> {
+fn probe_disk_serial() -> Option<Zeroizing<String>> {
     None
 }
 

@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+/* Opaque handle. Create with lizen_client_create, release exactly once with
+ * lizen_client_free. Never free NULL-derived or stack-copied handles. */
 typedef struct LizenClient LizenClient;
 
 typedef enum LizenStatus {
@@ -27,12 +29,25 @@ typedef enum LizenStatus {
     LIZEN_ERR_INTERNAL_PANIC = -99
 } LizenStatus;
 
+/* Invoked on the SDK background WebSocket thread for each verified push event.
+ * event_json is a read-only NUL-terminated string valid ONLY during this call;
+ * copy it if retained, and NEVER pass it to lizen_string_free.
+ * user_data is passed through verbatim and must remain valid and synchronized
+ * by the host until lizen_ws_disconnect (or lizen_client_free) returns.
+ * The callback must not throw C++ exceptions or use longjmp, and must not
+ * synchronously re-enter lizen_ws_connect/lizen_ws_disconnect/lizen_client_free. */
 typedef void (*LizenPushCallback)(const char* event_json, void* user_data);
 
 uint8_t lizen_protocol_version(void);
+/* Static NUL-terminated version string; do NOT free. */
 const char* lizen_sdk_version(void);
+/* Frees a non-NULL string returned through an output parameter exactly once. */
 void lizen_string_free(char* ptr);
 
+/* All output strings are heap allocated on success/error as applicable and must
+ * be released with lizen_string_free. Error output is JSON {status,code,message}.
+ * Activation/login/heartbeat success JSON may contain a plaintext session_token;
+ * wrappers should keep it only as long as necessary and zeroize/free copies. */
 int32_t lizen_client_create(const char* config_json, LizenClient** out_client, char** out_err_json);
 void lizen_client_free(LizenClient* client);
 
