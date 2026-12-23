@@ -199,7 +199,12 @@ pub(crate) fn extract_client_network(
         }
     }
 
-    if xff_present && !tokens.is_empty() {
+    if xff_present {
+        if tokens.is_empty() {
+            // A present-but-empty/whitespace-only XFF header is malformed:
+            // fail closed instead of falling back to X-Real-IP.
+            return fail_closed_network(peer_addr, forwarded_for);
+        }
         let mut last_trusted: Option<IpAddr> = None;
         for token in tokens.iter().rev() {
             let Ok(parsed) = token.parse::<IpAddr>() else {
@@ -382,7 +387,7 @@ mod tests {
             trust_proxy,
             ..ServerConfig::default()
         };
-        config.set_trusted_proxies(parse_trusted_proxies(cidrs).expect("test trusted proxies"));
+        config.trusted_proxies = parse_trusted_proxies(cidrs).expect("test trusted proxies");
         config
     }
 
@@ -568,6 +573,20 @@ mod tests {
             peer("127.0.0.1:4000"),
         );
         assert_eq!(info.client_ip, "127.0.0.1");
+        assert!(!info.via_trusted_proxy);
+    }
+
+    #[test]
+    fn empty_xff_header_fails_closed_without_x_real_ip_fallback() {
+        let mut headers = xff_headers(&[" , "]);
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.77"));
+        let info = extract_client_network(
+            &config(true, "127.0.0.0/8"),
+            &headers,
+            peer("127.0.0.1:4000"),
+        );
+        assert_eq!(info.client_ip, "127.0.0.1");
+        assert_eq!(info.peer_ip, "127.0.0.1");
         assert!(!info.via_trusted_proxy);
     }
 

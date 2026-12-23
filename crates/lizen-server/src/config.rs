@@ -1,11 +1,8 @@
 //! Runtime configuration and master-key parsing helpers.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::ops::Deref;
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
 
 use clap::ValueEnum;
 use lizen_proto::{encode_base64url, MasterKey, MasterKeyRing};
@@ -45,6 +42,8 @@ pub struct ServerConfig {
     pub mode: ServerMode,
     /// Whether `X-Forwarded-For` / `X-Real-IP` headers are trusted.
     pub trust_proxy: bool,
+    /// CIDR allowlist of reverse proxies whose forwarding headers are trusted.
+    pub trusted_proxies: Vec<TrustedCidr>,
     /// Whether the admin session cookie carries the `Secure` attribute.
     pub cookie_secure: bool,
     /// Allowed CORS origins (never `*`).
@@ -60,76 +59,10 @@ impl Default for ServerConfig {
             bind: "127.0.0.1:8080".to_owned(),
             mode: ServerMode::SelfHosted,
             trust_proxy: false,
+            trusted_proxies: default_trusted_proxies(),
             cookie_secure: true,
             cors_origins: Vec::new(),
             ui_dir: None,
-        }
-    }
-}
-
-/// Trusted-proxy allowlist exposed through `ServerConfig::deref`.
-///
-/// `ServerConfig` is a stable public struct literal used by downstream crates
-/// (including the frozen `lizen-sdk-core` test harness), so the new T10 setting
-/// is attached through `Deref` instead of adding a required literal field.
-/// `config.trusted_proxies` continues to read naturally for every caller.
-#[derive(Debug, Clone)]
-pub struct TrustedProxySettings {
-    /// CIDR allowlist of reverse proxies whose forwarding headers are trusted.
-    pub trusted_proxies: Vec<TrustedCidr>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ConfigKey {
-    database_url: String,
-    bind: String,
-    mode: &'static str,
-    ui_dir: Option<PathBuf>,
-}
-
-impl ConfigKey {
-    fn from_config(config: &ServerConfig) -> Self {
-        Self {
-            database_url: config.database_url.clone(),
-            bind: config.bind.clone(),
-            mode: config.mode.as_str(),
-            ui_dir: config.ui_dir.clone(),
-        }
-    }
-}
-
-fn trusted_proxy_registry() -> &'static RwLock<HashMap<ConfigKey, &'static TrustedProxySettings>> {
-    static REGISTRY: OnceLock<RwLock<HashMap<ConfigKey, &'static TrustedProxySettings>>> =
-        OnceLock::new();
-    REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
-}
-
-fn default_trusted_proxy_settings() -> &'static TrustedProxySettings {
-    static DEFAULTS: OnceLock<TrustedProxySettings> = OnceLock::new();
-    DEFAULTS.get_or_init(|| TrustedProxySettings {
-        trusted_proxies: default_trusted_proxies(),
-    })
-}
-
-impl Deref for ServerConfig {
-    type Target = TrustedProxySettings;
-
-    fn deref(&self) -> &Self::Target {
-        trusted_proxy_registry()
-            .read()
-            .ok()
-            .and_then(|registry| registry.get(&ConfigKey::from_config(self)).copied())
-            .unwrap_or_else(default_trusted_proxy_settings)
-    }
-}
-
-impl ServerConfig {
-    /// Registers and exposes the trusted proxy CIDRs for this configuration.
-    pub fn set_trusted_proxies(&mut self, trusted_proxies: Vec<TrustedCidr>) {
-        let key = ConfigKey::from_config(self);
-        let settings = Box::leak(Box::new(TrustedProxySettings { trusted_proxies }));
-        if let Ok(mut registry) = trusted_proxy_registry().write() {
-            registry.insert(key, settings);
         }
     }
 }

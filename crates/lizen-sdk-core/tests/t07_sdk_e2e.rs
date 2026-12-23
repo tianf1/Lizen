@@ -108,6 +108,7 @@ async fn start_server(name: &str) -> TestServer {
         bind: "127.0.0.1:0".to_owned(),
         mode: ServerMode::SelfHosted,
         trust_proxy: false,
+        trusted_proxies: lizen_server::config::default_trusted_proxies(),
         cookie_secure: false,
         cors_origins: Vec::new(),
         ui_dir: None,

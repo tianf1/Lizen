@@ -243,17 +243,16 @@ fn server_config_with_proxies(
     global: &GlobalArgs,
     trusted_proxies: Vec<TrustedCidr>,
 ) -> Result<ServerConfig, CliError> {
-    let mut config = ServerConfig {
+    Ok(ServerConfig {
         database_url: global.database_url.clone(),
         bind: global.bind.clone(),
         mode: global.mode,
         trust_proxy: global.trust_proxy,
+        trusted_proxies,
         cookie_secure: global.cookie_secure,
         cors_origins: parse_cors_origins(&global.cors_origins).map_err(CliError::Config)?,
         ui_dir: global.ui_dir.clone(),
-    };
-    config.set_trusted_proxies(trusted_proxies);
-    Ok(config)
+    })
 }
 
 fn server_config(global: &GlobalArgs) -> Result<ServerConfig, CliError> {
@@ -620,39 +619,36 @@ async fn doctor(global: &GlobalArgs, args: &DoctorArgs) -> Result<(), CliError> 
         }),
     }
 
-    let proxy_trust_check = if global.trust_proxy {
-        match &proxy_parse {
-            Ok(proxies) if !proxies.is_empty() => DoctorCheck {
-                name: "proxy_trust",
-                ok: true,
-                detail: format!(
-                    "enabled ({})",
-                    proxies
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                ),
-            },
-            Ok(_) => DoctorCheck {
-                name: "proxy_trust",
-                ok: false,
-                detail:
-                    "trust_proxy=true requires at least one trusted proxy CIDR (LIZEN_TRUSTED_PROXIES)"
-                        .to_owned(),
-            },
-            Err(error) => DoctorCheck {
-                name: "proxy_trust",
-                ok: false,
-                detail: format!("invalid LIZEN_TRUSTED_PROXIES: {error}"),
-            },
-        }
-    } else {
-        DoctorCheck {
+    let proxy_trust_check = match &proxy_parse {
+        Err(error) => DoctorCheck {
+            name: "proxy_trust",
+            ok: false,
+            detail: format!("invalid LIZEN_TRUSTED_PROXIES: {error}"),
+        },
+        Ok(_) if !global.trust_proxy => DoctorCheck {
             name: "proxy_trust",
             ok: true,
             detail: "disabled (direct TCP peer)".to_owned(),
-        }
+        },
+        Ok(proxies) if !proxies.is_empty() => DoctorCheck {
+            name: "proxy_trust",
+            ok: true,
+            detail: format!(
+                "enabled ({})",
+                proxies
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        },
+        Ok(_) => DoctorCheck {
+            name: "proxy_trust",
+            ok: false,
+            detail:
+                "trust_proxy=true requires at least one trusted proxy CIDR (LIZEN_TRUSTED_PROXIES)"
+                    .to_owned(),
+        },
     };
     checks.push(proxy_trust_check);
 

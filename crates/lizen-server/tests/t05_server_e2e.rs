@@ -125,11 +125,11 @@ async fn start_server(name: &str, adjust: impl FnOnce(&mut ServerConfig)) -> Tes
         bind: "127.0.0.1:0".to_owned(),
         mode: ServerMode::SelfHosted,
         trust_proxy: false,
+        trusted_proxies: lizen_server::config::default_trusted_proxies(),
         cookie_secure: false,
         cors_origins: Vec::new(),
         ui_dir: None,
     };
-    config.set_trusted_proxies(lizen_server::config::default_trusted_proxies());
     adjust(&mut config);
     let app_state = Arc::new(
         AppState::new(
@@ -2104,6 +2104,37 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
         assert_eq!(check["ok"], false, "proxy list {bad_proxy_list:?}");
     }
 
+    let disabled_invalid_proxy_doctor = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--master-key",
+        &k2_text,
+        "--ui-dir",
+        &ui_dir,
+        "--trusted-proxies",
+        "0.0.0.0/0",
+        "doctor",
+        "--json",
+    ]);
+    assert!(!disabled_invalid_proxy_doctor.status.success());
+    let disabled_invalid_report: Value =
+        serde_json::from_slice(&disabled_invalid_proxy_doctor.stdout).expect("doctor JSON");
+    assert_eq!(disabled_invalid_report["ok"], false);
+    let disabled_invalid_check = disabled_invalid_report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "proxy_trust")
+        .expect("proxy_trust check");
+    assert_eq!(disabled_invalid_check["ok"], false);
+    assert!(
+        disabled_invalid_check["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("invalid LIZEN_TRUSTED_PROXIES"),
+        "unexpected detail: {disabled_invalid_check}"
+    );
+
     let bad_serve = run_lizen(&[
         "--database-url",
         db_url_str,
@@ -2134,16 +2165,16 @@ async fn test_app_state_rejects_trust_proxy_without_trusted_cidrs() {
             .expect("migrate"),
     );
     let state_store = Arc::new(InMemoryStateStore::new());
-    let mut config = ServerConfig {
+    let config = ServerConfig {
         database_url: db.url(),
         bind: "127.0.0.1:0".to_owned(),
         mode: ServerMode::SelfHosted,
         trust_proxy: true,
+        trusted_proxies: Vec::new(),
         cookie_secure: false,
         cors_origins: Vec::new(),
         ui_dir: None,
     };
-    config.set_trusted_proxies(Vec::new());
     let error = AppState::new(
         store,
         state_store as Arc<dyn StateStore>,
@@ -2395,9 +2426,8 @@ async fn rpc_call_with_xff(
 async fn test_trusted_proxy_blocks_xff_rate_limit_bypass() {
     let server = start_server("t10-xff-ratelimit", |config| {
         config.trust_proxy = true;
-        config.set_trusted_proxies(
-            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies"),
-        );
+        config.trusted_proxies =
+            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies");
     })
     .await;
     let base = server.base.as_str();
@@ -2445,9 +2475,8 @@ async fn test_trusted_proxy_blocks_xff_rate_limit_bypass() {
 async fn test_trusted_proxy_blacklist_and_network_audit_forensics() {
     let server = start_server("t10-proxy-blacklist", |config| {
         config.trust_proxy = true;
-        config.set_trusted_proxies(
-            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies"),
-        );
+        config.trusted_proxies =
+            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies");
     })
     .await;
     let client = http_client();
@@ -2563,9 +2592,8 @@ async fn test_trusted_proxy_blacklist_and_network_audit_forensics() {
 async fn test_admin_login_lockout_resilience_and_trusted_ip_e2e() {
     let server = start_server("t10-admin-lockout", |config| {
         config.trust_proxy = true;
-        config.set_trusted_proxies(
-            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies"),
-        );
+        config.trusted_proxies =
+            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies");
     })
     .await;
     let base = server.base.as_str();
