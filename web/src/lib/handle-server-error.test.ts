@@ -12,79 +12,47 @@ vi.mock('sonner', () => ({
 
 beforeEach(() => {
   vi.mocked(toastError).mockClear()
+  window.localStorage.setItem('lizen-locale', 'en')
 })
 
 describe('handleServerError', () => {
-  it('shows a generic message when the error is not recognised', () => {
+  it('shows a localized generic message for unknown errors', () => {
     handleServerError(new Error('network'))
 
-    expect(toastError).toHaveBeenCalledWith('Something went wrong!')
+    expect(toastError).toHaveBeenCalledWith('network')
   })
 
-  it('maps a plain object with status 204 to the no-content message', () => {
-    handleServerError({ status: 204 })
-
-    expect(toastError).toHaveBeenCalledWith('No content.')
-  })
-
-  it('prefers the API title when the error is an Axios error with response data', () => {
-    const error = new AxiosError('Bad request')
+  it('maps Lizen API error codes to localized messages', () => {
+    const error = new AxiosError('Unauthorized')
     error.response = {
-      status: 422,
-      data: { title: 'Validation failed' },
+      status: 401,
+      data: {
+        error: {
+          code: 'INVALID_TWO_FACTOR_CODE',
+          message: 'bad totp',
+        },
+      },
     } as AxiosError['response']
 
     handleServerError(error)
 
-    expect(toastError).toHaveBeenCalledWith('Validation failed')
+    expect(toastError).toHaveBeenCalledWith('Invalid authenticator code')
   })
 
-  it('falls back to the generic message when Axios response has no data.title', () => {
-    const error = new AxiosError('Request failed')
-    error.response = {
-      status: 500,
-      data: {},
-    } as AxiosError['response']
-
-    handleServerError(error)
-
-    expect(toastError).toHaveBeenCalledWith('Something went wrong!')
-  })
-
-  it('falls back to the generic message when Axios data.title is an empty string', () => {
+  it('falls back to server message when error code is unmapped', () => {
     const error = new AxiosError('Bad request')
     error.response = {
       status: 400,
-      data: { title: '' },
+      data: {
+        error: {
+          code: 'CUSTOM_CODE',
+          message: 'Custom backend detail',
+        },
+      },
     } as AxiosError['response']
 
     handleServerError(error)
 
-    expect(toastError).toHaveBeenCalledWith('Something went wrong!')
-  })
-
-  it('logs the error to the console in development', () => {
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
-    const err = new Error('logged')
-
-    handleServerError(err)
-
-    expect(log).toHaveBeenCalledTimes(1)
-    expect(log).toHaveBeenCalledWith(err)
-
-    log.mockRestore()
-  })
-
-  it('does not log the error to the console in production', () => {
-    vi.stubEnv('DEV', false)
-
-    const log = vi.spyOn(console, 'log').mockImplementation(() => {})
-    const err = new Error('not logged')
-
-    handleServerError(err)
-
-    expect(log).not.toHaveBeenCalled()
-
-    log.mockRestore()
+    expect(toastError).toHaveBeenCalledWith('Custom backend detail')
   })
 })

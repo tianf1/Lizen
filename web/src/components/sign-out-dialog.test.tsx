@@ -1,12 +1,21 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { render } from 'vitest-browser-react'
 import { userEvent } from 'vitest/browser'
+import { I18nProvider } from '@/context/i18n-provider'
 import { SignOutDialog } from './sign-out-dialog'
 
 const navigate = vi.fn()
 const reset = vi.fn()
+const logoutMock = vi.fn(() => Promise.resolve())
 
-const MOCK_HREF = 'https://app.test/dashboard?tab=1'
+const MOCK_HREF = '/apps'
+
+vi.mock('@/lib/api', () => ({
+  authApi: {
+    logout: () => logoutMock(),
+  },
+}))
 
 vi.mock('@/stores/auth-store', () => ({
   useAuthStore: () => ({
@@ -26,15 +35,22 @@ vi.mock('@tanstack/react-router', async (importOriginal) => {
 describe('SignOutDialog', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    window.localStorage.setItem('lizen-locale', 'en')
   })
 
-  it('calls auth.reset and navigates to sign-in with current location as redirect', async () => {
+  it('calls logout, resets auth, and navigates to sign-in', async () => {
+    const queryClient = new QueryClient()
     const { getByRole } = await render(
-      <SignOutDialog open onOpenChange={vi.fn()} />
+      <QueryClientProvider client={queryClient}>
+        <I18nProvider>
+          <SignOutDialog open onOpenChange={vi.fn()} />
+        </I18nProvider>
+      </QueryClientProvider>
     )
 
     await userEvent.click(getByRole('button', { name: /^Sign out$/i }))
 
+    await vi.waitFor(() => expect(logoutMock).toHaveBeenCalledOnce())
     expect(reset).toHaveBeenCalledOnce()
     expect(navigate).toHaveBeenCalledWith({
       to: '/sign-in',
@@ -43,13 +59,19 @@ describe('SignOutDialog', () => {
     })
   })
 
-  it('does not call reset or navigate when Cancel is clicked', async () => {
+  it('does not call logout when Cancel is clicked', async () => {
+    const queryClient = new QueryClient()
     const { getByRole } = await render(
-      <SignOutDialog open onOpenChange={vi.fn()} />
+      <QueryClientProvider client={queryClient}>
+        <I18nProvider>
+          <SignOutDialog open onOpenChange={vi.fn()} />
+        </I18nProvider>
+      </QueryClientProvider>
     )
 
     await userEvent.click(getByRole('button', { name: /^Cancel$/i }))
 
+    expect(logoutMock).not.toHaveBeenCalled()
     expect(reset).not.toHaveBeenCalled()
     expect(navigate).not.toHaveBeenCalled()
   })

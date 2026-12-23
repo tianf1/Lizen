@@ -1,29 +1,17 @@
-import { AxiosError } from 'axios'
 import { toast } from 'sonner'
+import { extractApiError } from '@/lib/api'
+import { type Locale, translateErrorCode } from '@/context/i18n-provider'
+
+function currentLocale(): Locale {
+  if (typeof window === 'undefined') return 'en'
+  const saved = window.localStorage.getItem('lizen-locale')
+  if (saved === 'zh' || saved === 'en') return saved
+  return (window.navigator.language || '').toLowerCase().startsWith('zh')
+    ? 'zh'
+    : 'en'
+}
 
 export function handleServerError(error: unknown) {
-  if (import.meta.env.DEV) {
-    // eslint-disable-next-line no-console
-    console.log(error)
-  }
-
-  let errMsg = 'Something went wrong!'
-
-  if (
-    error &&
-    typeof error === 'object' &&
-    'status' in error &&
-    Number(error.status) === 204
-  ) {
-    errMsg = 'No content.'
-  }
-
-  if (error instanceof AxiosError) {
-    const title = error.response?.data?.title
-    if (typeof title === 'string' && title.length > 0) {
-      errMsg = title
-    }
-  }
-
-  toast.error(errMsg)
+  const { code, message } = extractApiError(error)
+  toast.error(translateErrorCode(code, message, currentLocale()))
 }
