@@ -1,0 +1,544 @@
+.版本 2
+
+' =====================================================================
+' Lizen SDK for 易语言 (32-bit x86 Windows)
+' 通用安全红线：
+'   1. 全部 Wire v1 加解密/验签/离线租约验签均由 lizen_sdk_core.dll 完成。
+'   2. lizen_sdk_core.dll 为 cdecl 调用约定，.DLL命令 的导出名必须带 @ 前缀。
+'   3. 所有 out_json / out_err_json 堆指针必须且只能经 Lizen_读并释放Utf8指针
+'      读取后调用一次 lizen_string_free；lizen_sdk_version 与 WS 回调参数
+'      event_json 绝不可释放。
+'   4. 源码统一使用 UTF-8；进入 DLL 前由 Win32 MultiByteToWideChar /
+'      WideCharToMultiByte 完成 GBK(936) <-> UTF-8(65001) 转换。
+' =====================================================================
+
+' ------------------------- 13 个状态码常量 -------------------------
+.常量 LIZEN_OK, "0"
+.常量 LIZEN_ERR_INVALID_ARG, "-1"
+.常量 LIZEN_ERR_NETWORK, "-2"
+.常量 LIZEN_ERR_TLS_PIN_MISMATCH, "-3"
+.常量 LIZEN_ERR_CRYPTO_VERIFY, "-4"
+.常量 LIZEN_ERR_SERVER, "-5"
+.常量 LIZEN_ERR_SESSION_KICKED, "-6"
+.常量 LIZEN_ERR_LEASE_INVALID, "-7"
+.常量 LIZEN_ERR_LEASE_EXPIRED, "-8"
+.常量 LIZEN_ERR_HWID_MISMATCH, "-9"
+.常量 LIZEN_ERR_CLOCK_ROLLBACK, "-10"
+.常量 LIZEN_ERR_NO_SESSION, "-11"
+.常量 LIZEN_ERR_INTERNAL_PANIC, "-99"
+
+' ===================== 16 个 C ABI 导出命令 (@ = cdecl) =====================
+
+.DLL命令 lizen_protocol_version, "lizen_sdk_core.dll", "@lizen_protocol_version", 字节型, 公开
+
+.DLL命令 lizen_sdk_version, "lizen_sdk_core.dll", "@lizen_sdk_version", 整数型, 公开
+
+.DLL命令 lizen_string_free, "lizen_sdk_core.dll", "@lizen_string_free", 无返回值, 公开
+    .参数 ptr, 整数型
+
+.DLL命令 lizen_client_create, "lizen_sdk_core.dll", "@lizen_client_create", 整数型, 公开
+    .参数 config_json, 整数型
+    .参数 out_client, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_client_free, "lizen_sdk_core.dll", "@lizen_client_free", 无返回值, 公开
+    .参数 client, 整数型
+
+.DLL命令 lizen_collect_hwid_json, "lizen_sdk_core.dll", "@lizen_collect_hwid_json", 整数型, 公开
+    .参数 client, 整数型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_activate_key, "lizen_sdk_core.dll", "@lizen_activate_key", 整数型, 公开
+    .参数 client, 整数型
+    .参数 license_key, 整数型
+    .参数 allow_rebind, 逻辑型
+    .参数 request_offline_lease, 逻辑型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_register_account, "lizen_sdk_core.dll", "@lizen_register_account", 整数型, 公开
+    .参数 client, 整数型
+    .参数 username, 整数型
+    .参数 email_nullable, 整数型
+    .参数 password, 整数型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_login_account, "lizen_sdk_core.dll", "@lizen_login_account", 整数型, 公开
+    .参数 client, 整数型
+    .参数 username, 整数型
+    .参数 password, 整数型
+    .参数 plan_code_nullable, 整数型
+    .参数 allow_rebind, 逻辑型
+    .参数 request_offline_lease, 逻辑型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_recharge_key, "lizen_sdk_core.dll", "@lizen_recharge_key", 整数型, 公开
+    .参数 client, 整数型
+    .参数 subject_id_nullable, 整数型
+    .参数 license_key, 整数型
+    .参数 password_nullable, 整数型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_heartbeat, "lizen_sdk_core.dll", "@lizen_heartbeat", 整数型, 公开
+    .参数 client, 整数型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_consume_usage, "lizen_sdk_core.dll", "@lizen_consume_usage", 整数型, 公开
+    .参数 client, 整数型
+    .参数 amount, 长整数型
+    .参数 request_id_nullable, 整数型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_logout, "lizen_sdk_core.dll", "@lizen_logout", 整数型, 公开
+    .参数 client, 整数型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_verify_offline_lease, "lizen_sdk_core.dll", "@lizen_verify_offline_lease", 整数型, 公开
+    .参数 client, 整数型
+    .参数 lease_str, 整数型
+    .参数 high_water_ts, 长整数型
+    .参数 max_rollback_jitter_secs, 长整数型
+    .参数 out_json, 整数型, 参考
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_ws_connect, "lizen_sdk_core.dll", "@lizen_ws_connect", 整数型, 公开
+    .参数 client, 整数型
+    .参数 callback, 整数型
+    .参数 user_data, 整数型
+    .参数 out_err_json, 整数型, 参考
+
+.DLL命令 lizen_ws_disconnect, "lizen_sdk_core.dll", "@lizen_ws_disconnect", 整数型, 公开
+    .参数 client, 整数型
+
+' ===================== Win32 编码转换与文本复制 (stdcall，不加 @) =====================
+
+.DLL命令 MultiByteToWideChar, "kernel32.dll", "MultiByteToWideChar", 整数型, 公开
+    .参数 CodePage, 整数型
+    .参数 dwFlags, 整数型
+    .参数 lpMultiByteStr, 整数型
+    .参数 cbMultiByte, 整数型
+    .参数 lpWideCharStr, 整数型
+    .参数 cchWideChar, 整数型
+
+.DLL命令 WideCharToMultiByte, "kernel32.dll", "WideCharToMultiByte", 整数型, 公开
+    .参数 CodePage, 整数型
+    .参数 dwFlags, 整数型
+    .参数 lpWideCharStr, 整数型
+    .参数 cchWideChar, 整数型
+    .参数 lpMultiByteStr, 整数型
+    .参数 cbMultiByte, 整数型
+    .参数 lpDefaultChar, 整数型
+    .参数 lpUsedDefaultChar, 整数型
+
+.DLL命令 lstrcpynA, "kernel32.dll", "lstrcpynA", 整数型, 公开
+    .参数 lpString1, 整数型
+    .参数 lpString2, 整数型
+    .参数 iMaxLength, 整数型
+
+' ===================== 编码转换 / 指针安全读取子程序 =====================
+
+.子程序 Lizen_Ansi转Utf8字节集, 字节集, 公开
+.参数 源文本, 文本型
+.局部变量 源长度, 整数型
+.局部变量 宽字符数, 整数型
+.局部变量 宽缓冲, 字节集
+.局部变量 utf8长度, 整数型
+.局部变量 utf8缓冲, 字节集
+
+源长度 ＝ 取文本长度 (源文本)
+如果真 (源长度 ＝ 0)
+    返回 (取空白字节集 (1))
+如果真结束
+宽字符数 ＝ MultiByteToWideChar (936, 0, 取变量数据地址 (源文本), 源长度, 0, 0)
+如果真 (宽字符数 ≤ 0)
+    返回 (取空白字节集 (1))
+如果真结束
+宽缓冲 ＝ 取空白字节集 (宽字符数 × 2)
+MultiByteToWideChar (936, 0, 取变量数据地址 (源文本), 源长度, 取变量数据地址 (宽缓冲), 宽字符数)
+utf8长度 ＝ WideCharToMultiByte (65001, 0, 取变量数据地址 (宽缓冲), 宽字符数, 0, 0, 0, 0)
+如果真 (utf8长度 ≤ 0)
+    返回 (取空白字节集 (1))
+如果真结束
+' 多分配 1 字节并保持为 0，作为 const char* 的 NUL 结尾
+utf8缓冲 ＝ 取空白字节集 (utf8长度 ＋ 1)
+WideCharToMultiByte (65001, 0, 取变量数据地址 (宽缓冲), 宽字符数, 取变量数据地址 (utf8缓冲), utf8长度, 0, 0)
+返回 (utf8缓冲)
+
+.子程序 Lizen_Utf8指针转Ansi文本, 文本型, 公开
+.参数 utf8指针, 整数型
+.局部变量 宽字符数, 整数型
+.局部变量 宽缓冲, 字节集
+.局部变量 ansi长度, 整数型
+.局部变量 ansi缓冲, 字节集
+.局部变量 结果文本, 文本型
+
+如果真 (utf8指针 ＝ 0)
+    返回 (“”)
+如果真结束
+' -1 表示源字符串包含结尾 NUL
+宽字符数 ＝ MultiByteToWideChar (65001, 0, utf8指针, -1, 0, 0)
+如果真 (宽字符数 ≤ 1)
+    返回 (“”)
+如果真结束
+宽缓冲 ＝ 取空白字节集 (宽字符数 × 2)
+MultiByteToWideChar (65001, 0, utf8指针, -1, 取变量数据地址 (宽缓冲), 宽字符数)
+ansi长度 ＝ WideCharToMultiByte (936, 0, 取变量数据地址 (宽缓冲), -1, 0, 0, 0, 0)
+如果真 (ansi长度 ≤ 1)
+    返回 (“”)
+如果真结束
+ansi缓冲 ＝ 取空白字节集 (ansi长度)
+WideCharToMultiByte (936, 0, 取变量数据地址 (宽缓冲), -1, 取变量数据地址 (ansi缓冲), ansi长度, 0, 0)
+结果文本 ＝ 取空白文本 (ansi长度 ＋ 1)
+lstrcpynA (取变量数据地址 (结果文本), 取变量数据地址 (ansi缓冲), ansi长度 ＋ 1)
+返回 (结果文本)
+
+.子程序 Lizen_读并释放Utf8指针, 文本型, 公开
+.参数 utf8指针, 整数型
+.局部变量 结果文本, 文本型
+
+如果真 (utf8指针 ＝ 0)
+    返回 (“”)
+如果真结束
+结果文本 ＝ Lizen_Utf8指针转Ansi文本 (utf8指针)
+lizen_string_free (utf8指针)
+返回 (结果文本)
+
+.子程序 Lizen_取协议版本, 字节型, 公开
+返回 (lizen_protocol_version ())
+
+.子程序 Lizen_取SDK版本, 文本型, 公开
+' lizen_sdk_version 返回静态只读指针，只读不释放
+返回 (Lizen_Utf8指针转Ansi文本 (lizen_sdk_version ()))
+
+' ===================== 封装类：Lizen客户端 =====================
+
+.程序集 Lizen客户端, , "0"
+.程序集变量 句柄, 整数型
+.程序集变量 回调指针, 整数型
+.程序集变量 最后状态, 整数型
+.程序集变量 最后错误, 文本型
+
+.子程序 _初始化, , 公开
+句柄 ＝ 0
+回调指针 ＝ 0
+最后状态 ＝ #LIZEN_OK
+最后错误 ＝ “”
+
+.子程序 _销毁, , 公开
+销毁 ()
+
+.子程序 初始化, 逻辑型, 公开
+.参数 config文本, 文本型
+.局部变量 utf8配置, 字节集
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ≠ 0)
+    销毁 ()
+如果真结束
+utf8配置 ＝ Lizen_Ansi转Utf8字节集 (config文本)
+错误指针 ＝ 0
+状态 ＝ lizen_client_create (取变量数据地址 (utf8配置), 句柄, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (假)
+如果真结束
+最后错误 ＝ “”
+返回 (真)
+
+.子程序 取硬件指纹, 文本型, 公开
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_collect_hwid_json (句柄, 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 卡密激活, 文本型, 公开
+.参数 卡密文本, 文本型
+.参数 允许换绑, 逻辑型, 可空
+.参数 请求离线租约, 逻辑型, 可空
+.局部变量 utf8卡密, 字节集
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+utf8卡密 ＝ Lizen_Ansi转Utf8字节集 (卡密文本)
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_activate_key (句柄, 取变量数据地址 (utf8卡密), 允许换绑, 请求离线租约, 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 账号注册, 文本型, 公开
+.参数 用户名, 文本型
+.参数 邮箱, 文本型, 可空
+.参数 密码, 文本型
+.局部变量 utf8用户名, 字节集
+.局部变量 utf8邮箱, 字节集
+.局部变量 utf8密码, 字节集
+.局部变量 邮箱指针, 整数型
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+utf8用户名 ＝ Lizen_Ansi转Utf8字节集 (用户名)
+utf8密码 ＝ Lizen_Ansi转Utf8字节集 (密码)
+如果真 (邮箱 ＝ “”)
+    邮箱指针 ＝ 0
+否则
+    utf8邮箱 ＝ Lizen_Ansi转Utf8字节集 (邮箱)
+    邮箱指针 ＝ 取变量数据地址 (utf8邮箱)
+如果真结束
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_register_account (句柄, 取变量数据地址 (utf8用户名), 邮箱指针, 取变量数据地址 (utf8密码), 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 账号登录, 文本型, 公开
+.参数 用户名, 文本型
+.参数 密码, 文本型
+.参数 计划代码, 文本型, 可空
+.参数 允许换绑, 逻辑型, 可空
+.参数 请求离线租约, 逻辑型, 可空
+.局部变量 utf8用户名, 字节集
+.局部变量 utf8密码, 字节集
+.局部变量 utf8计划, 字节集
+.局部变量 计划指针, 整数型
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+utf8用户名 ＝ Lizen_Ansi转Utf8字节集 (用户名)
+utf8密码 ＝ Lizen_Ansi转Utf8字节集 (密码)
+如果真 (计划代码 ＝ “”)
+    计划指针 ＝ 0
+否则
+    utf8计划 ＝ Lizen_Ansi转Utf8字节集 (计划代码)
+    计划指针 ＝ 取变量数据地址 (utf8计划)
+如果真结束
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_login_account (句柄, 取变量数据地址 (utf8用户名), 取变量数据地址 (utf8密码), 计划指针, 允许换绑, 请求离线租约, 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 卡密充值, 文本型, 公开
+.参数 卡密文本, 文本型
+.参数 用户ID, 文本型, 可空
+.参数 密码, 文本型, 可空
+.局部变量 utf8卡密, 字节集
+.局部变量 utf8用户ID, 字节集
+.局部变量 utf8密码, 字节集
+.局部变量 用户ID指针, 整数型
+.局部变量 密码指针, 整数型
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+utf8卡密 ＝ Lizen_Ansi转Utf8字节集 (卡密文本)
+如果真 (用户ID ＝ “”)
+    用户ID指针 ＝ 0
+否则
+    utf8用户ID ＝ Lizen_Ansi转Utf8字节集 (用户ID)
+    用户ID指针 ＝ 取变量数据地址 (utf8用户ID)
+如果真结束
+如果真 (密码 ＝ “”)
+    密码指针 ＝ 0
+否则
+    utf8密码 ＝ Lizen_Ansi转Utf8字节集 (密码)
+    密码指针 ＝ 取变量数据地址 (utf8密码)
+如果真结束
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_recharge_key (句柄, 用户ID指针, 取变量数据地址 (utf8卡密), 密码指针, 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 心跳, 文本型, 公开
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_heartbeat (句柄, 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 扣减次数, 文本型, 公开
+.参数 次数, 长整数型
+.参数 请求ID, 文本型, 可空
+.局部变量 utf8请求ID, 字节集
+.局部变量 请求ID指针, 整数型
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+如果真 (请求ID ＝ “”)
+    请求ID指针 ＝ 0
+否则
+    utf8请求ID ＝ Lizen_Ansi转Utf8字节集 (请求ID)
+    请求ID指针 ＝ 取变量数据地址 (utf8请求ID)
+如果真结束
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_consume_usage (句柄, 次数, 请求ID指针, 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 登出, 文本型, 公开
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_logout (句柄, 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 校验离线租约, 文本型, 公开
+.参数 租约文本, 文本型
+.参数 高水位时间, 长整数型, 可空
+.参数 最大回拨抖动秒数, 长整数型, 可空
+.局部变量 utf8租约, 字节集
+.局部变量 输出指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (“”)
+如果真结束
+utf8租约 ＝ Lizen_Ansi转Utf8字节集 (租约文本)
+输出指针 ＝ 0
+错误指针 ＝ 0
+状态 ＝ lizen_verify_offline_lease (句柄, 取变量数据地址 (utf8租约), 高水位时间, 最大回拨抖动秒数, 输出指针, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (“”)
+如果真结束
+最后错误 ＝ “”
+返回 (Lizen_读并释放Utf8指针 (输出指针))
+
+.子程序 连接推送回调, 逻辑型, 公开
+.参数 回调子程序指针, 整数型
+.局部变量 错误指针, 整数型
+.局部变量 状态, 整数型
+
+如果真 (句柄 ＝ 0)
+    返回 (假)
+如果真结束
+' 先停止并等待旧 WS 线程 join，再替换回调指针
+lizen_ws_disconnect (句柄)
+回调指针 ＝ 回调子程序指针
+错误指针 ＝ 0
+状态 ＝ lizen_ws_connect (句柄, 回调指针, 0, 错误指针)
+最后状态 ＝ 状态
+如果真 (状态 ≠ #LIZEN_OK)
+    回调指针 ＝ 0
+    最后错误 ＝ Lizen_读并释放Utf8指针 (错误指针)
+    返回 (假)
+如果真结束
+最后错误 ＝ “”
+返回 (真)
+
+.子程序 断开推送回调, 逻辑型, 公开
+如果真 (句柄 ≠ 0)
+    lizen_ws_disconnect (句柄)
+如果真结束
+回调指针 ＝ 0
+返回 (真)
+
+.子程序 取最后状态, 整数型, 公开
+返回 (最后状态)
+
+.子程序 取最后错误, 文本型, 公开
+返回 (最后错误)
+
+.子程序 销毁, , 公开
+如果真 (句柄 ＝ 0)
+    返回 ()
+如果真结束
+' 析构顺序严格要求：先断开 WS 并等待线程返回，再释放客户端句柄
+lizen_ws_disconnect (句柄)
+回调指针 ＝ 0
+lizen_client_free (句柄)
+句柄 ＝ 0
