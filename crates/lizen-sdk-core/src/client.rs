@@ -29,7 +29,6 @@ use crate::transport::{read_ws_text, Transport};
 
 const WS_HANDSHAKE_GRACE_MS: u64 = 1_000;
 const WS_PUSH_MAX_SKEW_SECS: u64 = 300;
-const WS_RECENT_SIGNATURE_LIMIT: usize = 64;
 
 #[derive(Serialize)]
 struct WireRequest<'a, T: Serialize> {
@@ -131,7 +130,8 @@ struct ClientInner {
     session_ops: Mutex<()>,
     clock_offset_secs: AtomicI64,
     hwid_override: RwLock<Option<HwidFactors>>,
-    recent_push_sigs: Mutex<VecDeque<String>>,
+    recent_push_sigs: Mutex<VecDeque<(i64, String)>>,
+    in_ws_callback: AtomicBool,
 }
 
 impl ClientInner {
@@ -187,17 +187,15 @@ impl ClientInner {
         }))
     }
 
-    fn accept_push_signature(&self, signature: &str) -> bool {
+    fn accept_push_signature(&self, signature: &str, timestamp: i64, now: i64) -> bool {
         let Ok(mut recent) = self.recent_push_sigs.lock() else {
             return false;
         };
-        if recent.iter().any(|known| known == signature) {
+        recent.retain(|(known_ts, _)| known_ts.abs_diff(now) <= WS_PUSH_MAX_SKEW_SECS);
+        if recent.iter().any(|(_, known)| known == signature) {
             return false;
         }
-        if recent.len() >= WS_RECENT_SIGNATURE_LIMIT {
-            recent.pop_front();
-        }
-        recent.push_back(signature.to_owned());
+        recent.push_back((timestamp, signature.to_owned()));
         true
     }
 }
@@ -262,6 +260,7 @@ impl LizenClient {
                 clock_offset_secs: AtomicI64::new(0),
                 hwid_override: RwLock::new(None),
                 recent_push_sigs: Mutex::new(VecDeque::new()),
+                in_ws_callback: AtomicBool::new(false),
             }),
             ws: Mutex::new(None),
             ws_lifecycle: Mutex::new(()),
@@ -592,6 +591,11 @@ impl LizenClient {
     where
         F: Fn(&str) + Send + Sync + 'static,
     {
+        if self.inner.in_ws_callback.load(Ordering::SeqCst) {
+            return Err(SdkError::InvalidArgument(
+                "ws_connect cannot be called synchronously from the WS callback thread".to_owned(),
+            ));
+        }
         let lifecycle_guard = self.lock_ws_lifecycle();
         self.stop_ws_runtime();
 
@@ -664,7 +668,7 @@ impl LizenClient {
                     if !frame_matches_session(&inner, &frame) {
                         continue;
                     }
-                    if !inner.accept_push_signature(&frame.sig) {
+                    if !inner.accept_push_signature(&frame.sig, frame.ts, now) {
                         continue;
                     }
                     let is_kick = frame.command == lizen_proto::HeartbeatCommand::Kick;
@@ -675,9 +679,11 @@ impl LizenClient {
                         continue;
                     };
                     let callback_ref = &callback;
+                    inner.in_ws_callback.store(true, Ordering::SeqCst);
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         callback_ref(&event_json);
                     }));
+                    inner.in_ws_callback.store(false, Ordering::SeqCst);
                     if is_kick {
                         break;
                     }
@@ -727,6 +733,10 @@ impl LizenClient {
 
     /// Stops the background WebSocket thread and closes its socket.
     pub fn ws_disconnect(&self) -> Result<(), SdkError> {
+        if self.inner.in_ws_callback.load(Ordering::SeqCst) {
+            self.signal_stop_current_runtime();
+            return Ok(());
+        }
         let lifecycle_guard = self.lock_ws_lifecycle();
         self.stop_ws_runtime();
         drop(lifecycle_guard);
@@ -759,6 +769,17 @@ impl LizenClient {
         shutdown_ws_socket(&runtime.shutdown);
         if thread::current().id() != runtime.handle.thread().id() {
             let _ = runtime.handle.join();
+        }
+    }
+
+    fn signal_stop_current_runtime(&self) {
+        let guard = match self.ws.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(runtime) = guard.as_ref() {
+            runtime.stop.store(true, Ordering::SeqCst);
+            shutdown_ws_socket(&runtime.shutdown);
         }
     }
 

@@ -12,6 +12,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 use serde::Serialize;
+use zeroize::Zeroizing;
 
 use crate::client::LizenClient as SdkClient;
 use crate::config::SdkConfig;
@@ -142,7 +143,10 @@ fn write_string_out(out: *mut *mut c_char, value: &str) {
 
 const MAX_FFI_STRING_BYTES: usize = 1024 * 1024;
 
-fn optional_string(ptr: *const c_char, argument: &str) -> Result<Option<String>, SdkError> {
+fn optional_string(
+    ptr: *const c_char,
+    argument: &str,
+) -> Result<Option<Zeroizing<String>>, SdkError> {
     if ptr.is_null() {
         return Ok(None);
     }
@@ -156,10 +160,10 @@ fn optional_string(ptr: *const c_char, argument: &str) -> Result<Option<String>,
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| SdkError::InvalidArgument(format!("{argument} is not valid UTF-8")))?;
-    Ok(Some(text.to_owned()))
+    Ok(Some(Zeroizing::new(text.to_owned())))
 }
 
-fn required_string(ptr: *const c_char, argument: &str) -> Result<String, SdkError> {
+fn required_string(ptr: *const c_char, argument: &str) -> Result<Zeroizing<String>, SdkError> {
     optional_string(ptr, argument)?
         .ok_or_else(|| SdkError::InvalidArgument(format!("{argument} must not be NULL")))
 }
@@ -425,9 +429,11 @@ pub extern "C" fn lizen_register_account(
         let username = required_string(username, "username")?;
         let email = optional_string(email_nullable, "email")?;
         let password = required_string(password, "password")?;
-        let value = client
-            .inner
-            .register_account(&username, email.as_deref(), &password)?;
+        let value = client.inner.register_account(
+            &username,
+            email.as_ref().map(|value| value.as_str()),
+            &password,
+        )?;
         to_json(&value)
     })
 }
@@ -453,7 +459,7 @@ pub extern "C" fn lizen_login_account(
         let value = client.inner.login_account(
             &username,
             &password,
-            plan_code.as_deref(),
+            plan_code.as_ref().map(|value| value.as_str()),
             allow_rebind,
             request_offline_lease,
         )?;
@@ -482,9 +488,11 @@ pub extern "C" fn lizen_recharge_key(
         };
         let license_key = required_string(license_key, "license_key")?;
         let password = optional_string(password_nullable, "password")?;
-        let value = client
-            .inner
-            .recharge_key(subject_id, &license_key, password.as_deref())?;
+        let value = client.inner.recharge_key(
+            subject_id,
+            &license_key,
+            password.as_ref().map(|value| value.as_str()),
+        )?;
         to_json(&value)
     })
 }
@@ -515,7 +523,9 @@ pub extern "C" fn lizen_consume_usage(
     guard_json(out_json, out_err_json, || {
         let client = client_ref(client)?;
         let request_id = optional_string(request_id_nullable, "request_id")?;
-        let value = client.inner.consume_usage(amount, request_id.as_deref())?;
+        let value = client
+            .inner
+            .consume_usage(amount, request_id.as_ref().map(|value| value.as_str()))?;
         to_json(&value)
     })
 }

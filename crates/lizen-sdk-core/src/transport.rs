@@ -4,9 +4,10 @@
 //! real SPKI certificate pinning on top of full `WebPKI` validation.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs as _};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs as _};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use lizen_proto::ct_eq_bytes;
@@ -78,6 +79,13 @@ impl TransportStream {
         match self {
             Self::Plain(stream) => stream.set_read_timeout(timeout),
             Self::Tls(stream) => stream.sock.set_read_timeout(timeout),
+        }
+    }
+
+    pub(crate) fn set_write_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.set_write_timeout(timeout),
+            Self::Tls(stream) => stream.sock.set_write_timeout(timeout),
         }
     }
 }
@@ -223,7 +231,15 @@ impl Transport {
         );
         request.extend_from_slice(body);
 
+        let deadline = Instant::now() + self.timeout;
         let (mut stream, mismatch) = self.connect_stream(&url)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| SdkError::Network("HTTP request timed out".to_owned()))?;
+        stream
+            .set_write_timeout(Some(remaining))
+            .map_err(|error| SdkError::Network(format!("set HTTP write timeout: {error}")))?;
         let write_result = stream.write_all(&request).and_then(|()| stream.flush());
         if let Err(error) = write_result {
             return Err(if mismatch.load(Ordering::SeqCst) {
@@ -233,20 +249,33 @@ impl Transport {
             });
         }
         let mut response_bytes = Vec::new();
-        let read_result = stream
-            .take((MAX_HTTP_RESPONSE_BYTES + 1) as u64)
-            .read_to_end(&mut response_bytes);
-        if let Err(error) = read_result {
-            return Err(if mismatch.load(Ordering::SeqCst) {
-                SdkError::TlsPinMismatch
-            } else {
-                SdkError::Network(format!("HTTP read failed: {error}"))
-            });
-        }
-        if response_bytes.len() > MAX_HTTP_RESPONSE_BYTES {
-            return Err(SdkError::Network(
-                "HTTP response exceeds size limit".to_owned(),
-            ));
+        let mut buffer = [0u8; 8 * 1024];
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or_else(|| SdkError::Network("HTTP response timed out".to_owned()))?;
+            stream
+                .set_read_timeout(Some(remaining))
+                .map_err(|error| SdkError::Network(format!("set HTTP read timeout: {error}")))?;
+            match stream.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => {
+                    if response_bytes.len().saturating_add(count) > MAX_HTTP_RESPONSE_BYTES {
+                        return Err(SdkError::Network(
+                            "HTTP response exceeds size limit".to_owned(),
+                        ));
+                    }
+                    response_bytes.extend_from_slice(buffer.get(..count).unwrap_or(&[]));
+                }
+                Err(error) => {
+                    return Err(if mismatch.load(Ordering::SeqCst) {
+                        SdkError::TlsPinMismatch
+                    } else {
+                        SdkError::Network(format!("HTTP read failed: {error}"))
+                    });
+                }
+            }
         }
         let response = parse_http_response(&response_bytes)?;
         if response.status != 200 {
@@ -335,10 +364,7 @@ impl Transport {
 
     fn connect_tcp(&self, host: &str, port: u16) -> Result<TcpStream, SdkError> {
         let deadline = Instant::now() + self.timeout;
-        let addresses: Vec<_> = (host, port)
-            .to_socket_addrs()
-            .map_err(|error| SdkError::Network(format!("DNS resolution failed: {error}")))?
-            .collect();
+        let addresses = resolve_host_bounded(host, port, deadline)?;
         if addresses.is_empty() {
             return Err(SdkError::Network(
                 "DNS resolution returned no addresses".to_owned(),
@@ -438,6 +464,37 @@ impl Transport {
             TransportStream::Tls(Box::new(StreamOwned { conn, sock })),
             mismatch,
         ))
+    }
+}
+
+fn resolve_host_bounded(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> Result<Vec<SocketAddr>, SdkError> {
+    let bare_host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare_host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| SdkError::Network("DNS resolution timed out".to_owned()))?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let host_owned = host.to_owned();
+    thread::Builder::new()
+        .name("lizen-sdk-dns".to_owned())
+        .spawn(move || {
+            let result = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(Iterator::collect::<Vec<_>>);
+            let _ = tx.send(result);
+        })
+        .map_err(|error| SdkError::Network(format!("DNS worker spawn failed: {error}")))?;
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(addresses)) => Ok(addresses),
+        Ok(Err(error)) => Err(SdkError::Network(format!("DNS resolution failed: {error}"))),
+        Err(_) => Err(SdkError::Network("DNS resolution timed out".to_owned())),
     }
 }
 

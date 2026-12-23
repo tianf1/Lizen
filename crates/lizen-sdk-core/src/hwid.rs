@@ -172,7 +172,7 @@ fn probe_cpu_sig() -> Option<Zeroizing<String>> {
 #[cfg(target_os = "macos")]
 fn probe_disk_serial() -> Option<Zeroizing<String>> {
     let output = command_output("diskutil", &["info", "/"])?;
-    let lower = output.to_ascii_lowercase();
+    let lower = Zeroizing::new(output.to_ascii_lowercase());
     if lower.contains("removable media: yes") || lower.contains("internal: no") {
         return None;
     }

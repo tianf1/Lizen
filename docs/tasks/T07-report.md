@@ -20,7 +20,7 @@
 | `crates/lizen-sdk-core/src/client.rs` | 新增 | `LizenClient` 线程安全会话、加密 RPC、时钟纠偏、心跳轮换、离线租约、WS 后台线程、零化与 Drop |
 | `crates/lizen-sdk-core/src/ffi.rs` | 新增 | 16 个 `extern "C"` 导出、状态码、空指针/UTF-8/JSON 防护、每处 `unsafe` 的 `SAFETY` 注释、全量 `catch_unwind` |
 | `crates/lizen-sdk-core/include/lizen_core.h` | 新增 | C99/C11 兼容 opaque handle、状态码、回调与全部函数声明，含 C++ `extern "C"` 保护 |
-| `crates/lizen-sdk-core/tests/t07_sdk_e2e.rs` | 新增 | 6 组真实 TCP `lizen-server` + SQLite + `InMemoryStateStore` E2E，覆盖 Rust API 与直接 C ABI 调用 |
+| `crates/lizen-sdk-core/tests/t07_sdk_e2e.rs` | 新增 | 7 组真实 TCP `lizen-server` + SQLite + `InMemoryStateStore` E2E，覆盖 Rust API、直接 C ABI 与并发 WebSocket 生命周期回归 |
 | `docs/tasks/T07-report.md` | 新增 | 本交付报告与完整验收输出 |
 
 未修改 `web/**`、`crates/lizen-proto/**`、`crates/lizen-domain/**`、`crates/lizen-storage/**`、`crates/lizen-server/**`、`crates/lizen-cloudfn/**`、`crates/lizen-payments/**`、协议/架构/硬化文档、`SECURITY.md`、`AGENTS.md` 或 `clippy.toml`。
@@ -34,6 +34,7 @@
 - WebSocket 使用 `tungstenite` 同步 `Read + Write` 接口承载在自定义 `TransportStream` 上；TLS 由同一 `rustls` 配置完成，后台读取线程仅依赖 `std::thread`。
 - `tokio`、`lizen-server`、`lizen-storage`、`reqwest`、`axum`、`lizen-domain` 仅存在于 `[dev-dependencies]`，不进入 `staticlib`/`cdylib` 生产依赖图。
 - 选择不引入 `ureq`/`reqwest` 同步客户端，避免额外异步运行时或 HTTP 依赖进入 normal 图。直接 normal 依赖为 `lizen-proto`、`rustls`、`serde`、`serde_json`、`sha2`、`thiserror`、`tungstenite`、`url`、`uuid`、`webpki-roots`、`zeroize`。
+- HTTP RPC 使用整体 `timeout_ms` deadline 动态约束每次写/读；DNS 解析放入受 `timeout_ms` 有界等待的专用线程，IP 字面量直接构造地址，避免解析器卡死拖住 RPC 或 WS 超时回收。
 
 ### 2.2 TLS（SPKI Pinning）
 
@@ -49,7 +50,7 @@
 ### 2.3 跨平台多因子 HWID
 
 - 原始值绝不上报或写入日志；全部探针直接返回 `Option<Zeroizing<String>>`，仅用于本地 `lizen_proto::build_hwid_factors` 的加盐 HMAC-SHA256 摘要，随后清零。命令的 `stdout`/`stderr`、解析中间副本、自定义因子克隆与 `fallback_host` 主机名均纳入 `Zeroizing`，不再只清零裁剪副本。
-- macOS：`ioreg -rd1 -c IOPlatformExpertDevice` 提取 `IOPlatformUUID` / `IOPlatformSerialNumber`，`sysctl` 提取 CPU 品牌，`diskutil info /` 排除 `Removable Media: yes` 与 `Internal: no` 后提取卷 UUID。
+- macOS：`ioreg -rd1 -c IOPlatformExpertDevice` 提取 `IOPlatformUUID` / `IOPlatformSerialNumber`，`sysctl` 提取 CPU 品牌，`diskutil info /` 先把输出整体小写副本也纳入 `Zeroizing`，排除 `Removable Media: yes` 与 `Internal: no` 后提取卷 UUID。
 - Linux：`/sys/class/dmi/id/product_uuid`、`/etc/machine-id`（回退 `/var/lib/dbus/machine-id`）、`/proc/cpuinfo` 型号与 flags 摘要、根挂载点的非 USB block 设备 serial/wwid/dm UUID；对 `dm-*` 额外检查 `slaves` 底层设备路径是否位于 USB 总线。
 - Windows：`HKLM\SOFTWARE\Microsoft\Cryptography` 的 `MachineGuid`、PowerShell/CIM SMBIOS UUID、`PROCESSOR_IDENTIFIER` + 逻辑处理器数、通过 `Win32_LogicalDiskToPartition` / `Win32_DiskDriveToDiskPartition` 关联 C: 的系统盘物理序列号并排除 `InterfaceType=USB`。
 - 所有探针失败时静默跳过；至少一项有效。全部为空时使用带 OS/架构/主机名域分离特征的 `fallback_host` 因子。
@@ -66,9 +67,9 @@
 
 ### 2.5 WebSocket 推送与 C 回调
 
-- `ws_connect` / `ws_disconnect` 由 `ws_lifecycle` 互斥锁串行化；每次 `ws_connect` 先完整停止并 join 旧运行时，再在加密 RPC 操作锁内取得 15 秒票据。TCP 连接建立后、TLS/HTTP Upgrade 之前就登记取消句柄；超时/错误路径设置停止标志、shutdown 套接字并 join 线程，不再 detach `JoinHandle`。
+- `ws_connect` / `ws_disconnect` 由 `ws_lifecycle` 互斥锁串行化；每次 `ws_connect` 先完整停止并 join 旧运行时，再在加密 RPC 操作锁内取得 15 秒票据。TCP 连接建立后、TLS/HTTP Upgrade 之前就登记取消句柄；超时/错误路径设置停止标志、shutdown 套接字并 join 线程，不再 detach `JoinHandle`。回调执行期间设置 `in_ws_callback` 标志：回调内调用 `ws_disconnect` 仅发送停止/shutdown 信号并立即返回，不获取生命周期锁/不 join 自身；回调内调用 `ws_connect` 返回 `InvalidArgument`，避免与外部 join 形成互等死锁。
 - 成功路径才把 `WsRuntime` 发布到 `Option`；并发 `ws_connect` 不会覆盖旧运行时，`ws_disconnect`/`Drop` 总能停止并 join 当前线程。
-- 读取帧后严格解析 `{v, type, app_id, session_id, command, ts, payload, sig}`，按 T05 `docs/tasks/T05-report.md` §3.6 构造转录本并 `verify_strict`；失败帧直接丢弃。补充客户端缓解：`kick` 必须携带非空 `session_id`、推送 `ts` 必须在本地校准时钟 ±300 秒内、最近 64 个已验签签名去重，且帧会话必须匹配本地活跃会话。
+- 读取帧后严格解析 `{v, type, app_id, session_id, command, ts, payload, sig}`，按 T05 `docs/tasks/T05-report.md` §3.6 构造转录本并 `verify_strict`；失败帧直接丢弃。补充客户端缓解：`kick` 必须携带非空 `session_id`、推送 `ts` 必须在本地校准时钟 ±300 秒内、按 ±300 秒时间窗保留全部已接受签名做 TTL 去重（非固定条数 FIFO），且帧会话必须匹配本地活跃会话。
 - 验签通过且通过新鲜度/会话/重放检查后，`command == "kick"` 先清空本地会话再序列化事件并回调宿主，随后退出线程。
 - `ws_disconnect` 通过停止标志 + 克隆的 TCP shutdown 句柄唤醒阻塞读取并 join 线程；重复调用与空客户端安全。回调在后台线程执行，头文件明确 `event_json` 仅回调期有效、`user_data` 生命周期与禁止回调内同步重入 SDK 生命周期 API。
 - 说明：T05 协议签名转录本本身不包含 `session_id`，T07 Allowed Paths 无法修改 `lizen-server`/`lizen-proto`；上述客户端缓解可阻止缺省会话 `kick`、陈旧/重复帧和跨会话误匹配，协议级将 `session_id` 纳入签名需后续 T05/protocol 变更。
@@ -109,7 +110,7 @@
 | `int32_t lizen_ws_disconnect(LizenClient*)` | 停止并 join WS 线程，可重复调用 |
 
 - 所有导出函数整个执行体（参数/输出槽预检、业务调用、JSON 序列化、错误写入）均包裹 `catch_unwind`，包括版本查询函数；panic 返回 `-99` 与 `INTERNAL_PANIC` 错误 JSON。普通 `SdkError::Internal` 不再伪装为 panic，映射为通用稳定错误 `-5` 且 JSON `code="INTERNAL"`。
-- 所有非 nullable 输入/输出空指针均返回 `-1`/错误 JSON（`out_err_json` 本身为空时至少返回 `-1`）；非法 UTF-8、非法 JSON、非法 UUID 均不崩溃；FFI 字符串输入统一限制 1 MiB。
+- 所有非 nullable 输入/输出空指针均返回 `-1`/错误 JSON（`out_err_json` 本身为空时至少返回 `-1`）；非法 UTF-8、非法 JSON、非法 UUID 均不崩溃；FFI 字符串输入统一限制 1 MiB，且所有 FFI 自有字符串副本（含卡密、密码）使用 `Zeroizing<String>` 并在返回前清零。
 - 头文件明确 `lizen_sdk_version()` 静态不可释放、回调 `event_json` 仅回调期只读不可释放、输出字符串 exactly-once `lizen_string_free`、client exactly-once `lizen_client_free`、回调线程与 `user_data` 生命周期、禁止 C++ 异常/longjmp 与禁止回调内同步重入生命周期 API。
 - 每处 `unsafe` 块（包括 FFI 单元测试）均附 `// SAFETY:` 说明；`src/` 中除 `ffi.rs` 外的所有模块均 `#![forbid(unsafe_code)]`，crate 根 `#![deny(unsafe_code)]` 且 `ffi.rs` 才有 `#![allow(unsafe_code)]`。
 - 生产代码无 `unwrap()`、`expect()`、`panic!()`；单元测试内的这类断言仅位于 `#[cfg(test)]`。
@@ -129,6 +130,7 @@
 | P3 `client_version` CRLF 头注入 / HTTP+Pin 静默降级 | `client_version` 限可见 ASCII；非空 `spki_pins` 要求 `https://`。 |
 | P3 磁盘探针语义 | macOS 排除 `Internal: no`；Linux 检查 dm `slaves` 的 USB 路径；Windows 改用 C: 关联物理磁盘序列号并排除 USB。 |
 | P3 测试缺口 | 单元 22、E2E 7；C99/C11/C++11 头文件编译；并发 WS、panic 注入、非法参数与配置拒绝回归。 |
+| 复核残留修复 | 回调内 `ws_disconnect` 的停止信号路径消除 lifecycle/join 互等；FFI 输入副本统一 `Zeroizing`；重放缓存改为时间窗 TTL；macOS 小写扫描副本零化；DNS 有界等待；HTTP 整体 deadline；报告 E2E 数量同步为 7。 |
 
 ## 3. 分支与文件范围确认
 
@@ -153,12 +155,12 @@ docs/tasks/T07-report.md
 
 ## 4. 验收命令完整输出
 
-所有命令在审计修复完成后重新执行，退出码均为 `0`。
+所有命令在全部审计修复完成后重新执行，退出码均为 `0`。
 
 ### 4.1 `cargo test --workspace`
 
 ```text
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.66s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.62s
      Running unittests src/lib.rs (target/debug/build/lizen-cloudfn/7906f587c362c6b1/out/lizen_cloudfn-7906f587c362c6b1)
 
 running 1 test
@@ -170,15 +172,15 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 8 tests
 test codec::tests::protocol_enum_codecs_round_trip ... ok
-test enums::tests::round_trips_every_enum_through_its_stable_string ... ok
 test services::session::tests::semver_comparator_handles_prefixes_and_missing_components ... ok
 test tests::supports_proto_v1 ... ok
+test enums::tests::round_trips_every_enum_through_its_stable_string ... ok
 test services::auth::tests::totp_generates_uri_and_verifies_with_plus_minus_one_step ... ok
 test services::licensing::tests::license_generator_format_charset_and_uniqueness ... ok
 test services::auth::tests::argon2id_hash_and_verify_round_trip ... ok
 test services::auth::tests::production_argon2id_params_match_protocol ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.17s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.90s
 
      Running unittests src/lib.rs (target/debug/build/lizen-payments/682d49e47ff0a21f/out/lizen_payments-682d49e47ff0a21f)
 
@@ -200,22 +202,22 @@ test license_key_and_token_hashing_and_ct_eq ... ok
 test hwid_normalization_and_hmac_digest_determinism ... ok
 test hwid_strict_fuzzy_and_empty_sets ... ok
 test hwid_custom_weights_and_mode_serde ... ok
+test vault_deterministic_seal_and_reencrypt ... ok
+test offline_lease_rejects_tampering_wrong_key_app_and_format ... ok
 test debug_redaction_and_zeroize_prevent_secret_leaks ... ok
 test key_encoding_roundtrips_and_ring_validation ... ok
-test offline_lease_issue_verify_and_perpetual_drift ... ok
-test offline_lease_rejects_tampering_wrong_key_app_and_format ... ok
-test vault_roundtrip_rotation_and_substitution_attacks ... ok
-test vault_deterministic_seal_and_reencrypt ... ok
 test offline_lease_time_rollback_and_hwid_checks ... ok
-test wire_v1_clock_skew_boundaries_and_signed_skew_response ... ok
-test wire_v1_full_roundtrip_and_typed_rpc_frames ... ok
-test wire_v1_rejects_low_order_curve_keys ... ok
+test offline_lease_issue_verify_and_perpetual_drift ... ok
+test vault_roundtrip_rotation_and_substitution_attacks ... ok
 test wire_v1_forward_secrecy_holds_even_if_app_kex_priv_leaks ... ok
-test wire_v1_rejects_bad_signature_before_decryption ... ok
-test wire_v1_rejects_ciphertext_bitflip_and_header_tampering ... ok
 test wire_v1_deterministic_test_vector ... ok
+test wire_v1_clock_skew_boundaries_and_signed_skew_response ... ok
+test wire_v1_rejects_low_order_curve_keys ... ok
 test wire_v1_rejects_nonce_mismatch_before_signature_check ... ok
+test wire_v1_full_roundtrip_and_typed_rpc_frames ... ok
 test wire_v1_rejects_corrupted_ct_and_wrong_version_after_valid_sig ... ok
+test wire_v1_rejects_ciphertext_bitflip_and_header_tampering ... ok
+test wire_v1_rejects_bad_signature_before_decryption ... ok
 
 test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
 
@@ -224,28 +226,28 @@ test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 running 22 tests
 test config::tests::invalid_pin_formats_are_rejected ... ok
 test config::tests::pin_parsing_supports_base64url_and_lowercase_hex ... ok
-test ffi::tests::ffi_guard_converts_panics_into_internal_panic_status ... ok
 test ffi::tests::ffi_invalid_json_and_null_client_are_rejected ... ok
-test config::tests::base_url_requires_http_or_https_without_query ... ok
+test ffi::tests::ffi_guard_converts_panics_into_internal_panic_status ... ok
 test ffi::tests::ffi_null_and_invalid_utf8_inputs_return_errors_without_panicking ... ok
 test ffi::tests::ffi_version_and_null_free_are_safe ... ok
+test config::tests::base_url_requires_http_or_https_without_query ... ok
 test push::tests::websocket_push_kick_requires_session_and_fresh_timestamp ... ok
 test config::tests::from_json_returns_normalized_defaults_and_rejects_unsafe_configs ... ok
-test push::tests::websocket_push_tampered_command_ts_or_payload_is_rejected ... ok
 test push::tests::websocket_push_valid_signature_passes ... ok
+test push::tests::websocket_push_wrong_public_key_is_rejected ... ok
 test tests::sdk_uses_proto_v1 ... ok
+test push::tests::websocket_push_tampered_command_ts_or_payload_is_rejected ... ok
 test transport::tests::extracts_exact_spki_der_from_certificate ... ok
 test transport::tests::tls_spki_backup_pin_matches ... ok
-test push::tests::websocket_push_wrong_public_key_is_rejected ... ok
 test transport::tests::tls_spki_matches_intermediate_chain_certificate ... ok
-test transport::tests::tls_spki_wrong_pin_returns_mismatch ... ok
 test transport::tests::tls_spki_primary_pin_matches ... ok
+test transport::tests::tls_spki_wrong_pin_returns_mismatch ... ok
 test ffi::tests::ffi_rejects_invalid_uuid_null_ws_args_and_oversized_inputs ... ok
 test hwid::tests::host_collection_is_nonempty_and_digests_are_32_byte_hmacs ... ok
 test hwid::tests::custom_factors_are_prefixed_hashed_and_never_exposed_in_plaintext ... ok
 test ffi::tests::ffi_create_collect_hwid_and_free ... ok
 
-test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
 
      Running tests/t07_sdk_e2e.rs (target/debug/build/lizen-sdk-core/a58c7fdc9b6c722c/out/t07_sdk_e2e-a58c7fdc9b6c722c)
 
@@ -254,11 +256,11 @@ test test_sdk_auto_clock_skew_recovery ... ok
 test test_sdk_activate_heartbeat_consume_logout_e2e ... ok
 test test_sdk_account_register_recharge_and_login_e2e ... ok
 test test_sdk_websocket_concurrent_connect_lifecycle ... ok
-test test_sdk_c_abi_full_lifecycle_and_header_compile ... ok
 test test_sdk_websocket_signed_kick_callback_e2e ... ok
+test test_sdk_c_abi_full_lifecycle_and_header_compile ... ok
 test test_sdk_offline_lease_verify_and_rollback_detection ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s
 
      Running unittests src/lib.rs (target/debug/build/lizen-server/49061435a763b9ba/out/lizen_server-49061435a763b9ba)
 
@@ -278,15 +280,15 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 running 9 tests
 test test_health_ready_security_headers_and_api_404_isolation ... ok
 test test_trust_proxy_blocks_spoofed_forwarded_ip ... ok
-test test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization ... ok
 test test_admin_mandatory_2fa_full_http_lifecycle ... ok
+test test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization ... ok
 test test_websocket_ticket_and_millisecond_kick_push ... ok
 test test_wire_v1_http_rpc_end_to_end_and_body_limit ... ok
 test test_t04_hardening_recharge_ratelimit_and_empty_hwid_no_burn ... ok
 test test_cli_init_migrate_keygen_reencrypt_and_doctor ... ok
 test test_websocket_revalidation_closes_banned_subject_without_kick ... ok
 
-test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.57s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.52s
 
      Running unittests src/lib.rs (target/debug/build/lizen-storage/3e8250ea673ae9c3/out/lizen_storage-3e8250ea673ae9c3)
 
@@ -301,20 +303,20 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 13 tests
 test test_external_database_backends_when_configured ... ok
-test test_application_keys_envelope_encrypted_at_rest ... ok
 test test_entitlement_stacking_rules_and_grant_validation ... ok
+test test_application_keys_envelope_encrypted_at_rest ... ok
 test test_blacklist_and_append_only_audit_logs ... ok
 test test_migrations_idempotent_and_sqlite_wal ... ok
-test test_in_memory_state_store_concurrent_nonce_replay ... ok
 test test_session_token_rotation_and_kick ... ok
 test test_sqlite_memory_mode_connects_without_wal_error ... ok
-test test_license_key_concurrent_redemption_prevents_double_spend ... ok
-test test_concurrent_stacking_of_distinct_keys_is_atomic ... ok
 test test_workspace_isolation_enforced ... ok
+test test_in_memory_state_store_concurrent_nonce_replay ... ok
+test test_concurrent_stacking_of_distinct_keys_is_atomic ... ok
 test test_session_expiry_and_concurrent_rotation ... ok
+test test_license_key_concurrent_redemption_prevents_double_spend ... ok
 test test_in_memory_state_store_rate_limit_and_pubsub_kick ... ok
 
-test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
 
      Running tests/t04_domain_services.rs (target/debug/build/lizen-storage/39a21ac4fcab7cb3/out/t04_domain_services-39a21ac4fcab7cb3)
 
@@ -380,7 +382,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ### 4.2 `cargo +1.90.0 clippy --workspace --all-targets -- -D warnings`
 
 ```text
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.58s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.61s
 ```
 
 ### 4.3 `cargo +1.90.0 fmt --all -- --check`
