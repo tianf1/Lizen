@@ -67,7 +67,10 @@ Subclasses: `InvalidArgumentError`, `NetworkError`, `TlsPinMismatchError`, `Cryp
 - All output slots are `ctypes.c_void_p()`; heap pointers are read via `ctypes.string_at` and passed to `lizen_string_free` **exactly once in a `finally` block**. Need-to-free return values are never declared as `c_char_p` (`lizen_string_free.argtypes = [ctypes.c_void_p]`).
 - `lizen_sdk_version()` is a static pointer and is read with `string_at` without freeing. The WS callback `event_json` pointer is temporary and read-only; Python never frees it.
 - `ws_connect` stores the `CFUNCTYPE` instance and user callback in strong instance fields. They are cleared only after `lizen_ws_disconnect()` returns (which joins the background thread on external callers). The trampoline catches all `BaseException` so no Python exception unwinds into the C/Rust thread; captured callback exceptions are kept in `_callback_errors` for diagnostics.
-- `LizenClient` supports the context manager and idempotent `close()`; `__del__` is a safe fallback. Closing order is always: disconnect WS (join) → drop callback references → `lizen_client_free`.
+- `LizenClient` supports the context manager and idempotent `close()`; `__del__` is a safe fallback. Closing order is always: disconnect WS (join) → wait for already-started business RPCs to drain → drop callback references → `lizen_client_free`. `close()` never holds the business-call state lock across the WS join, so a callback thread finishing a normal SDK call cannot deadlock against it.
+- Re-entering `close()`, `ws_connect()` or `ws_disconnect()` from inside the WebSocket callback thread is rejected with `InvalidArgumentError(code="REENTRANT")` instead of clearing the executing trampoline/handle (the C ABI forbids lifecycle re-entry). Ordinary business calls from a callback are safe while the client is open and fail fast with `LizenError(code="CLOSED")` once closing starts.
+- `int64` parameters (`amount`, `high_water_ts`, `max_rollback_jitter_secs`) are range-checked in Python; out-of-range integers raise `OverflowError` instead of silently wrapping through `ctypes.c_int64` (e.g. a wrapped negative `high_water_ts` could otherwise disable rollback checks).
+- `call_json` snapshots both output pointers, frees both in a `finally` block, and only then decodes/parses, so even a malformed native output cannot leak the second slot.
 - Input strings are UTF-8 encoded; embedded NUL bytes are rejected in Python before calling C.
 
 ## Tests
@@ -78,7 +81,7 @@ python3 -m unittest discover -s sdks/python/tests -p "test_unit.py"
 python3 sdks/python/tests/test_e2e.py
 ```
 
-`test_unit.py` covers version queries, all 13 status mappings, exception mapping, strict config JSON escaping, missing-library failure, invalid/empty config, offline HWID collection and idempotent context-manager release. `test_e2e.py` covers activation, entitlement payload consumption, two heartbeats, usage consumption, WS `kick` within 500 ms, post-kick `-11`, offline lease verification, clock rollback `-10`, cross-device HWID `-9`, and account register/password recharge/login/session recharge/logout.
+`test_unit.py` covers version queries, all 13 status mappings, exception mapping, strict config JSON escaping, missing-library failure, invalid/empty config, offline HWID collection, idempotent context-manager release, int64 range rejection and callback-thread re-entrancy rejection. It fails (rather than skipping) if the native library is unavailable. `test_e2e.py` covers activation, entitlement payload consumption, two heartbeats, usage consumption, WS `kick` within 500 ms, post-kick `-11`, offline lease verification, clock rollback `-10`, cross-device HWID `-9`, account register/password recharge/login/session recharge/logout, and a regression where `close()` runs concurrently with a callback thread's business RPC and must complete without deadlocking.
 
 ## Packaging / hardening tips (Nuitka / Cython)
 

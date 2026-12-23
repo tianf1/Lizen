@@ -6,9 +6,11 @@ import base64
 import json
 import os
 import sys
+import threading
 import unittest
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import lizen  # noqa: E402
@@ -122,7 +124,10 @@ class TestNativeBinding(unittest.TestCase):
         try:
             _ffi.find_library()
         except OSError as exc:
-            raise unittest.SkipTest("native lizen-sdk-core library unavailable: {}".format(exc))
+            raise AssertionError(
+                "native lizen-sdk-core library is required for these tests; "
+                "build it with `cargo build -p lizen-sdk-core` first: {}".format(exc)
+            )
 
     def test_versions(self) -> None:
         self.assertEqual(lizen.protocol_version(), 1)
@@ -180,6 +185,33 @@ class TestNativeBinding(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "INVALID_ARG")
             with self.assertRaises(ValueError):
                 client.activate_key("soon\x00truncated")
+            with self.assertRaises(OverflowError):
+                client.consume_usage(1 << 63)
+            with self.assertRaises(OverflowError):
+                client.verify_offline_lease("lease", high_water_ts=1 << 63, max_rollback_jitter_secs=0)
+            with self.assertRaises(OverflowError):
+                client.verify_offline_lease("lease", high_water_ts=0, max_rollback_jitter_secs=-(1 << 63) - 1)
+
+    def test_callback_thread_reentrancy_is_rejected_without_destroying_client(self) -> None:
+        with lizen.LizenClient(_valid_config_json()) as client:
+            tid = threading.get_ident()
+            with client._ws_state.lock:
+                client._ws_state.active[tid] = 1
+            try:
+                for operation in (
+                    client.close,
+                    client.ws_disconnect,
+                    lambda: client.ws_connect(lambda event: None),
+                ):
+                    with self.assertRaises(errors.InvalidArgumentError) as ctx:
+                        operation()
+                    self.assertEqual(ctx.exception.code, "REENTRANT")
+                self.assertIsNotNone(client._handle)
+                self.assertTrue(client.collect_hwid_json())
+            finally:
+                with client._ws_state.lock:
+                    client._ws_state.active.pop(tid, None)
+        self.assertIsNone(client._handle)
 
 
 if __name__ == "__main__":

@@ -201,7 +201,12 @@ public sealed class LizenClient : IDisposable
             EnsureOpen();
             IntPtr handle = _handle.DangerousGetHandle();
             // Stop and join an older listener before replacing the delegate.
-            _ = NativeMethods.lizen_ws_disconnect(handle);
+            int stopStatus = NativeMethods.lizen_ws_disconnect(handle);
+            if (stopStatus != 0)
+            {
+                // Keep the old delegate rooted if native shutdown failed.
+                throw LizenException.FromNative(stopStatus, string.Empty);
+            }
             _callback = null;
 
             var nativeCallback = new NativeMethods.NativePushCallback(delegate(IntPtr eventJson, IntPtr userData)
@@ -226,8 +231,11 @@ public sealed class LizenClient : IDisposable
             string errorText = NativeMethods.TakeString(outErr);
             if (status != 0)
             {
-                _ = NativeMethods.lizen_ws_disconnect(handle);
-                _callback = null;
+                int cleanupStatus = NativeMethods.lizen_ws_disconnect(handle);
+                if (cleanupStatus == 0)
+                {
+                    _callback = null;
+                }
                 throw LizenException.FromNative(status, errorText);
             }
         }
@@ -243,15 +251,34 @@ public sealed class LizenClient : IDisposable
                 return;
             }
             int status = NativeMethods.lizen_ws_disconnect(_handle.DangerousGetHandle());
-            _callback = null;
             if (status != 0)
             {
+                // Keep the delegate rooted until client_free/dispose joins later.
                 throw LizenException.FromNative(status, string.Empty);
             }
+            _callback = null;
         }
     }
 
     public void Dispose()
+    {
+        DisposeCore();
+        GC.SuppressFinalize(this);
+    }
+
+    ~LizenClient()
+    {
+        try
+        {
+            DisposeCore();
+        }
+        catch
+        {
+            // Never throw from a finalizer.
+        }
+    }
+
+    private void DisposeCore()
     {
         lock (_wsLock)
         {
@@ -260,13 +287,31 @@ public sealed class LizenClient : IDisposable
                 return;
             }
             _disposed = true;
-            if (!_handle.IsClosed && !_handle.IsInvalid)
+            try
             {
-                // Join the WS thread before dropping delegates and freeing the client.
-                _ = NativeMethods.lizen_ws_disconnect(_handle.DangerousGetHandle());
+                if (!_handle.IsClosed && !_handle.IsInvalid)
+                {
+                    // Join the WS thread before dropping delegates and freeing the client.
+                    _ = NativeMethods.lizen_ws_disconnect(_handle.DangerousGetHandle());
+                }
             }
-            _callback = null;
-            _handle.Dispose();
+            finally
+            {
+                try
+                {
+                    // lizen_client_free also stops/joins any remaining WS thread.
+                    if (!_handle.IsClosed)
+                    {
+                        _handle.Dispose();
+                    }
+                }
+                finally
+                {
+                    // Keep _callback strongly rooted until both native teardown
+                    // calls above have returned.
+                    _callback = null;
+                }
+            }
         }
     }
 

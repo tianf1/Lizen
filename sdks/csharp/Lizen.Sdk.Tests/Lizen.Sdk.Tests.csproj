@@ -8,6 +8,7 @@
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <IsPackable>false</IsPackable>
     <IsTestProject>true</IsTestProject>
+    <VSTestTargets>$(MSBuildProjectDirectory)/VSTest.targets</VSTestTargets>
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
 
@@ -17,10 +18,8 @@
 
   <!--
     Zero third-party NuGet dependencies: `dotnet test` builds this console test
-    runner and the overridden VSTest target executes it directly.
+    runner and VSTest.targets (imported after the .NET SDK targets via
+    VSTestTargets) executes it directly and propagates its exit code.
   -->
-  <Target Name="VSTest" DependsOnTargets="Build">
-    <Exec Command="dotnet &quot;$(TargetPath)&quot;" />
-  </Target>
 
 </Project>

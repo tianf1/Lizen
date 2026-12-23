@@ -13,7 +13,7 @@ Zero-NuGet, NativeAOT-friendly thin wrapper over the 16 `lizen_*` C ABI exports.
 | `Lizen.Sdk/NativeMethods.cs` | 16 `[DllImport("lizen_sdk_core", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]` declarations, `[MarshalAs(UnmanagedType.I1)]` on every `bool`, `TakeString`, `VerifyNativeLibrarySha256` |
 | `Lizen.Sdk/LizenClientHandle.cs` | `SafeHandle`; `ReleaseHandle()` calls `lizen_client_free(handle)` exactly once |
 | `Lizen.Sdk/LizenClient.cs` | `IDisposable`; all 16 capabilities; strong `NativePushCallback` field; zeroizes key/password byte arrays after calls |
-| `Lizen.Sdk.Tests/` | Zero-NuGet console test runner; `dotnet test` executes it via the `VSTest` target |
+| `Lizen.Sdk.Tests/` | Zero-NuGet console test runner; `VSTestTargets` points at `VSTest.targets`, imported after the SDK targets so `dotnet test` executes it and propagates its exit code |
 
 ## Build native core
 
@@ -78,7 +78,7 @@ For fake-DLL substitution and binary-patching guidance, see `docs/client-hardeni
 - **UTF-8 NUL-terminated byte arrays**: all string inputs are `byte[]` with a trailing `0`; nullable inputs are `byte[]?` marshalled as `NULL`. License keys/passwords are zeroized with `CryptographicOperations.ZeroMemory` in `finally`.
 - **Output ownership**: `out IntPtr` slots are read with `Marshal.PtrToStringUTF8` and freed exactly once via `lizen_string_free` in `TakeString`'s `finally`. `lizen_sdk_version()` and WS `event_json` are never freed.
 - **SafeHandle**: `LizenClientHandle` owns the opaque pointer; `ReleaseHandle()` calls `lizen_client_free`. RPC calls use `DangerousAddRef`/`DangerousRelease` so a concurrent dispose cannot free a handle mid-call.
-- **Delegate lifetime**: `_callback` strongly holds the `NativePushCallback` delegate until `WsDisconnect()`/`Dispose()` call `lizen_ws_disconnect` (joins the background thread on external callers) and then set it to `null`. The callback wraps the user callback in `try/catch` so no managed exception crosses P/Invoke. Never call lifecycle APIs synchronously from inside the callback.
+- **Delegate lifetime**: `_callback` strongly holds the `NativePushCallback` delegate until `lizen_ws_disconnect` and `_handle.Dispose()` (which invokes `lizen_client_free` and joins any remaining WS thread) have returned; only then is it set to `null`. `LizenClient` also has a finalizer so the delegate stays rooted across the SafeHandle finalization path if the caller never calls `Dispose()`. If `lizen_ws_disconnect` returns non-zero, the old delegate is retained until client teardown rather than dropped early. The callback wraps the user callback in `try/catch` so no managed exception crosses P/Invoke. Never call lifecycle APIs synchronously from inside the callback.
 
 ## NativeAOT
 
@@ -97,4 +97,4 @@ Copy the matching `lizen_sdk_core` native library next to the published executab
 dotnet test sdks/csharp/Lizen.Sdk.Tests/Lizen.Sdk.Tests.csproj
 ```
 
-The test project intentionally has **no third-party NuGet dependencies** (no xUnit/NUnit/MSTest): it is a console test runner and its `VSTest` MSBuild target builds and executes the runner, so `dotnet test` still returns non-zero on failure. It covers the 13 status values, `Utf8JsonWriter` escaping round-trips, SHA-256 integrity verification (known payload, wrong/uppercase/malformed digest, missing file, and the real native library when present), and P/Invoke smoke tests (`protocol_version`, `sdk_version`, `collect_hwid_json`, idempotent `Dispose`, typed invalid-config error) whenever the native library is available.
+The test project intentionally has **no third-party NuGet dependencies** (no xUnit/NUnit/MSTest): it is a console test runner. The csproj sets `<VSTestTargets>$(MSBuildProjectDirectory)/VSTest.targets</VSTestTargets>`; that targets file is imported **after** the .NET SDK's `Microsoft.TestPlatform.targets` and overrides `VSTest` so `dotnet test` builds and executes the runner (via `$(DOTNET_HOST_PATH)` or `dotnet`) and propagates its non-zero exit code. It covers the 13 status values, `Utf8JsonWriter` escaping round-trips, SHA-256 integrity verification (known payload, wrong/uppercase/malformed digest, missing file, and the real native library when present), and P/Invoke smoke tests (`protocol_version`, `sdk_version`, `collect_hwid_json`, idempotent `Dispose`, typed invalid-config error) whenever the native library is available.

@@ -45,7 +45,7 @@ add_subdirectory(sdks/cpp)
 target_link_libraries(my_app PRIVATE lizen::cpp)
 ```
 
-CMake prefers the static library (`liblizen_sdk_core.a` / `lizen_sdk_core.lib`) when present and automatically falls back to the shared library. Override explicitly with `-DLIZEN_SDK_CORE_LIBRARY=/abs/path/to/liblizen_sdk_core.a`. The INTERFACE target adds `Security`/`CoreFoundation` frameworks on macOS and `pthread/dl/m` on Linux.
+CMake prefers the static library (`liblizen_sdk_core.a` / `lizen_sdk_core.lib`) when present and automatically falls back to the shared library/import library (`liblizen_sdk_core.dylib/.so`, `lizen_sdk_core.dll.lib`, `liblizen_sdk_core.dll.a`). Override explicitly with `-DLIZEN_SDK_CORE_LIBRARY=/abs/path/to/liblizen_sdk_core.a`. The INTERFACE target adds `Security`/`CoreFoundation` frameworks on macOS, `pthread/dl/m` on Linux, and `ws2_32/bcrypt/userenv/advapi32/ntdll/crypt32/secur32` on Windows for the Rust staticlib/import library. `sdks/run_e2e.py` has a dedicated MSVC (`cl.exe`) compile/link path for Windows and GNU fallback flags.
 
 ## 10-line quick start
 
@@ -71,6 +71,7 @@ Configure `base_url`, `app_id`, the application's `sign_pub_key` and `kex_pub_ke
 
 - **RAII output strings**: every `out_json`/`out_err_json` is wrapped in `detail::OwnedCString`; before `lizen_string_free`, the buffer is overwritten through a `volatile unsigned char*` so session tokens, keys and server errors are zeroized. `lizen_sdk_version()` (static) and the WS callback `event_json` (temporary read-only) are never wrapped or freed.
 - **Callback lifetime**: `ws_connect` heap-allocates a callback slot and passes it as `user_data`. The `extern "C"` trampoline catches all C++ exceptions. `ws_disconnect()` and `~Client()` call `lizen_ws_disconnect`, wait for the background thread to join, then destroy the slot, and only afterwards call `lizen_client_free`. Replacing a listener always joins the old one first.
+- **Callback re-entrancy guard**: the trampoline marks the current thread as a callback thread (`thread_local` flag). Calling `ws_connect` from that thread throws `Exception` with code `REENTRANT`; `ws_disconnect()` returns `LIZEN_ERR_INVALID_ARG` without releasing the callback slot. Destroying a `Client` from its own callback leaks instead of destroying the executing `std::function`.
 - **Non-copyable, movable**: copies are deleted; moving transfers the opaque handle and callback slot without changing the slot address, so an active listener's `user_data` stays valid.
 - **Strict JSON**: `Config::to_json()` escapes `"`, `\`, all C0 control characters as `\u00xx`/short escapes, validates UTF-8 sequences and replaces malformed bytes with `\ufffd`; never uses raw string concatenation for dynamic values.
 - **No cryptographic reimplementation**: no crypto code exists in the wrapper; TLS pinning, Ed25519 verification, AEAD envelopes, HWID hashing and offline lease verification all happen in the Rust core.

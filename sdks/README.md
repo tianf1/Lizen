@@ -15,8 +15,8 @@ Automation tools are also here:
 
 | File | Purpose |
 |---|---|
-| `verify_abi_parity.py` | Parses `lizen_core.h`; verifies 16 functions + 13 status codes in C++/Python/C#/EPL, C# `CallingConvention.Cdecl` + `[MarshalAs(UnmanagedType.I1)]` on every `bool`, EPL `@` cdecl prefixes, and Python `c_void_p` pointer release safety. Non-zero exit on any drift. |
-| `run_e2e.py` | One-command real-server E2E: temp SQLite + `lizen init`, random local port `lizen serve --cookie-secure=false`, stdlib `urllib` admin login + RFC 6238 TOTP 2FA, app/key creation, then runs ABI parity, Python unit tests, Python real E2E, C11 example, C++17 E2E, and `dotnet test` when installed. Always reclaims the server process and temp dir. |
+| `verify_abi_parity.py` | Parses `lizen_core.h` full signatures and verifies exact 16 prototypes + 13 status codes in C++/Python/C#/EPL: Python AST-level `argtypes`/`restype` types, C# exact DLL name/`Cdecl`/`ExactSpelling`/per-parameter `UnmanagedType.I1`/delegate attribute, EPL exact parameter count/types/`参考` markers/duplicates, Python `c_void_p` pointer release safety. Runs built-in mutation self-tests (10 negative ABI drifts must be rejected). Non-zero exit on any drift. |
+| `run_e2e.py` | One-command real-server E2E: temp SQLite + `lizen init` (password via `LIZEN_INIT_PASSWORD`), random local port `lizen serve --cookie-secure=false` (master key via `LIZEN_MASTER_KEY`, startup retry on port race), stdlib `urllib` admin login + RFC 6238 TOTP 2FA, app/key creation, then runs ABI parity, Python unit tests, Python real E2E, C11 example, C++17 E2E, and `dotnet test` when installed. Always reclaims the server process and temp dir; disables bytecode caches. |
 
 ## Build the native core
 

@@ -47,6 +47,7 @@ int main() {
             config.custom_hwid_factors["device"] = std::string(hwid);
         }
 
+        std::atomic<bool> kicked{false};
         lizen::Client client(config);
         const std::string activation = client.activate_key(
             require_env("LIZEN_LICENSE_KEY"), false, true);
@@ -57,7 +58,6 @@ int main() {
                   << " expires_at_ms="
                   << lizen::detail::json_int64(activation, "expires_at_ms") << "\n";
 
-        std::atomic<bool> kicked{false};
         client.ws_connect([&kicked](std::string_view event_json) {
             try {
                 const std::string command = lizen::detail::json_string(event_json, "command");

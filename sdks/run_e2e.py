@@ -30,6 +30,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+sys.dont_write_bytecode = True
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
 ROOT = Path(__file__).resolve().parents[1]
 ADMIN_EMAIL = "admin@example.com"
 ADMIN_PASSWORD = "AdminPass!234"
@@ -117,12 +120,15 @@ def totp_code(secret: str) -> str:
     return "{:06d}".format(value % 1000000)
 
 
-def wait_for_health(base_url: str, server: subprocess.Popen, log_path: Path) -> None:
+def wait_for_health(
+    base_url: str, server: subprocess.Popen, log_path: Path, log_on_failure: bool = True
+) -> None:
     deadline = time.time() + 30.0
     while time.time() < deadline:
         if server.poll() is not None:
-            log("lizen-server exited early with code {}".format(server.returncode))
-            log_tail(log_path)
+            if log_on_failure:
+                log("lizen-server exited early with code {}".format(server.returncode))
+                log_tail(log_path)
             raise RuntimeError("lizen-server exited before becoming healthy")
         try:
             with urllib.request.urlopen(base_url + "/healthz", timeout=1.0) as response:
@@ -130,7 +136,8 @@ def wait_for_health(base_url: str, server: subprocess.Popen, log_path: Path) -> 
                     return
         except Exception:
             time.sleep(0.1)
-    log_tail(log_path)
+    if log_on_failure:
+        log_tail(log_path)
     raise RuntimeError("lizen-server did not become healthy within 30s")
 
 
@@ -145,6 +152,126 @@ def log_tail(path: Path) -> None:
     log("---- lizen-server log (last 40 lines) ----")
     for line in lines[-40:]:
         log(line)
+
+
+def select_msvc_link_library(target_debug: Path) -> Path:
+    for name in ("lizen_sdk_core.lib", "lizen_sdk_core.dll.lib", "liblizen_sdk_core.a"):
+        candidate = target_debug / name
+        if candidate.is_file():
+            return candidate
+    return target_debug / "lizen_sdk_core.lib"
+
+
+def compile_c11_example(output: Path, env: Dict[str, str], target_debug: Path) -> None:
+    include_dir = ROOT / "crates" / "lizen-sdk-core" / "include"
+    source = ROOT / "sdks" / "cpp" / "examples" / "c_basic.c"
+    msvc = shutil.which("cl") if os.name == "nt" else None
+    if msvc:
+        system_libs = [
+            "ws2_32.lib",
+            "bcrypt.lib",
+            "userenv.lib",
+            "advapi32.lib",
+            "ntdll.lib",
+            "crypt32.lib",
+            "secur32.lib",
+        ]
+        command = [
+            msvc,
+            "/nologo",
+            "/std:c11",
+            "/W4",
+            "/WX",
+            "/I",
+            str(include_dir),
+            str(source),
+            "/Fe:" + str(output),
+            "/link",
+            str(select_msvc_link_library(target_debug)),
+        ] + system_libs
+        run_checked(command, env=env)
+        return
+    cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+    if not cc:
+        raise RuntimeError("no C compiler (cc/clang/gcc/cl) found on PATH")
+    command = [
+        cc,
+        "-std=c11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-I",
+        str(include_dir),
+        str(source),
+        "-L",
+        str(target_debug),
+        "-llizen_sdk_core",
+    ]
+    if os.name == "nt":
+        command += ["-lws2_32", "-lbcrypt", "-luserenv", "-ladvapi32", "-lntdll", "-lcrypt32", "-lsecur32"]
+    else:
+        command.append("-Wl,-rpath," + str(target_debug))
+    command += ["-o", str(output)]
+    run_checked(command, env=env)
+
+
+def compile_cpp_example(output: Path, source: Path, env: Dict[str, str], target_debug: Path) -> None:
+    cpp_include = ROOT / "sdks" / "cpp" / "include"
+    core_include = ROOT / "crates" / "lizen-sdk-core" / "include"
+    msvc = shutil.which("cl") if os.name == "nt" else None
+    if msvc:
+        system_libs = [
+            "ws2_32.lib",
+            "bcrypt.lib",
+            "userenv.lib",
+            "advapi32.lib",
+            "ntdll.lib",
+            "crypt32.lib",
+            "secur32.lib",
+        ]
+        command = [
+            msvc,
+            "/nologo",
+            "/std:c++17",
+            "/EHsc",
+            "/W4",
+            "/WX",
+            "/I",
+            str(cpp_include),
+            "/I",
+            str(core_include),
+            str(source),
+            "/Fe:" + str(output),
+            "/link",
+            str(select_msvc_link_library(target_debug)),
+        ] + system_libs
+        run_checked(command, env=env)
+        return
+    cxx = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+    if not cxx:
+        raise RuntimeError("no C++ compiler (c++/clang++/g++/cl) found on PATH")
+    command = [
+        cxx,
+        "-std=c++17",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-pthread",
+        "-I",
+        str(cpp_include),
+        "-I",
+        str(core_include),
+        str(source),
+        "-L",
+        str(target_debug),
+        "-llizen_sdk_core",
+    ]
+    if os.name == "nt":
+        command += ["-lws2_32", "-lbcrypt", "-luserenv", "-ladvapi32", "-lntdll", "-lcrypt32", "-lsecur32"]
+    else:
+        command.append("-Wl,-rpath," + str(target_debug))
+    command += ["-o", str(output)]
+    run_checked(command, env=env)
 
 
 def main() -> int:
@@ -176,7 +303,8 @@ def main() -> int:
     try:
         log("[setup] temp dir: {}".format(temp_dir))
         init_env = os.environ.copy()
-        log("$ lizen init --email {} --password <redacted> --database-url {} --write-env {}".format(
+        init_env["LIZEN_INIT_PASSWORD"] = ADMIN_PASSWORD
+        log("$ lizen init --email {} --password <redacted via LIZEN_INIT_PASSWORD> --database-url {} --write-env {}".format(
             ADMIN_EMAIL, db_url, env_path))
         init = subprocess.run(
             [
@@ -186,8 +314,6 @@ def main() -> int:
                 db_url,
                 "--email",
                 ADMIN_EMAIL,
-                "--password",
-                ADMIN_PASSWORD,
                 "--write-env",
                 str(env_path),
             ],
@@ -209,41 +335,58 @@ def main() -> int:
         if not master_key:
             raise RuntimeError("lizen init did not write LIZEN_MASTER_KEY")
 
-        port = find_free_port()
-        base_url = "http://127.0.0.1:{}".format(port)
         server_env = os.environ.copy()
         server_env.update(
             {
                 "LIZEN_DATABASE_URL": db_url,
                 "LIZEN_MASTER_KEY": master_key,
-                "LIZEN_BIND": "127.0.0.1:{}".format(port),
                 "LIZEN_COOKIE_SECURE": "false",
                 "NO_COLOR": "1",
             }
         )
-        server_command = [
-            str(lizen_bin),
-            "serve",
-            "--database-url",
-            db_url,
-            "--master-key",
-            master_key,
-            "--bind",
-            "127.0.0.1:{}".format(port),
-            "--cookie-secure=false",
-        ]
-        log("$ {} serve --database-url {} --master-key <redacted> --bind 127.0.0.1:{} --cookie-secure=false".format(
-            lizen_bin, db_url, port))
-        server_log_handle = open(str(server_log), "wb")
-        server = subprocess.Popen(
-            server_command,
-            cwd=str(temp_dir),
-            env=server_env,
-            stdout=server_log_handle,
-            stderr=subprocess.STDOUT,
-        )
-        log("[setup] server pid {} listening on {}".format(server.pid, base_url))
-        wait_for_health(base_url, server, server_log)
+        server_log_handle = open(str(server_log), "ab")
+        base_url = ""
+        for attempt in range(1, 6):
+            port = find_free_port()
+            base_url = "http://127.0.0.1:{}".format(port)
+            server_env["LIZEN_BIND"] = "127.0.0.1:{}".format(port)
+            server_command = [
+                str(lizen_bin),
+                "serve",
+                "--database-url",
+                db_url,
+                "--bind",
+                "127.0.0.1:{}".format(port),
+                "--cookie-secure=false",
+            ]
+            log("$ {} serve --database-url {} --bind 127.0.0.1:{} --cookie-secure=false  # master key via LIZEN_MASTER_KEY".format(
+                lizen_bin, db_url, port))
+            server = subprocess.Popen(
+                server_command,
+                cwd=str(temp_dir),
+                env=server_env,
+                stdout=server_log_handle,
+                stderr=subprocess.STDOUT,
+            )
+            log("[setup] server pid {} listening on {} (attempt {}/5)".format(
+                server.pid, base_url, attempt))
+            try:
+                wait_for_health(base_url, server, server_log, log_on_failure=(attempt == 5))
+                break
+            except RuntimeError:
+                if server.poll() is None:
+                    server.terminate()
+                    try:
+                        server.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        server.kill()
+                        server.wait(timeout=3)
+                else:
+                    server.wait()
+                if attempt == 5:
+                    raise
+                log("[setup] startup attempt {} failed; retrying with a new free port".format(
+                    attempt))
         log("[setup] /healthz OK")
 
         # ---- Admin login + mandatory TOTP 2FA enrollment via stdlib urllib ----
@@ -332,6 +475,7 @@ def main() -> int:
                 "LIZEN_LICENSE_KEY_PY_RECHARGE1": plaintext_keys[5],
                 "LIZEN_LICENSE_KEY_PY_RECHARGE2": plaintext_keys[6],
                 "LIZEN_LICENSE_KEY_EXAMPLE": plaintext_keys[7],
+                "PYTHONDONTWRITEBYTECODE": "1",
             }
         )
         if os.name == "nt":
@@ -364,78 +508,25 @@ def main() -> int:
         # ---- 4. C11 example compile + run ----
         log("\n=== [4/6] C11 example compile (-Wall -Wextra -Werror) + real run ===")
         c_binary = temp_dir / binary_filename("c_basic")
-        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
-        if not cc:
-            raise RuntimeError("no C compiler (cc/clang/gcc) found on PATH")
-        c_compile = [
-            cc,
-            "-std=c11",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-I",
-            str(ROOT / "crates" / "lizen-sdk-core" / "include"),
-            str(ROOT / "sdks" / "cpp" / "examples" / "c_basic.c"),
-            "-L",
-            str(target_debug),
-            "-llizen_sdk_core",
-        ]
-        if os.name != "nt":
-            c_compile.append("-Wl,-rpath," + str(target_debug))
-        c_compile += ["-o", str(c_binary)]
-        run_checked(c_compile, env=child_env)
+        compile_c11_example(c_binary, child_env, target_debug)
         run_checked([str(c_binary)], env=child_env)
 
         # ---- 5. C++17 E2E compile + run ----
         log("\n=== [5/6] C++17 E2E compile (-Wall -Wextra -Werror) + real run ===")
         cpp_binary = temp_dir / binary_filename("cpp_e2e")
-        cxx = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
-        if not cxx:
-            raise RuntimeError("no C++ compiler (c++/clang++/g++) found on PATH")
-        cpp_compile = [
-            cxx,
-            "-std=c++17",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-pthread",
-            "-I",
-            str(ROOT / "sdks" / "cpp" / "include"),
-            "-I",
-            str(ROOT / "crates" / "lizen-sdk-core" / "include"),
-            str(ROOT / "sdks" / "cpp" / "tests" / "cpp_e2e.cpp"),
-            "-L",
-            str(target_debug),
-            "-llizen_sdk_core",
-        ]
-        if os.name != "nt":
-            cpp_compile.append("-Wl,-rpath," + str(target_debug))
-        cpp_compile += ["-o", str(cpp_binary)]
-        run_checked(cpp_compile, env=child_env)
+        compile_cpp_example(
+            cpp_binary, ROOT / "sdks" / "cpp" / "tests" / "cpp_e2e.cpp", child_env, target_debug
+        )
         run_checked([str(cpp_binary)], env=child_env)
 
         # Also compile and run the C++17 lifecycle example with strict warnings.
         example_binary = temp_dir / binary_filename("cpp_lifecycle")
-        example_compile = [
-            cxx,
-            "-std=c++17",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-pthread",
-            "-I",
-            str(ROOT / "sdks" / "cpp" / "include"),
-            "-I",
-            str(ROOT / "crates" / "lizen-sdk-core" / "include"),
-            str(ROOT / "sdks" / "cpp" / "examples" / "cpp_lifecycle.cpp"),
-            "-L",
-            str(target_debug),
-            "-llizen_sdk_core",
-        ]
-        if os.name != "nt":
-            example_compile.append("-Wl,-rpath," + str(target_debug))
-        example_compile += ["-o", str(example_binary)]
-        run_checked(example_compile, env=child_env)
+        compile_cpp_example(
+            example_binary,
+            ROOT / "sdks" / "cpp" / "examples" / "cpp_lifecycle.cpp",
+            child_env,
+            target_debug,
+        )
         example_env = child_env.copy()
         example_env.update(
             {

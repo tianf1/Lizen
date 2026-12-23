@@ -72,6 +72,24 @@ void step(const std::string &message) {
     std::cout << "[PASS] " << message << std::endl;
 }
 
+struct WsDisconnectGuard {
+    lizen::Client *client;
+    ~WsDisconnectGuard() noexcept {
+        if (client != nullptr) {
+            (void)client->ws_disconnect();
+        }
+    }
+};
+
+void check_json_int64(const std::string &json, const char *key, std::int64_t expected,
+                      const std::string &message) {
+    bool found = false;
+    const std::int64_t value = lizen::detail::json_int64(json, key, &found);
+    check(found && value == expected,
+          message + " (found=" + (found ? "true" : "false") + ", value=" +
+              std::to_string(value) + ")");
+}
+
 std::string subject_id_from_recharge(const std::string &json) {
     const std::size_t anchor = json.find("\"subject\"");
     if (anchor == std::string::npos) {
@@ -253,8 +271,10 @@ int main() {
         const std::string activation =
             client.activate_key(license_lifecycle, false, true);
         {
-            check(lizen::detail::json_int64(activation, "rotation_seq") == 0,
-                  "activation rotation_seq must be 0");
+            check_json_int64(activation, "rotation_seq", 0,
+                             "activation rotation_seq must be 0");
+            check(activation.find("\"expires_at_ms\"") != std::string::npos,
+                  "activation entitlement must expose expires_at_ms");
             const std::string session_id = lizen::detail::json_string(activation, "session_id");
             check(!session_id.empty(), "activation must return session_id");
             const std::string plan_code = lizen::detail::json_string(activation, "plan_code");
@@ -264,7 +284,7 @@ int main() {
                 lizen::detail::json_int64(activation, "remaining_uses");
             check(plan_code == "quota", "plan_code must be quota, got " + plan_code);
             check(entitlement_status == "active", "status must be active");
-            check(remaining_uses == 10, "remaining_uses must be 10");
+            check_json_int64(activation, "remaining_uses", 10, "remaining_uses must be 10");
             const std::string lease = lizen::detail::json_string(activation, "offline_lease");
             check(!lease.empty(), "offline_lease missing from activation");
             step("activate_key -> plan=" + plan_code + " status=" + entitlement_status +
@@ -272,11 +292,11 @@ int main() {
                  std::to_string(lease.size()) + " bytes");
 
             const std::string first_hb = client.heartbeat();
-            check(lizen::detail::json_int64(first_hb, "rotation_seq") == 1,
-                  "first heartbeat rotation_seq must be 1");
+            check_json_int64(first_hb, "rotation_seq", 1,
+                             "first heartbeat rotation_seq must be 1");
             const std::string second_hb = client.heartbeat();
-            check(lizen::detail::json_int64(second_hb, "rotation_seq") == 2,
-                  "second heartbeat rotation_seq must be 2");
+            check_json_int64(second_hb, "rotation_seq", 2,
+                             "second heartbeat rotation_seq must be 2");
             bool token_found = false;
             const std::string token =
                 lizen::detail::json_string(second_hb, "session_token", &token_found);
@@ -285,26 +305,39 @@ int main() {
 
             const std::string consumed = client.consume_usage(
                 2, std::optional<std::string>("cpp-e2e-consume-" + run_tag));
-            check(lizen::detail::json_int64(consumed, "remaining_uses") == 8,
-                  "remaining_uses must be 8 after consuming 2");
+            check_json_int64(consumed, "remaining_uses", 8,
+                             "remaining_uses must be 8 after consuming 2");
             step("consume_usage(2) -> remaining_uses=8");
 
             // ---- WebSocket kick within 500ms ----
             std::mutex event_mutex;
             std::condition_variable event_cv;
             bool got_kick = false;
+            bool reentrant_blocked = false;
             std::string event_json;
+            std::int64_t callback_elapsed_ms = -1;
+            WsDisconnectGuard ws_guard{&client};
+            const auto kick_started = std::chrono::steady_clock::now();
             client.ws_connect([&](std::string_view view) {
                 try {
+                    if (lizen::detail::json_string(view, "command") != "kick") {
+                        return;
+                    }
+                    const lizen::Status reentrant_status = client.ws_disconnect();
                     std::lock_guard<std::mutex> lock(event_mutex);
+                    reentrant_blocked =
+                        reentrant_status == lizen::Status::LIZEN_ERR_INVALID_ARG;
                     event_json.assign(view.data(), view.size());
+                    callback_elapsed_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - kick_started)
+                            .count();
                     got_kick = true;
                     event_cv.notify_one();
                 } catch (...) {
                     // Host callbacks must never throw across the C boundary.
                 }
             });
-            const auto kick_started = std::chrono::steady_clock::now();
             const std::string kick_path =
                 "/api/v1/admin/apps/" + app_id + "/sessions/" + session_id + "/kick";
             check(http_post_bearer(admin_base, kick_path, admin_token),
@@ -315,13 +348,11 @@ int main() {
                     lock, std::chrono::milliseconds(500), [&]() { return got_kick; });
                 check(signalled, "WebSocket kick callback did not fire within 500ms");
             }
-            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - kick_started)
-                                        .count();
-            check(elapsed_ms < 500,
-                  "WebSocket kick callback exceeded 500ms: " + std::to_string(elapsed_ms) + "ms");
             {
                 std::lock_guard<std::mutex> lock(event_mutex);
+                check(callback_elapsed_ms >= 0 && callback_elapsed_ms < 500,
+                      "WebSocket kick callback exceeded 500ms: " +
+                          std::to_string(callback_elapsed_ms) + "ms");
                 check(lizen::detail::json_string(event_json, "type") == "push",
                       "event type must be push: " + event_json);
                 check(lizen::detail::json_string(event_json, "command") == "kick",
@@ -330,8 +361,11 @@ int main() {
                       "event app_id mismatch");
                 check(lizen::detail::json_string(event_json, "session_id") == session_id,
                       "event session_id mismatch");
+                check(reentrant_blocked,
+                      "ws_disconnect from inside callback must return LIZEN_ERR_INVALID_ARG");
             }
-            step("WebSocket kick callback fired in " + std::to_string(elapsed_ms) + "ms (<500ms)");
+            step("WebSocket kick callback fired in " + std::to_string(callback_elapsed_ms) +
+                 "ms (<500ms)");
 
             bool no_session = false;
             try {
@@ -414,8 +448,7 @@ int main() {
 
             const std::string login = client.login_account(
                 username, password, std::optional<std::string>("quota"), false, false);
-            check(lizen::detail::json_int64(login, "rotation_seq") == 0,
-                  "login rotation_seq must be 0");
+            check_json_int64(login, "rotation_seq", 0, "login rotation_seq must be 0");
             check(!lizen::detail::json_string(login, "session_id").empty(),
                   "login must return session_id");
             step("login_account -> session issued (rotation_seq=0)");

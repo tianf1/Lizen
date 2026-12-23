@@ -261,8 +261,24 @@ def call_json(lib: ctypes.CDLL, function: Any, *args: Any) -> Dict[str, Any]:
     out_json = ctypes.c_void_p()
     out_err = ctypes.c_void_p()
     status = int(function(*args, ctypes.byref(out_json), ctypes.byref(out_err)))
-    out_text = read_and_free(lib, out_json.value)
-    err_text = read_and_free(lib, out_err.value)
+    out_ptr = out_json.value
+    err_ptr = out_err.value
+    out_bytes = b""
+    err_bytes = b""
+    try:
+        if out_ptr:
+            out_bytes = ctypes.string_at(out_ptr)
+        if err_ptr:
+            err_bytes = ctypes.string_at(err_ptr)
+    finally:
+        # Free both slots even if reading/decoding one of them raises, and
+        # decode only after both allocations have been released.
+        if out_ptr:
+            lib.lizen_string_free(ctypes.c_void_p(out_ptr))
+        if err_ptr:
+            lib.lizen_string_free(ctypes.c_void_p(err_ptr))
+    out_text = out_bytes.decode("utf-8", "replace") if out_bytes else ""
+    err_text = err_bytes.decode("utf-8", "replace") if err_bytes else ""
     if status != 0:
         raise error_from_json(status, err_text)
     if not out_text:

@@ -515,6 +515,20 @@ struct CallbackSlot {
     std::function<void(std::string_view)> callback;
 };
 
+inline bool& callback_thread_flag() noexcept {
+    static thread_local bool in_callback = false;
+    return in_callback;
+}
+
+inline bool in_callback_thread() noexcept { return callback_thread_flag(); }
+
+struct CallbackThreadScope {
+    CallbackThreadScope() noexcept { callback_thread_flag() = true; }
+    ~CallbackThreadScope() noexcept { callback_thread_flag() = false; }
+    CallbackThreadScope(const CallbackThreadScope&) = delete;
+    CallbackThreadScope& operator=(const CallbackThreadScope&) = delete;
+};
+
 }  // namespace detail
 
 /// Client configuration serialized to strict RFC 8259 JSON.
@@ -576,6 +590,7 @@ namespace detail {
 
 extern "C" {
 inline void lizen_cpp_push_trampoline(const char* event_json, void* user_data) {
+    CallbackThreadScope callback_scope;
     try {
         if (event_json == nullptr || user_data == nullptr) {
             return;
@@ -738,6 +753,10 @@ public:
             throw Exception(
                 Error{Status::LIZEN_ERR_INVALID_ARG, "INVALID_ARG", "callback must not be empty"});
         }
+        if (detail::in_callback_thread()) {
+            throw Exception(Error{Status::LIZEN_ERR_INVALID_ARG, "REENTRANT",
+                                  "ws_connect cannot be called from the callback thread"});
+        }
         std::lock_guard<std::mutex> lock(ws_mutex_);
         LizenClient* handle = require_handle();
         // Always stop and join any older listener before replacing its slot.
@@ -763,6 +782,9 @@ public:
     /// Stops and joins the WS thread, then releases the callback slot. Safe to
     /// call repeatedly. Never call synchronously from inside the callback.
     Status ws_disconnect() noexcept {
+        if (detail::in_callback_thread()) {
+            return Status::LIZEN_ERR_INVALID_ARG;
+        }
         std::lock_guard<std::mutex> lock(ws_mutex_);
         if (handle_ == nullptr) {
             return Status::LIZEN_OK;
@@ -783,6 +805,11 @@ private:
 
     void cleanup_noexcept() noexcept {
         if (handle_ == nullptr) {
+            return;
+        }
+        if (detail::in_callback_thread()) {
+            // Destroying the client from inside its own callback would destroy
+            // the executing function object. Leak rather than UAF on misuse.
             return;
         }
         // Order is strict: join WS thread -> release callback slot -> free client.

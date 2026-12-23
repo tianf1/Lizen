@@ -29,6 +29,25 @@ from .errors import (  # re-exported for convenience
 
 DEFAULT_CLIENT_VERSION = "lizen-sdk-core/0.1.0"
 DEFAULT_TIMEOUT_MS = 15000
+_INT64_MIN = -(1 << 63)
+_INT64_MAX = (1 << 63) - 1
+
+
+def _require_int64(value: Any, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError("{} must be int".format(name))
+    if value < _INT64_MIN or value > _INT64_MAX:
+        raise OverflowError("{} must fit in signed int64 range".format(name))
+    return value
+
+
+class _WsCallbackState:
+    """Shared callback bookkeeping that deliberately does not reference the client."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.active: Dict[int, int] = {}
+        self.errors: List[BaseException] = []
 
 
 @dataclass
@@ -75,9 +94,12 @@ class LizenClient:
         self._handle: Optional[int] = None
         self._ws_callback: Optional[Any] = None
         self._ws_user_callback: Optional[Callable[[Dict[str, Any]], None]] = None
-        self._callback_errors: List[BaseException] = []
+        self._ws_state = _WsCallbackState()
+        self._callback_errors: List[BaseException] = self._ws_state.errors
         self._ws_lock = threading.Lock()
-        self._lifecycle_lock = threading.RLock()
+        self._state_cond = threading.Condition()
+        self._closing = False
+        self._inflight = 0
 
         if isinstance(config, LizenConfig):
             config_text = config.to_json()
@@ -124,20 +146,50 @@ class LizenClient:
         return _ffi.read_static(lib.lizen_sdk_version())
 
     # -------------------------------------------------------------- lifecycle
-    def _ensure_open(self) -> int:
-        if self._lib is None or self._handle is None:
+    def _in_callback(self) -> bool:
+        state = getattr(self, "_ws_state", None)
+        if state is None:
+            return False
+        with state.lock:
+            return threading.get_ident() in state.active
+
+    def _reject_reentrant(self, operation: str) -> None:
+        if self._in_callback():
+            raise InvalidArgumentError(
+                LizenStatus.LIZEN_ERR_INVALID_ARG,
+                "REENTRANT",
+                "{} cannot be called from inside the WebSocket callback thread".format(operation),
+            )
+
+    def _ensure_open(self) -> None:
+        with self._state_cond:
+            if self._closing or self._handle is None or self._lib is None:
+                raise LizenError(
+                    LizenStatus.LIZEN_ERR_INVALID_ARG, "CLOSED", "LizenClient is closed"
+                )
+
+    def _call_json(self, function_name: str, *args: Any) -> Dict[str, Any]:
+        if self._lib is None:
             raise LizenError(
                 LizenStatus.LIZEN_ERR_INVALID_ARG, "CLOSED", "LizenClient is closed"
             )
-        return self._handle
-
-    def _call_json(self, function_name: str, *args: Any) -> Dict[str, Any]:
-        with self._lifecycle_lock:
-            handle = self._ensure_open()
-            lib = self._lib
-            assert lib is not None
-            function = getattr(lib, function_name)
-            return _ffi.call_json(lib, function, ctypes.c_void_p(handle), *args)
+        with self._state_cond:
+            if self._closing or self._handle is None:
+                raise LizenError(
+                    LizenStatus.LIZEN_ERR_INVALID_ARG, "CLOSED", "LizenClient is closed"
+                )
+            handle = self._handle
+            # Keep the native handle alive until every already-started call has
+            # returned; close() waits for this counter before client_free.
+            self._inflight += 1
+        try:
+            function = getattr(self._lib, function_name)
+            return _ffi.call_json(self._lib, function, ctypes.c_void_p(handle), *args)
+        finally:
+            with self._state_cond:
+                self._inflight -= 1
+                if self._inflight == 0:
+                    self._state_cond.notify_all()
 
     # ---------------------------------------------------------------- business
     def collect_hwid_json(self) -> Dict[str, Any]:
@@ -214,8 +266,7 @@ class LizenClient:
     def consume_usage(self, amount: int, request_id: Optional[str] = None) -> Dict[str, Any]:
         """Atomically consumes *amount* uses from the active entitlement."""
 
-        if not isinstance(amount, int) or isinstance(amount, bool):
-            raise TypeError("amount must be int")
+        amount = _require_int64(amount, "amount")
         return self._call_json(
             "lizen_consume_usage",
             ctypes.c_int64(amount),
@@ -235,12 +286,10 @@ class LizenClient:
     ) -> Dict[str, Any]:
         """Verifies a signed offline lease with zero network access."""
 
-        if not isinstance(high_water_ts, int) or isinstance(high_water_ts, bool):
-            raise TypeError("high_water_ts must be int")
-        if not isinstance(max_rollback_jitter_secs, int) or isinstance(
-            max_rollback_jitter_secs, bool
-        ):
-            raise TypeError("max_rollback_jitter_secs must be int")
+        high_water_ts = _require_int64(high_water_ts, "high_water_ts")
+        max_rollback_jitter_secs = _require_int64(
+            max_rollback_jitter_secs, "max_rollback_jitter_secs"
+        )
         return self._call_json(
             "lizen_verify_offline_lease",
             _ffi.utf8_arg(lease_str, "lease_str"),
@@ -260,23 +309,35 @@ class LizenClient:
 
         if not callable(callback):
             raise TypeError("callback must be callable")
+        self._reject_reentrant("ws_connect")
         with self._ws_lock:
-            handle = self._ensure_open()
-            lib = self._lib
-            assert lib is not None
+            self._reject_reentrant("ws_connect")
+            with self._state_cond:
+                if self._closing or self._handle is None or self._lib is None:
+                    raise LizenError(
+                        LizenStatus.LIZEN_ERR_INVALID_ARG, "CLOSED", "LizenClient is closed"
+                    )
+                handle = self._handle
+                lib = self._lib
             # Always tear down an older listener and join it before dropping
             # the old callback references.
-            lib.lizen_ws_disconnect(ctypes.c_void_p(handle))
+            stop_status = int(lib.lizen_ws_disconnect(ctypes.c_void_p(handle)))
+            if stop_status != 0:
+                raise _ffi.status_error(stop_status)
             self._ws_callback = None
             self._ws_user_callback = None
-            callback_errors = self._callback_errors
+            state = self._ws_state
 
             def _trampoline(
                 event_ptr: Any,
                 _user_data: Any,
                 _callback: Callable[[Dict[str, Any]], None] = callback,
-                _errors: List[BaseException] = callback_errors,
+                _errors: List[BaseException] = state.errors,
+                _state: _WsCallbackState = state,
             ) -> None:
+                tid = threading.get_ident()
+                with _state.lock:
+                    _state.active[tid] = _state.active.get(tid, 0) + 1
                 try:
                     if not event_ptr:
                         return
@@ -289,6 +350,13 @@ class LizenClient:
                         _errors.append(exc)
                     except BaseException:
                         pass
+                finally:
+                    with _state.lock:
+                        remaining = _state.active.get(tid, 1) - 1
+                        if remaining <= 0:
+                            _state.active.pop(tid, None)
+                        else:
+                            _state.active[tid] = remaining
 
             native_callback = _ffi.PushCallbackType(_trampoline)
             self._ws_callback = native_callback
@@ -305,10 +373,10 @@ class LizenClient:
             err_text = _ffi.read_and_free(lib, err.value)
             if status != 0:
                 # No listener may remain on a failure path; join defensively
-                # before releasing the callback references.
-                try:
-                    lib.lizen_ws_disconnect(ctypes.c_void_p(handle))
-                finally:
+                # before releasing the callback references. Keep them rooted if
+                # the defensive disconnect itself fails.
+                stop_after = int(lib.lizen_ws_disconnect(ctypes.c_void_p(handle)))
+                if stop_after == 0:
                     self._ws_callback = None
                     self._ws_user_callback = None
                 raise error_from_json(status, err_text)
@@ -321,37 +389,56 @@ class LizenClient:
         references afterwards cannot race with an in-flight callback.
         """
 
+        self._reject_reentrant("ws_disconnect")
         with self._ws_lock:
-            if self._lib is None or self._handle is None:
-                return
-            status = int(self._lib.lizen_ws_disconnect(ctypes.c_void_p(self._handle)))
-            self._ws_callback = None
-            self._ws_user_callback = None
-            if status != 0:
+            self._reject_reentrant("ws_disconnect")
+            with self._state_cond:
+                if self._lib is None or self._handle is None:
+                    return
+                handle = self._handle
+                lib = self._lib
+            status = int(lib.lizen_ws_disconnect(ctypes.c_void_p(handle)))
+            if status == 0:
+                self._ws_callback = None
+                self._ws_user_callback = None
+            else:
+                # Keep the callback strong reference rooted if native shutdown
+                # reported failure; client_free/dispose will join it later.
                 raise _ffi.status_error(status)
 
     # -------------------------------------------------------------- RAII close
     def close(self) -> None:
         """Disconnects WS, drops callbacks, and frees the native client once."""
 
+        self._reject_reentrant("close")
         with self._ws_lock:
-            with self._lifecycle_lock:
-                lib = self._lib
-                handle = self._handle
-                if lib is None or handle is None:
+            self._reject_reentrant("close")
+            with self._state_cond:
+                if self._lib is None or self._handle is None:
                     self._ws_callback = None
                     self._ws_user_callback = None
                     return
-                try:
-                    lib.lizen_ws_disconnect(ctypes.c_void_p(handle))
-                finally:
-                    # lizen_ws_disconnect returns after the background thread
-                    # has joined (external caller), so the callback objects can
-                    # now be released safely; client free follows afterwards.
+                handle = self._handle
+                lib = self._lib
+                self._closing = True
+            try:
+                # Do not hold the business-call state lock across join: a WS
+                # callback thread may be finishing a normal business RPC (its
+                # _inflight count is honored below) and must not deadlock.
+                lib.lizen_ws_disconnect(ctypes.c_void_p(handle))
+                with self._state_cond:
+                    while self._inflight > 0:
+                        self._state_cond.wait()
+            finally:
+                with self._state_cond:
+                    # lizen_ws_disconnect has joined external callback threads;
+                    # after all in-flight RPCs drain, it is safe to free.
                     self._ws_callback = None
                     self._ws_user_callback = None
-                    self._handle = None
-                    lib.lizen_client_free(ctypes.c_void_p(handle))
+                    if self._handle is not None:
+                        self._handle = None
+                        lib.lizen_client_free(ctypes.c_void_p(handle))
+                    self._state_cond.notify_all()
 
     def __enter__(self) -> "LizenClient":
         self._ensure_open()

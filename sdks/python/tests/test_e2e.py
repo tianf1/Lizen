@@ -21,6 +21,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict
 
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from lizen import (  # noqa: E402
@@ -28,6 +29,7 @@ from lizen import (  # noqa: E402
     HwidMismatchError,
     LizenClient,
     LizenConfig,
+    LizenError,
     LizenStatus,
     NoSessionError,
 )
@@ -238,6 +240,43 @@ def main() -> int:
         except NoSessionError as exc:
             check(exc.status == LizenStatus.LIZEN_ERR_NO_SESSION, "status must be -11")
         step("logout ok; post-logout heartbeat -> NoSessionError(-11)")
+
+        # Regression: close() must not deadlock while a WS callback thread is
+        # about to invoke a normal business RPC on the same client.
+        relogin = client.activate_key(license_lifecycle, allow_rebind=False, request_offline_lease=False)
+        check(relogin.get("rotation_seq") == 0, "relogin rotation_seq must be 0")
+        close_race_started = threading.Event()
+        close_race_finished = threading.Event()
+
+        def on_push_during_close(event: Dict[str, Any]) -> None:
+            if event.get("command") == "kick":
+                close_race_started.set()
+                time.sleep(0.15)
+                try:
+                    client.collect_hwid_json()
+                except LizenError:
+                    pass
+                close_race_finished.set()
+
+        client.ws_connect(on_push_during_close)
+        admin_kick(admin_base, admin_token, app_id, relogin["session_id"])
+        check(close_race_started.wait(0.5), "close-race callback did not start within 500ms")
+        close_errors = []
+
+        def close_from_thread() -> None:
+            try:
+                client.close()
+            except BaseException as exc:  # noqa: BLE001
+                close_errors.append(exc)
+
+        closer = threading.Thread(target=close_from_thread, name="lizen-close-race")
+        closer.start()
+        closer.join(2.0)
+        check(not closer.is_alive(), "client.close() deadlocked with in-flight callback business call")
+        check(not close_errors, "client.close() raised: {!r}".format(close_errors))
+        check(close_race_finished.wait(1.0), "close-race callback did not finish")
+        client.close()
+        step("close() during callback business call completed without deadlock")
 
     check(client._handle is None, "context manager must release handle")
     client.close()
