@@ -98,6 +98,8 @@ int32_t lizen_consume_usage(
 
 int32_t lizen_logout(LizenClient* client, char** out_json, char** out_err_json);
 
+/* high_water_ts <= 0 disables the high-water clock rollback check.
+ * high_water_ts > 0 enables rollback detection against that Unix timestamp. */
 int32_t lizen_verify_offline_lease(
     const LizenClient* client,
     const char* lease_str,

@@ -20,7 +20,7 @@
 | `crates/lizen-sdk-core/src/client.rs` | 新增 | `LizenClient` 线程安全会话、加密 RPC、时钟纠偏、心跳轮换、离线租约、WS 后台线程、零化与 Drop |
 | `crates/lizen-sdk-core/src/ffi.rs` | 新增 | 16 个 `extern "C"` 导出、状态码、空指针/UTF-8/JSON 防护、每处 `unsafe` 的 `SAFETY` 注释、全量 `catch_unwind` |
 | `crates/lizen-sdk-core/include/lizen_core.h` | 新增 | C99/C11 兼容 opaque handle、状态码、回调与全部函数声明，含 C++ `extern "C"` 保护 |
-| `crates/lizen-sdk-core/tests/t07_sdk_e2e.rs` | 新增 | 7 组真实 TCP `lizen-server` + SQLite + `InMemoryStateStore` E2E，覆盖 Rust API、直接 C ABI 与并发 WebSocket 生命周期回归 |
+| `crates/lizen-sdk-core/tests/t07_sdk_e2e.rs` | 新增 | 8 组真实 TCP `lizen-server` + SQLite + `InMemoryStateStore` E2E，覆盖 Rust API、直接 C ABI、并发 WebSocket 生命周期与外部 `ws_disconnect` 等待回调完成回归 |
 | `docs/tasks/T07-report.md` | 新增 | 本交付报告与完整验收输出 |
 
 未修改 `web/**`、`crates/lizen-proto/**`、`crates/lizen-domain/**`、`crates/lizen-storage/**`、`crates/lizen-server/**`、`crates/lizen-cloudfn/**`、`crates/lizen-payments/**`、协议/架构/硬化文档、`SECURITY.md`、`AGENTS.md` 或 `clippy.toml`。
@@ -35,6 +35,7 @@
 - `tokio`、`lizen-server`、`lizen-storage`、`reqwest`、`axum`、`lizen-domain` 仅存在于 `[dev-dependencies]`，不进入 `staticlib`/`cdylib` 生产依赖图。
 - 选择不引入 `ureq`/`reqwest` 同步客户端，避免额外异步运行时或 HTTP 依赖进入 normal 图。直接 normal 依赖为 `lizen-proto`、`rustls`、`serde`、`serde_json`、`sha2`、`thiserror`、`tungstenite`、`url`、`uuid`、`webpki-roots`、`zeroize`。
 - HTTP RPC 使用整体 `timeout_ms` deadline 动态约束每次写/读；DNS 解析放入受 `timeout_ms` 有界等待的专用线程，IP 字面量直接构造地址，避免解析器卡死拖住 RPC 或 WS 超时回收。
+- RPC 与 WebSocket URL 共用 `join_endpoint_path` 路径拼接 helper：`base_url` 的路径前缀（例如 `/license`）同时保留为 `/license/v1/rpc` 与 `/license/v1/ws`；WebSocket 票据通过 `Url::query_pairs_mut().append_pair("ticket", ticket)` 标准 query 编码。
 
 ### 2.2 TLS（SPKI Pinning）
 
@@ -67,7 +68,7 @@
 
 ### 2.5 WebSocket 推送与 C 回调
 
-- `ws_connect` / `ws_disconnect` 由 `ws_lifecycle` 互斥锁串行化；每次 `ws_connect` 先完整停止并 join 旧运行时，再在加密 RPC 操作锁内取得 15 秒票据。TCP 连接建立后、TLS/HTTP Upgrade 之前就登记取消句柄；超时/错误路径设置停止标志、shutdown 套接字并 join 线程，不再 detach `JoinHandle`。回调执行期间设置 `in_ws_callback` 标志：回调内调用 `ws_disconnect` 仅发送停止/shutdown 信号并立即返回，不获取生命周期锁/不 join 自身；回调内调用 `ws_connect` 返回 `InvalidArgument`，避免与外部 join 形成互等死锁。
+- `ws_connect` / `ws_disconnect` 由 `ws_lifecycle` 互斥锁串行化；每次 `ws_connect` 先完整停止并 join 旧运行时，再在加密 RPC 操作锁内取得 15 秒票据。TCP 连接建立后、TLS/HTTP Upgrade 之前就登记取消句柄；超时/错误路径设置停止标志、shutdown 套接字并 join 线程，不再 detach `JoinHandle`。回调执行期间在 `ws_callback_thread: Mutex<Option<thread::ThreadId>>` 中登记当前线程，并通过 RAII `WsCallbackGuard` 在正常返回或 panic 时清空为 `None`。仅当 `thread::current().id()` 等于该回调线程 ID 时，`ws_disconnect` 才只发送停止/shutdown 信号并立即返回、`ws_connect` 才返回 `InvalidArgument`；任何外部线程（包括 `Drop`/`lizen_client_free`）调用 `ws_disconnect` 必须等待 `ws_lifecycle` 锁并完整 `join` 后台线程后返回。
 - 成功路径才把 `WsRuntime` 发布到 `Option`；并发 `ws_connect` 不会覆盖旧运行时，`ws_disconnect`/`Drop` 总能停止并 join 当前线程。
 - 读取帧后严格解析 `{v, type, app_id, session_id, command, ts, payload, sig}`，按 T05 `docs/tasks/T05-report.md` §3.6 构造转录本并 `verify_strict`；失败帧直接丢弃。补充客户端缓解：`kick` 必须携带非空 `session_id`、推送 `ts` 必须在本地校准时钟 ±300 秒内、按 ±300 秒时间窗保留全部已接受签名做 TTL 去重（非固定条数 FIFO），且帧会话必须匹配本地活跃会话。
 - 验签通过且通过新鲜度/会话/重放检查后，`command == "kick"` 先清空本地会话再序列化事件并回调宿主，随后退出线程。
@@ -76,8 +77,8 @@
 
 ### 2.6 测试覆盖
 
-- **单元测试 22 项**：HWID 宿主机非空/摘要长度/自定义因子合入与不泄露明文；SPKI 主/备/链证书/错误 Pin/非法格式；WS 合法签名、篡改 command/ts/payload、错误公钥、`kick` 显式会话与时间窗新鲜度；FFI 版本、空指针、NULL 释放、非法 UTF-8、非法 JSON、非法 UUID、超大输入、空输出槽、panic 注入转 `-99`、有效创建与释放；配置归一化、默认值、CRLF 头注入拒绝、HTTP+Pin 拒绝、Pin 数量上限。
-- **真实服务端 E2E 7 项**：见 §4 `cargo test --workspace` 输出，全部通过：
+- **单元测试 23 项**：HWID 宿主机非空/摘要长度/自定义因子合入与不泄露明文；SPKI 主/备/链证书/错误 Pin/非法格式；WS 合法签名、篡改 command/ts/payload、错误公钥、`kick` 显式会话与时间窗新鲜度；RPC/WS 子路径与 query 编码 URL 构造；FFI 版本、空指针、NULL 释放、非法 UTF-8、非法 JSON、非法 UUID、超大输入、空输出槽、panic 注入转 `-99`、有效创建与释放；配置归一化、默认值、CRLF 头注入拒绝、HTTP+Pin 拒绝、Pin 数量上限。
+- **真实服务端 E2E 8 项**：见 §4 `cargo test --workspace` 输出，全部通过：
   - `test_sdk_activate_heartbeat_consume_logout_e2e`
   - `test_sdk_auto_clock_skew_recovery`
   - `test_sdk_account_register_recharge_and_login_e2e`
@@ -85,6 +86,7 @@
   - `test_sdk_offline_lease_verify_and_rollback_detection`（成功、回拨 `-10`、换 HWID `-9`）
   - `test_sdk_c_abi_full_lifecycle_and_header_compile`（C ABI 全流程 + C99/C11/C++11 头文件语法检查）
   - `test_sdk_websocket_concurrent_connect_lifecycle`（并发 `ws_connect` 串行化、旧连接不重复回调、disconnect 后无残留回调）
+  - `test_sdk_ws_disconnect_waits_for_callback_completion_e2e`（回调进入 `Barrier` 后阻塞 300ms，主线程并发 `ws_disconnect` 必须等待回调完成并 join 后才返回）
 
 ### 2.7 C ABI 接口摘要
 
@@ -105,7 +107,7 @@
 | `int32_t lizen_heartbeat(LizenClient*, char**, char**)` | 心跳与令牌轮换 |
 | `int32_t lizen_consume_usage(LizenClient*, int64_t, const char*, char**, char**)` | 扣减用量，request_id 可空 |
 | `int32_t lizen_logout(LizenClient*, char**, char**)` | 远端登出并清空本地会话 |
-| `int32_t lizen_verify_offline_lease(const LizenClient*, const char*, int64_t, int64_t, char**, char**)` | 零联网租约验签、HWID 与回拨检测 |
+| `int32_t lizen_verify_offline_lease(const LizenClient*, const char*, int64_t, int64_t, char**, char**)` | 零联网租约验签、HWID 与回拨检测；`high_water_ts <= 0` 表示不做高水位回拨检查，`> 0` 按该高水位检查 |
 | `int32_t lizen_ws_connect(LizenClient*, LizenPushCallback, void*, char**)` | 启动 WS 并等待建连，回调接收已验签 `event_json` |
 | `int32_t lizen_ws_disconnect(LizenClient*)` | 停止并 join WS 线程，可重复调用 |
 
@@ -114,7 +116,7 @@
 - 头文件明确 `lizen_sdk_version()` 静态不可释放、回调 `event_json` 仅回调期只读不可释放、输出字符串 exactly-once `lizen_string_free`、client exactly-once `lizen_client_free`、回调线程与 `user_data` 生命周期、禁止 C++ 异常/longjmp 与禁止回调内同步重入生命周期 API。
 - 每处 `unsafe` 块（包括 FFI 单元测试）均附 `// SAFETY:` 说明；`src/` 中除 `ffi.rs` 外的所有模块均 `#![forbid(unsafe_code)]`，crate 根 `#![deny(unsafe_code)]` 且 `ffi.rs` 才有 `#![allow(unsafe_code)]`。
 - 生产代码无 `unwrap()`、`expect()`、`panic!()`；单元测试内的这类断言仅位于 `#[cfg(test)]`。
-- `crates/lizen-sdk-core/include/lizen_core.h` 与 `src/ffi.rs` 的 16 个导出符号精确一致，C99/C11 与 C++ 可用。
+- `crates/lizen-sdk-core/include/lizen_core.h` 与 `src/ffi.rs` 的 16 个导出符号精确一致，C99/C11 与 C++ 可用；头文件已注释 `high_water_ts <= 0` 禁用高水位回拨检查。
 
 ### 2.8 独立子代理审计修复记录
 
@@ -123,14 +125,22 @@
 | P1 WebSocket 并发覆盖/超时 detach/callback UAF | `ws_lifecycle` 串行化 full lifecycle；旧运行时先 stop/shutdown/join；取消句柄在握手前登记；超时/错误路径 join；新增并发 `ws_connect` E2E 回归。 |
 | P1 HWID 原始字符串未清零/报告不实 | 探针与命令输出直接返回/包装 `Zeroizing`，覆盖 stdout/stderr、中间裁剪副本、自定义克隆、fallback hostname；报告同步修正。 |
 | P2 `SdkConfig::from_json` 丢弃归一化 | `from_json` 返回 `validate()` 的归一化结果；Pin 数量上限移入 `validate()`；增加默认值/尾斜杠/拒绝用例测试。 |
-| P2 WS 推送未校验会话/新鲜度/重放 | `kick` 强制显式 `session_id`，增加 ±300s 时间窗、64 条签名重放缓存、严格会话匹配；协议级签名覆盖 `session_id` 的后续事项已在 §2.5 说明。 |
+| P2 WS 推送未校验会话/新鲜度/重放 | `kick` 强制显式 `session_id`，增加 ±300s 时间窗、按时间窗 TTL 的签名重放去重、严格会话匹配；协议级签名覆盖 `session_id` 的后续事项已在 §2.5 说明。 |
 | P2 RPC 持有会话锁阻塞 kick | 拆分 `session_state` 短锁与 `session_ops` 操作锁；心跳更新校验 session/rotation 防旧响应复活。 |
 | P2 凭据临时明文未零化 | typed borrowed 请求 + `Zeroizing<Vec<u8>>` 明文 + `seal_request`；响应明文 `Zeroizing` 后解析；返回 JSON 明文令牌生命周期在头文件/报告说明。 |
 | P2/P3 FFI catch 范围、所有权、输入边界、状态码语义 | `guard_json`/`guard_error_only`/`guard_status`/`guard_client_create` 外层捕获完整函数体；新增 panic 注入测试、NULL 输出槽/非法 UUID/超大输入测试；`Internal` 映射 `-5`；字符串 1 MiB 上限；头文件补充完整所有权/线程契约。 |
 | P3 `client_version` CRLF 头注入 / HTTP+Pin 静默降级 | `client_version` 限可见 ASCII；非空 `spki_pins` 要求 `https://`。 |
 | P3 磁盘探针语义 | macOS 排除 `Internal: no`；Linux 检查 dm `slaves` 的 USB 路径；Windows 改用 C: 关联物理磁盘序列号并排除 USB。 |
-| P3 测试缺口 | 单元 22、E2E 7；C99/C11/C++11 头文件编译；并发 WS、panic 注入、非法参数与配置拒绝回归。 |
+| P3 测试缺口 | 单元 23、E2E 8；C99/C11/C++11 头文件编译；并发 WS、外部 disconnect 等待回调完成、panic 注入、非法参数与配置拒绝回归。 |
 | 复核残留修复 | 回调内 `ws_disconnect` 的停止信号路径消除 lifecycle/join 互等；FFI 输入副本统一 `Zeroizing`；重放缓存改为时间窗 TTL；macOS 小写扫描副本零化；DNS 有界等待；HTTP 整体 deadline；报告 E2E 数量同步为 7。 |
+
+### 2.9 总架构师独立审计 3 项修复
+
+| 序号 | 修复 |
+|---|---|
+| P1 回调线程识别 | 移除全局 `in_ws_callback: AtomicBool`，改为 `ws_callback_thread: Mutex<Option<thread::ThreadId>>` + RAII `WsCallbackGuard`（panic 也清空 `None`）；`ws_connect`/`ws_disconnect` 仅按当前线程 ID 判定回调内重入；外部线程 `ws_disconnect`/`Drop`/`lizen_client_free` 必须取得 `ws_lifecycle` 并完整 `join` 后台线程后返回。新增 `test_sdk_ws_disconnect_waits_for_callback_completion_e2e`。 |
+| P2 子路径与票据编码 | `join_endpoint_path` 共用路径拼接，`base_url=/license` 生成 `/license/v1/rpc` 与 `/license/v1/ws`；WebSocket 票据使用 `query_pairs_mut().append_pair("ticket", ticket)` 标准编码；新增带子路径 RPC/WS URL 单测。 |
+| P3 离线租约高水位语义 | FFI `lizen_verify_offline_lease` 将 `high_water_ts > 0` 映射为 `Some(v)`、`<= 0` 映射为 `None`；`lizen_core.h` 注释明确 `<= 0` 不做高水位回拨检查。 |
 
 ## 3. 分支与文件范围确认
 
@@ -155,12 +165,12 @@ docs/tasks/T07-report.md
 
 ## 4. 验收命令完整输出
 
-所有命令在全部审计修复完成后重新执行，退出码均为 `0`。
+所有命令在总架构师审计 3 项修复完成后重新执行，退出码均为 `0`。
 
 ### 4.1 `cargo test --workspace`
 
 ```text
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.62s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.82s
      Running unittests src/lib.rs (target/debug/build/lizen-cloudfn/7906f587c362c6b1/out/lizen_cloudfn-7906f587c362c6b1)
 
 running 1 test
@@ -172,15 +182,15 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 8 tests
 test codec::tests::protocol_enum_codecs_round_trip ... ok
-test services::session::tests::semver_comparator_handles_prefixes_and_missing_components ... ok
-test tests::supports_proto_v1 ... ok
-test enums::tests::round_trips_every_enum_through_its_stable_string ... ok
 test services::auth::tests::totp_generates_uri_and_verifies_with_plus_minus_one_step ... ok
+test services::session::tests::semver_comparator_handles_prefixes_and_missing_components ... ok
+test enums::tests::round_trips_every_enum_through_its_stable_string ... ok
+test tests::supports_proto_v1 ... ok
 test services::licensing::tests::license_generator_format_charset_and_uniqueness ... ok
 test services::auth::tests::argon2id_hash_and_verify_round_trip ... ok
 test services::auth::tests::production_argon2id_params_match_protocol ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.90s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.98s
 
      Running unittests src/lib.rs (target/debug/build/lizen-payments/682d49e47ff0a21f/out/lizen_payments-682d49e47ff0a21f)
 
@@ -198,69 +208,71 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
      Running tests/protocol_tests.rs (target/debug/build/lizen-proto/fb7d3c2f465f28fa/out/protocol_tests-fb7d3c2f465f28fa)
 
 running 20 tests
+test hwid_strict_fuzzy_and_empty_sets ... ok
 test license_key_and_token_hashing_and_ct_eq ... ok
 test hwid_normalization_and_hmac_digest_determinism ... ok
-test hwid_strict_fuzzy_and_empty_sets ... ok
 test hwid_custom_weights_and_mode_serde ... ok
-test vault_deterministic_seal_and_reencrypt ... ok
-test offline_lease_rejects_tampering_wrong_key_app_and_format ... ok
 test debug_redaction_and_zeroize_prevent_secret_leaks ... ok
 test key_encoding_roundtrips_and_ring_validation ... ok
-test offline_lease_time_rollback_and_hwid_checks ... ok
-test offline_lease_issue_verify_and_perpetual_drift ... ok
+test vault_deterministic_seal_and_reencrypt ... ok
 test vault_roundtrip_rotation_and_substitution_attacks ... ok
+test offline_lease_issue_verify_and_perpetual_drift ... ok
+test offline_lease_rejects_tampering_wrong_key_app_and_format ... ok
+test wire_v1_clock_skew_boundaries_and_signed_skew_response ... ok
+test offline_lease_time_rollback_and_hwid_checks ... ok
+test wire_v1_full_roundtrip_and_typed_rpc_frames ... ok
+test wire_v1_rejects_ciphertext_bitflip_and_header_tampering ... ok
 test wire_v1_forward_secrecy_holds_even_if_app_kex_priv_leaks ... ok
 test wire_v1_deterministic_test_vector ... ok
-test wire_v1_clock_skew_boundaries_and_signed_skew_response ... ok
 test wire_v1_rejects_low_order_curve_keys ... ok
 test wire_v1_rejects_nonce_mismatch_before_signature_check ... ok
-test wire_v1_full_roundtrip_and_typed_rpc_frames ... ok
-test wire_v1_rejects_corrupted_ct_and_wrong_version_after_valid_sig ... ok
-test wire_v1_rejects_ciphertext_bitflip_and_header_tampering ... ok
 test wire_v1_rejects_bad_signature_before_decryption ... ok
+test wire_v1_rejects_corrupted_ct_and_wrong_version_after_valid_sig ... ok
 
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
      Running unittests src/lib.rs (target/debug/build/lizen-sdk-core/79ee69114160d196/out/lizen_sdk_core-79ee69114160d196)
 
-running 22 tests
-test config::tests::invalid_pin_formats_are_rejected ... ok
+running 23 tests
 test config::tests::pin_parsing_supports_base64url_and_lowercase_hex ... ok
-test ffi::tests::ffi_invalid_json_and_null_client_are_rejected ... ok
-test ffi::tests::ffi_guard_converts_panics_into_internal_panic_status ... ok
+test config::tests::invalid_pin_formats_are_rejected ... ok
 test ffi::tests::ffi_null_and_invalid_utf8_inputs_return_errors_without_panicking ... ok
+test ffi::tests::ffi_invalid_json_and_null_client_are_rejected ... ok
 test ffi::tests::ffi_version_and_null_free_are_safe ... ok
+test ffi::tests::ffi_guard_converts_panics_into_internal_panic_status ... ok
 test config::tests::base_url_requires_http_or_https_without_query ... ok
-test push::tests::websocket_push_kick_requires_session_and_fresh_timestamp ... ok
 test config::tests::from_json_returns_normalized_defaults_and_rejects_unsafe_configs ... ok
-test push::tests::websocket_push_valid_signature_passes ... ok
-test push::tests::websocket_push_wrong_public_key_is_rejected ... ok
-test tests::sdk_uses_proto_v1 ... ok
+test push::tests::websocket_push_kick_requires_session_and_fresh_timestamp ... ok
 test push::tests::websocket_push_tampered_command_ts_or_payload_is_rejected ... ok
+test push::tests::websocket_push_valid_signature_passes ... ok
+test tests::sdk_uses_proto_v1 ... ok
 test transport::tests::extracts_exact_spki_der_from_certificate ... ok
+test push::tests::websocket_push_wrong_public_key_is_rejected ... ok
+test transport::tests::rpc_and_ws_urls_preserve_base_path_and_encode_ticket ... ok
+test ffi::tests::ffi_rejects_invalid_uuid_null_ws_args_and_oversized_inputs ... ok
 test transport::tests::tls_spki_backup_pin_matches ... ok
 test transport::tests::tls_spki_matches_intermediate_chain_certificate ... ok
-test transport::tests::tls_spki_primary_pin_matches ... ok
 test transport::tests::tls_spki_wrong_pin_returns_mismatch ... ok
-test ffi::tests::ffi_rejects_invalid_uuid_null_ws_args_and_oversized_inputs ... ok
-test hwid::tests::host_collection_is_nonempty_and_digests_are_32_byte_hmacs ... ok
+test transport::tests::tls_spki_primary_pin_matches ... ok
 test hwid::tests::custom_factors_are_prefixed_hashed_and_never_exposed_in_plaintext ... ok
+test hwid::tests::host_collection_is_nonempty_and_digests_are_32_byte_hmacs ... ok
 test ffi::tests::ffi_create_collect_hwid_and_free ... ok
 
-test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
 
      Running tests/t07_sdk_e2e.rs (target/debug/build/lizen-sdk-core/a58c7fdc9b6c722c/out/t07_sdk_e2e-a58c7fdc9b6c722c)
 
-running 7 tests
-test test_sdk_auto_clock_skew_recovery ... ok
+running 8 tests
 test test_sdk_activate_heartbeat_consume_logout_e2e ... ok
-test test_sdk_account_register_recharge_and_login_e2e ... ok
+test test_sdk_auto_clock_skew_recovery ... ok
 test test_sdk_websocket_concurrent_connect_lifecycle ... ok
+test test_sdk_account_register_recharge_and_login_e2e ... ok
 test test_sdk_websocket_signed_kick_callback_e2e ... ok
+test test_sdk_ws_disconnect_waits_for_callback_completion_e2e ... ok
 test test_sdk_c_abi_full_lifecycle_and_header_compile ... ok
 test test_sdk_offline_lease_verify_and_rollback_detection ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.54s
 
      Running unittests src/lib.rs (target/debug/build/lizen-server/49061435a763b9ba/out/lizen_server-49061435a763b9ba)
 
@@ -280,15 +292,15 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 running 9 tests
 test test_health_ready_security_headers_and_api_404_isolation ... ok
 test test_trust_proxy_blocks_spoofed_forwarded_ip ... ok
-test test_admin_mandatory_2fa_full_http_lifecycle ... ok
 test test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization ... ok
+test test_admin_mandatory_2fa_full_http_lifecycle ... ok
 test test_websocket_ticket_and_millisecond_kick_push ... ok
 test test_wire_v1_http_rpc_end_to_end_and_body_limit ... ok
 test test_t04_hardening_recharge_ratelimit_and_empty_hwid_no_burn ... ok
-test test_cli_init_migrate_keygen_reencrypt_and_doctor ... ok
 test test_websocket_revalidation_closes_banned_subject_without_kick ... ok
+test test_cli_init_migrate_keygen_reencrypt_and_doctor ... ok
 
-test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.52s
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.13s
 
      Running unittests src/lib.rs (target/debug/build/lizen-storage/3e8250ea673ae9c3/out/lizen_storage-3e8250ea673ae9c3)
 
@@ -303,37 +315,37 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 running 13 tests
 test test_external_database_backends_when_configured ... ok
-test test_entitlement_stacking_rules_and_grant_validation ... ok
 test test_application_keys_envelope_encrypted_at_rest ... ok
+test test_entitlement_stacking_rules_and_grant_validation ... ok
 test test_blacklist_and_append_only_audit_logs ... ok
-test test_migrations_idempotent_and_sqlite_wal ... ok
-test test_session_token_rotation_and_kick ... ok
-test test_sqlite_memory_mode_connects_without_wal_error ... ok
-test test_workspace_isolation_enforced ... ok
 test test_in_memory_state_store_concurrent_nonce_replay ... ok
+test test_migrations_idempotent_and_sqlite_wal ... ok
 test test_concurrent_stacking_of_distinct_keys_is_atomic ... ok
-test test_session_expiry_and_concurrent_rotation ... ok
+test test_sqlite_memory_mode_connects_without_wal_error ... ok
+test test_session_token_rotation_and_kick ... ok
 test test_license_key_concurrent_redemption_prevents_double_spend ... ok
 test test_in_memory_state_store_rate_limit_and_pubsub_kick ... ok
+test test_session_expiry_and_concurrent_rotation ... ok
+test test_workspace_isolation_enforced ... ok
 
-test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
 
      Running tests/t04_domain_services.rs (target/debug/build/lizen-storage/39a21ac4fcab7cb3/out/t04_domain_services-39a21ac4fcab7cb3)
 
 running 11 tests
-test test_concurrency_reject_new_and_evict_oldest_broadcast ... ok
 test test_heartbeat_rotation_version_update_and_token_clone_autokill ... ok
+test test_concurrency_reject_new_and_evict_oldest_broadcast ... ok
 test test_blacklist_enforcement_and_atomic_usage_consumption ... ok
 test test_audit_hardening_admin_2fa_overwrite_and_rate_limit ... ok
 test test_offline_lease_issuance_and_local_proto_verify ... ok
 test test_hwid_device_limit_and_atomic_rebind_deduction ... ok
-test test_wire_gateway_replay_and_clock_skew_signed_responses ... ok
 test test_wire_v1_end_to_end_key_activation_and_relogin ... ok
+test test_wire_gateway_replay_and_clock_skew_signed_responses ... ok
 test test_account_register_login_recharge_and_auth_mode_guards ... ok
 test test_mandatory_admin_2fa_enrollment_and_totp_anti_replay ... ok
 test test_audit_hardening_recharge_auth_and_concurrency_limits ... ok
 
-test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.82s
 
    Doc-tests lizen_cloudfn
 
@@ -382,7 +394,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ### 4.2 `cargo +1.90.0 clippy --workspace --all-targets -- -D warnings`
 
 ```text
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.61s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.75s
 ```
 
 ### 4.3 `cargo +1.90.0 fmt --all -- --check`
@@ -740,9 +752,21 @@ lizen-sdk-core v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/liz
 ```
 （无输出，退出码 0）
 
+### 4.7 `cc -fsyntax-only -std=c99 -Wall -Wextra -Werror crates/lizen-sdk-core/include/lizen_core.h`
+
+```text
+```
+（无输出，退出码 0）
+
+### 4.8 `c++ -x c++ -fsyntax-only -std=c++11 -Wall -Wextra -Werror crates/lizen-sdk-core/include/lizen_core.h`
+
+```text
+```
+（无输出，退出码 0）
+
 ## 5. 依赖红线与构建产物说明
 
-- `cargo test --workspace`：全部通过，共 96 项测试（含 SDK 单元 22 项、T07 E2E 7 项）及全部 doc tests。
+- `cargo test --workspace`：全部通过，共 98 项测试（含 SDK 单元 23 项、T07 E2E 8 项）及全部 doc tests。
 - `cargo tree -p lizen-proto -e normal`：103 行，保持零 IO/零 async，无 `tokio`、`hyper`、`axum`、`sea-orm`、`sqlx`、`openssl`、`reqwest`。
 - `cargo tree -p lizen-sdk-core -e normal`：230 行，严格无 `tokio`、`sea-orm`、`sqlx`、`axum`、`openssl`、`reqwest`、`hyper`；生产 TLS 仅 `rustls` + `ring` + `rustls-webpki` + `webpki-roots`。
 - `[dev-dependencies]` 中的 `tokio`、`lizen-server`、`lizen-storage`、`lizen-domain`、`reqwest`、`axum` 仅参与 E2E 测试目标，不进入 normal 依赖图与 `liblizen_sdk_core` 生产构建。

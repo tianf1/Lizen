@@ -22,6 +22,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
@@ -1024,4 +1025,92 @@ async fn test_sdk_websocket_concurrent_connect_lifecycle() {
     assert!(!client.has_session());
     client.ws_disconnect().expect("ws_disconnect");
     drop(tx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_sdk_ws_disconnect_waits_for_callback_completion_e2e() {
+    let server = start_server("ws-callback-wait").await;
+    let http = http_client();
+    let token = login_and_enroll(&http, &server.base).await;
+    let app = create_app(
+        &http,
+        &server.base,
+        &token,
+        json!({
+            "name": "SDK WS Callback Wait",
+            "slug": "sdk-ws-callback-wait",
+            "auth_mode": "license_key",
+            "heartbeat_mode": "websocket",
+            "hwid_match_mode": "strict",
+        }),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("uuid");
+    let keys = mint_keys(
+        &http,
+        &server.base,
+        &token,
+        &app_id,
+        json!({
+            "prefix": "CW",
+            "quantity": 1,
+            "kind": "duration",
+            "grant_duration_sec": 3600,
+            "plan_code": "ws-callback-wait",
+        }),
+    )
+    .await;
+    let license_key = keys["plaintext_keys"][0].as_str().expect("key").to_owned();
+
+    let client = RustClient::new(&config_for(&app, &server.base, BTreeMap::new()))
+        .expect("client")
+        .with_hwid_factors(factors_with(app_uuid, "ws-callback-wait"));
+    let activation = client
+        .activate_key(&license_key, false, false)
+        .expect("activate");
+    let session_id = activation["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let callback_entered = Arc::new(Barrier::new(2));
+    let callback_finished = Arc::new(AtomicBool::new(false));
+    let (finished_tx, finished_rx) = mpsc::sync_channel::<()>(1);
+    let entered_in_callback = Arc::clone(&callback_entered);
+    let finished_in_callback = Arc::clone(&callback_finished);
+    client
+        .ws_connect(move |_event| {
+            entered_in_callback.wait();
+            std::thread::sleep(Duration::from_millis(300));
+            finished_in_callback.store(true, Ordering::SeqCst);
+            let _ = finished_tx.try_send(());
+        })
+        .expect("ws_connect");
+
+    let response = admin_http(
+        &http,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/sessions/{session_id}/kick"),
+        None,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    callback_entered.wait();
+    let started = Instant::now();
+    client.ws_disconnect().expect("ws_disconnect");
+    let elapsed = started.elapsed();
+    assert!(
+        callback_finished.load(Ordering::SeqCst),
+        "ws_disconnect returned before the callback completed"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(250),
+        "external ws_disconnect returned before the callback finished: {elapsed:?}"
+    );
+    assert!(finished_rx.try_recv().is_ok());
+    assert!(!client.has_session());
 }

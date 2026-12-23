@@ -559,7 +559,7 @@ pub extern "C" fn lizen_verify_offline_lease(
         let lease = required_string(lease_str, "lease_str")?;
         let verified = client.inner.verify_offline_lease(
             &lease,
-            Some(high_water_ts),
+            (high_water_ts > 0).then_some(high_water_ts),
             max_rollback_jitter_secs,
         )?;
         to_json(&verified)

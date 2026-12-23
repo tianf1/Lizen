@@ -131,10 +131,27 @@ struct ClientInner {
     clock_offset_secs: AtomicI64,
     hwid_override: RwLock<Option<HwidFactors>>,
     recent_push_sigs: Mutex<VecDeque<(i64, String)>>,
-    in_ws_callback: AtomicBool,
+    ws_callback_thread: Mutex<Option<thread::ThreadId>>,
 }
 
 impl ClientInner {
+    fn is_ws_callback_thread(&self) -> bool {
+        let callback_thread = match self.ws_callback_thread.lock() {
+            Ok(guard) => *guard,
+            Err(poisoned) => *poisoned.into_inner(),
+        };
+        callback_thread == Some(thread::current().id())
+    }
+
+    fn enter_ws_callback(&self) -> WsCallbackGuard<'_> {
+        let mut callback_thread = match self.ws_callback_thread.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *callback_thread = Some(thread::current().id());
+        WsCallbackGuard { inner: self }
+    }
+
     fn hwid_factors(&self) -> HwidFactors {
         if let Ok(guard) = self.hwid_override.read() {
             if let Some(factors) = guard.as_ref() {
@@ -200,6 +217,20 @@ impl ClientInner {
     }
 }
 
+struct WsCallbackGuard<'a> {
+    inner: &'a ClientInner,
+}
+
+impl Drop for WsCallbackGuard<'_> {
+    fn drop(&mut self) {
+        let mut callback_thread = match self.inner.ws_callback_thread.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *callback_thread = None;
+    }
+}
+
 impl std::fmt::Debug for ClientInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientInner")
@@ -260,7 +291,7 @@ impl LizenClient {
                 clock_offset_secs: AtomicI64::new(0),
                 hwid_override: RwLock::new(None),
                 recent_push_sigs: Mutex::new(VecDeque::new()),
-                in_ws_callback: AtomicBool::new(false),
+                ws_callback_thread: Mutex::new(None),
             }),
             ws: Mutex::new(None),
             ws_lifecycle: Mutex::new(()),
@@ -591,7 +622,7 @@ impl LizenClient {
     where
         F: Fn(&str) + Send + Sync + 'static,
     {
-        if self.inner.in_ws_callback.load(Ordering::SeqCst) {
+        if self.inner.is_ws_callback_thread() {
             return Err(SdkError::InvalidArgument(
                 "ws_connect cannot be called synchronously from the WS callback thread".to_owned(),
             ));
@@ -678,12 +709,13 @@ impl LizenClient {
                     let Ok(event_json) = serde_json::to_string(&frame) else {
                         continue;
                     };
-                    let callback_ref = &callback;
-                    inner.in_ws_callback.store(true, Ordering::SeqCst);
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        callback_ref(&event_json);
-                    }));
-                    inner.in_ws_callback.store(false, Ordering::SeqCst);
+                    {
+                        let _callback_guard = inner.enter_ws_callback();
+                        let callback_ref = &callback;
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            callback_ref(&event_json);
+                        }));
+                    }
                     if is_kick {
                         break;
                     }
@@ -733,7 +765,7 @@ impl LizenClient {
 
     /// Stops the background WebSocket thread and closes its socket.
     pub fn ws_disconnect(&self) -> Result<(), SdkError> {
-        if self.inner.in_ws_callback.load(Ordering::SeqCst) {
+        if self.inner.is_ws_callback_thread() {
             self.signal_stop_current_runtime();
             return Ok(());
         }

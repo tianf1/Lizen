@@ -204,16 +204,7 @@ impl Transport {
 
     /// Sends one encrypted request envelope to `POST {base_url}/v1/rpc`.
     pub(crate) fn post_rpc(&self, body: &[u8]) -> Result<Vec<u8>, SdkError> {
-        let mut url = self.base_url.clone();
-        let base_path = url.path().trim_end_matches('/');
-        let endpoint_path = if base_path.is_empty() {
-            "/v1/rpc".to_owned()
-        } else {
-            format!("{base_path}/v1/rpc")
-        };
-        url.set_path(&endpoint_path);
-        url.set_query(None);
-        url.set_fragment(None);
+        let url = build_rpc_url(&self.base_url);
 
         let request_path = match url.query() {
             Some(query) => format!("{}?{query}", url.path()),
@@ -310,13 +301,7 @@ impl Transport {
                 "invalid WebSocket ticket".to_owned(),
             ));
         }
-        let mut url = self.base_url.clone();
-        let ws_scheme = if url.scheme() == "https" { "wss" } else { "ws" };
-        url.set_scheme(ws_scheme)
-            .map_err(|()| SdkError::Internal("failed to derive WebSocket scheme".to_owned()))?;
-        url.set_path("/v1/ws");
-        url.set_query(Some(&format!("ticket={ticket}")));
-        url.set_fragment(None);
+        let url = build_websocket_url(&self.base_url, ticket)?;
 
         let host = url
             .host_str()
@@ -465,6 +450,37 @@ impl Transport {
             mismatch,
         ))
     }
+}
+
+fn join_endpoint_path(base_path: &str, suffix: &str) -> String {
+    let base = base_path.trim_end_matches('/');
+    if base.is_empty() {
+        format!("/{suffix}")
+    } else {
+        format!("{base}/{suffix}")
+    }
+}
+
+fn build_rpc_url(base_url: &Url) -> Url {
+    let mut url = base_url.clone();
+    let endpoint_path = join_endpoint_path(url.path(), "v1/rpc");
+    url.set_path(&endpoint_path);
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
+fn build_websocket_url(base_url: &Url, ticket: &str) -> Result<Url, SdkError> {
+    let mut url = base_url.clone();
+    let ws_scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+    url.set_scheme(ws_scheme)
+        .map_err(|()| SdkError::Internal("failed to derive WebSocket scheme".to_owned()))?;
+    let endpoint_path = join_endpoint_path(url.path(), "v1/ws");
+    url.set_path(&endpoint_path);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.query_pairs_mut().append_pair("ticket", ticket);
+    Ok(url)
 }
 
 fn resolve_host_bounded(
@@ -820,5 +836,30 @@ mod tests {
             verify_spki_certificates(&[leaf.as_slice(), intermediate.as_slice()], &[digest])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn rpc_and_ws_urls_preserve_base_path_and_encode_ticket() {
+        let base = Url::parse("https://example.com/license").expect("https base url");
+        let rpc = build_rpc_url(&base);
+        assert_eq!(rpc.scheme(), "https");
+        assert_eq!(rpc.path(), "/license/v1/rpc");
+        assert_eq!(rpc.query(), None);
+
+        let ticket = "ticket+/ =&";
+        let ws = build_websocket_url(&base, ticket).expect("ws url");
+        assert_eq!(ws.scheme(), "wss");
+        assert_eq!(ws.path(), "/license/v1/ws");
+        assert_eq!(ws.fragment(), None);
+        assert_eq!(ws.query(), Some("ticket=ticket%2B%2F+%3D%26"));
+        let pairs: Vec<(String, String)> = ws.query_pairs().into_owned().collect();
+        assert_eq!(pairs, vec![("ticket".to_owned(), ticket.to_owned())]);
+
+        let root = Url::parse("http://127.0.0.1:8080/").expect("http base url");
+        assert_eq!(build_rpc_url(&root).path(), "/v1/rpc");
+        let root_ws = build_websocket_url(&root, "abc").expect("root ws url");
+        assert_eq!(root_ws.scheme(), "ws");
+        assert_eq!(root_ws.path(), "/v1/ws");
+        assert_eq!(root_ws.query(), Some("ticket=abc"));
     }
 }
