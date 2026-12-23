@@ -1,0 +1,39 @@
+[Unit]
+Description=Lizen licensing and authentication server
+Documentation=https://github.com/lizen/lizen
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lizen
+Group=lizen
+EnvironmentFile=/etc/lizen/lizen.env
+WorkingDirectory=/var/lib/lizen
+ExecStart=/usr/local/bin/lizen serve
+Restart=on-failure
+RestartSec=3s
+
+# --- Hardening: minimal-privilege service --------------------------------
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/lizen
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+PrivateDevices=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

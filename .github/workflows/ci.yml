@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  rust-core:
+    name: Rust core (fmt, clippy, boundary guard, tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.90 toolchain
+        uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy (workspace, all targets, deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Dependency boundary guard
+        run: |
+          set -euo pipefail
+          # lizen-proto must stay a zero-IO, zero-async cryptographic protocol crate.
+          cargo tree -p lizen-proto -e normal --prefix none | sort -u > /tmp/lizen-proto-tree.txt
+          if grep -Eiq '(^|[[:space:]])(tokio|openssl|openssl-sys|sqlx|reqwest|hyper|axum|sea-orm|rustls)([[:space:]]|$)' /tmp/lizen-proto-tree.txt; then
+            echo "ERROR: lizen-proto gained a forbidden IO/runtime dependency" >&2
+            cat /tmp/lizen-proto-tree.txt
+            exit 1
+          fi
+          # lizen-sdk-core must never pull in async runtime or OpenSSL.
+          cargo tree -p lizen-sdk-core -e normal --prefix none | sort -u > /tmp/lizen-sdk-core-tree.txt
+          if grep -Eiq '(^|[[:space:]])(tokio|openssl|openssl-sys)([[:space:]]|$)' /tmp/lizen-sdk-core-tree.txt; then
+            echo "ERROR: lizen-sdk-core gained tokio or openssl" >&2
+            cat /tmp/lizen-sdk-core-tree.txt
+            exit 1
+          fi
+          echo "Dependency boundary guard passed"
+      - name: Workspace tests
+        run: cargo test --workspace
+
+  storage-db-matrix:
+    name: Storage contract (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [postgres, mysql]
+    services:
+      # Ephemeral CI-only service credentials, never used for deployments.
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: lizen
+          POSTGRES_PASSWORD: lizen_ci_test_pw
+          POSTGRES_DB: lizen
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lizen -d lizen"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: lizen_ci_root_pw
+          MYSQL_DATABASE: lizen
+          MYSQL_USER: lizen
+          MYSQL_PASSWORD: lizen_ci_test_pw
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "MYSQL_PWD=lizen_ci_test_pw mysqladmin ping -h 127.0.0.1 -u lizen --silent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.90 toolchain
+        uses: dtolnay/rust-toolchain@1.90.0
+      - uses: Swatinem/rust-cache@v2
+      - name: PostgreSQL 16 external-database contract
+        if: matrix.backend == 'postgres'
+        env:
+          LIZEN_TEST_POSTGRES_URL: postgres://lizen:lizen_ci_test_pw@127.0.0.1:5432/lizen
+        run: >-
+          cargo test -p lizen-storage --test t03_storage
+          test_external_database_backends_when_configured -- --nocapture --test-threads=1
+      - name: MySQL 8.4 external-database contract
+        if: matrix.backend == 'mysql'
+        env:
+          LIZEN_TEST_MYSQL_URL: mysql://lizen:lizen_ci_test_pw@127.0.0.1:3306/lizen
+        run: >-
+          cargo test -p lizen-storage --test t03_storage
+          test_external_database_backends_when_configured -- --nocapture --test-threads=1
+
+  web-and-embed-ui:
+    name: Web build + embedded UI clippy/build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+      - name: Build frontend
+        working-directory: web
+        run: npm run build
+      - name: Lint frontend
+        working-directory: web
+        run: npm run lint
+      - name: Install Rust 1.90 toolchain
+        uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy lizen-server with embed-ui
+        run: cargo clippy -p lizen-server --all-targets --features embed-ui -- -D warnings
+      - name: Build lizen-server with embed-ui
+        run: cargo build -p lizen-server --features embed-ui
+
+  sdks-matrix:
+    name: SDK matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust 1.90 toolchain
+        uses: dtolnay/rust-toolchain@1.90.0
+      - name: Install Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Expose MSVC toolchain (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Ensure python3 alias (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pyDir = Split-Path (Get-Command python).Source
+          Copy-Item (Join-Path $pyDir "python.exe") (Join-Path $pyDir "python3.exe") -Force
+      - uses: Swatinem/rust-cache@v2
+      - name: Build server and SDK core
+        run: cargo build -p lizen-server -p lizen-sdk-core
+      - name: ABI parity
+        run: python3 sdks/verify_abi_parity.py
+      - name: Cross-language E2E (C11, C++17, Python, C# dotnet test)
+        run: python3 sdks/run_e2e.py
+        env:
+          DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+          DOTNET_NOLOGO: "1"
+
+  deploy-check:
+    name: Deploy static checks + Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify deployment assets
+        run: python3 deploy/verify-deploy.py
+      - name: Build container image (no push)
+        run: docker build -f deploy/Dockerfile -t lizen:ci-check .
