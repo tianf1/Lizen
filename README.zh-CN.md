@@ -6,7 +6,7 @@
 
 Rust 编写的单文件自托管软件授权与验证服务端。
 
-[English](./README.md) · [快速开始](#快速开始) · [客户端 SDK](#客户端-sdk) · [文档](#文档) · [安全说明](./SECURITY.md)
+[English](./README.md) · [功能说明](./docs/features.zh-CN.md) · [快速开始](#快速开始) · [客户端 SDK](#客户端-sdk) · [文档](#文档) · [安全说明](./SECURITY.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/preview-zh-dark.png" />
@@ -14,15 +14,29 @@ Rust 编写的单文件自托管软件授权与验证服务端。
   <img src="./docs/assets/preview-zh-light.png" alt="Lizen 管理控制台" />
 </picture>
 
-## 核心特性
+## 功能概览
 
-- **单文件部署**：编译为约 6 MB 的独立可执行文件（`distroless` 镜像约 13 MiB），内嵌 React 管理控制台，零外部运行依赖。
-- **四种授权模式**：按应用配置单卡密（`license_key`）、账号密码与卡密充值（`account`）、混合模式（`hybrid`）及 Ed25519 签名离线租约（`LIZEN-LEASE-V1`）。
-- **端到端加密通信**：X25519 临时会话协商、HKDF-SHA256、ChaCha20-Poly1305 AEAD、Ed25519 响应验签、防重放 Nonce、会话令牌轮换与 TLS SPKI 证书锁定。
-- **设备绑定与实时控制**：跨平台 HWID 机器码采集与严格/容错匹配、多端并发策略（`reject_new` / `evict_oldest`）、次数扣减及 WebSocket 实时踢下线。
-- **加固管理后台**：Argon2id 密码哈希、首次登录强制 TOTP 2FA、只增审计日志、IP/CIDR/HWID 黑名单，支持浅/深色主题与中英双语切换。
-- **多数据库支持**：默认内置 SQLite（WAL），同一套迁移脚本无缝支持 PostgreSQL 16 与 MySQL 8.4。
-- **统一原生 SDK 核心**：单一零 `tokio`、零 OpenSSL 的 Rust 核心对外暴露标准 C ABI，薄封装覆盖 C/C++、Python、C#（.NET 8）与易语言。
+**授权与卡密**
+- 按应用配置四种认证模式：单卡密（`license_key`）、账号密码与卡密充值（`account`）、混合模式（`hybrid`）以及离线租约（`offline_lease`）。
+- 支持四种权益类型：时长卡、次数卡（原子扣次）、永久卡与订阅计划。
+- 批量铸造卡密（自定义前缀、明文仅显一次并支持导出 TXT）、冻结/吊销卡密，以及后台手动签发 Ed25519 离线租约。
+
+**设备绑定与在线控制**
+- 跨平台机器码（HWID）采集（macOS / Linux / Windows），支持严格匹配或加权容错匹配（默认 70% 阈值，避免小幅硬件变动误封）。
+- 支持设备解绑次数上限与换绑扣时策略（`unbind_max_count` / `unbind_deduct_sec`），以及多端并发策略（`reject_new` 拒新或 `evict_oldest` 顶号）。
+- 支持 HTTP 心跳与 WebSocket 长连接、实时一键踢下线、用量扣减，以及应用版本检查与 Markdown 公告下发。
+
+**通信安全与加密**
+- 端到端加密的 Wire v1 协议：X25519 临时协商、HKDF-SHA256、ChaCha20-Poly1305 AEAD、Ed25519 响应验签、防重放 Nonce 与会话令牌轮换。
+- 离线租约（`LIZEN-LEASE-V1`）零联网本地验签，内置时钟回拨检测，并支持客户端 TLS SPKI 证书锁定。
+- 应用私钥静态信封加密（支持 `LIZEN_MASTER_KEY` 轮换）、Argon2id 密码哈希、管理员强制 TOTP 2FA。
+
+**控制台与部署**
+- 约 6 MB 单一 Rust 可执行文件（`distroless` 镜像约 13 MiB），内嵌 React 仪表盘，支持浅/深色主题与中英双语切换。
+- 内置管理页面：总览、应用、卡密、用户、在线会话、黑名单（IP/CIDR/HWID/用户）与只增审计日志。
+- 默认内置 SQLite（WAL），同一套迁移脚本无缝切换 PostgreSQL 16 与 MySQL 8.4。
+
+各模式差异、策略参数与控制台完整能力见 [功能说明](./docs/features.zh-CN.md)。
 
 ## 快速开始
 
@@ -99,6 +113,7 @@ with LizenClient(config) as client:
 
 ## 文档
 
+- [功能说明](./docs/features.zh-CN.md) — 授权模式、卡密与权益、HWID 绑定、离线租约与管理后台
 - [系统架构](./docs/architecture.md) — Crate 边界与单机 / 集群演进设计
 - [通信协议](./docs/protocol.md) — Wire v1 加密握手、心跳、HWID 与离线租约
 - [数据模型](./docs/data-model.md) — SQLite / PostgreSQL / MySQL 统一表结构

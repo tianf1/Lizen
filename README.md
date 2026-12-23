@@ -6,7 +6,7 @@
 
 A self-hosted software licensing and auth server in a single binary, written in Rust.
 
-[简体中文](./README.zh-CN.md) · [Quick Start](#quick-start) · [SDKs](#sdks) · [Documentation](#documentation) · [Security](./SECURITY.md)
+[简体中文](./README.zh-CN.md) · [Features](./docs/features.md) · [Quick Start](#quick-start) · [SDKs](#sdks) · [Documentation](#documentation) · [Security](./SECURITY.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/preview-en-dark.png" />
@@ -14,15 +14,29 @@ A self-hosted software licensing and auth server in a single binary, written in 
   <img src="./docs/assets/preview-en-light.png" alt="Lizen dashboard" />
 </picture>
 
-## Highlights
+## Features
 
-- **Single binary.** Compiles to a ~6 MB executable (~13 MiB distroless Docker image) with the React dashboard embedded and zero runtime dependencies.
-- **Four auth modes.** License keys, user accounts (register, login, key recharge), hybrid mode, and Ed25519-signed offline leases (`LIZEN-LEASE-V1`), configured per application.
-- **Encrypted wire protocol.** X25519 ephemeral key exchange, HKDF-SHA256, ChaCha20-Poly1305 AEAD, Ed25519-signed responses, anti-replay nonces, rotating session tokens, and TLS SPKI pinning.
-- **Device binding & live control.** Cross-platform HWID fingerprinting with strict or fuzzy matching, concurrency policies (`reject_new` / `evict_oldest`), usage metering, and real-time WebSocket session kick.
-- **Hardened admin console.** Argon2id passwords, mandatory TOTP 2FA, append-only audit logs, IP/CIDR/HWID blacklists, light & dark themes, and English / Chinese UI.
-- **Multi-database.** SQLite (WAL) out of the box; PostgreSQL 16 and MySQL 8.4 supported with the same migrations.
-- **Native client SDKs.** One zero-`tokio`, zero-OpenSSL Rust core behind a small C ABI, wrapped for C/C++, Python, C# (.NET 8), and EPL.
+**Licensing & Auth**
+- Four per-app auth modes: license keys (`license_key`), user accounts with key recharge (`account`), hybrid (`hybrid`), and offline leases (`offline_lease`).
+- Four entitlement kinds: duration, metered usage count, permanent, and subscription plans.
+- Batch key minting with custom prefixes, one-time plaintext export, freeze/revoke controls, and manual Ed25519 offline lease issuance.
+
+**Devices & Live Sessions**
+- Cross-platform HWID binding (macOS, Linux, Windows) with strict or weighted fuzzy matching to tolerate minor hardware changes.
+- Configurable device rebind limits and duration deduction (`unbind_max_count`, `unbind_deduct_sec`), plus per-app concurrency policies (`reject_new` or `evict_oldest`).
+- HTTP heartbeats and persistent WebSocket sessions with real-time admin kick, atomic usage consumption, and per-app version/announcement notices.
+
+**Security & Protocol**
+- End-to-end encrypted Wire v1 gateway: X25519 ephemeral key exchange, HKDF-SHA256, ChaCha20-Poly1305 AEAD, Ed25519-signed responses, anti-replay nonces, and rotating session tokens.
+- Offline lease verification (`LIZEN-LEASE-V1`) with monotonic clock-rollback detection and optional TLS SPKI pinning.
+- Envelope-encrypted app private keys at rest (`LIZEN_MASTER_KEY` with rotation), Argon2id passwords, and mandatory TOTP 2FA for admins.
+
+**Console & Deployment**
+- Single ~6 MB Rust binary (~13 MiB distroless Docker image) with an embedded React dashboard, light/dark themes, and English / Chinese UI.
+- Built-in views for apps, keys, users, active sessions, IP/CIDR/HWID/subject blacklists, and append-only audit logs.
+- SQLite (WAL) out of the box; PostgreSQL 16 and MySQL 8.4 supported via the same migrations.
+
+See the [Feature Guide](./docs/features.md) for detailed modes, policies, and console capabilities.
 
 ## Quick Start
 
@@ -99,6 +113,7 @@ See [sdks/README.md](./sdks/README.md) for the C ABI specification and cross-lan
 
 ## Documentation
 
+- [Feature Guide](./docs/features.md) — auth modes, license policies, HWID, offline leases, and admin console
 - [Architecture](./docs/architecture.md) — workspace boundaries and single-node / cluster design
 - [Wire Protocol](./docs/protocol.md) — Wire v1 handshake, AEAD framing, HWID, and offline leases
 - [Data Model](./docs/data-model.md) — unified SQLite / PostgreSQL / MySQL schema
