@@ -1,0 +1,16 @@
+<Project>
+
+  <!--
+    Imported after Microsoft.TestPlatform.targets through the VSTestTargets
+    property, so this definition wins over the SDK's built-in VSTest target.
+    Runs the zero-NuGet console test runner and propagates its exit code.
+  -->
+  <Target Name="VSTest" DependsOnTargets="Build">
+    <PropertyGroup>
+      <_LizenDotnetHost Condition="'$(DOTNET_HOST_PATH)' != ''">$(DOTNET_HOST_PATH)</_LizenDotnetHost>
+      <_LizenDotnetHost Condition="'$(DOTNET_HOST_PATH)' == ''">dotnet</_LizenDotnetHost>
+    </PropertyGroup>
+    <Exec Command="&quot;$(_LizenDotnetHost)&quot; &quot;$(TargetPath)&quot;" />
+  </Target>
+
+</Project>

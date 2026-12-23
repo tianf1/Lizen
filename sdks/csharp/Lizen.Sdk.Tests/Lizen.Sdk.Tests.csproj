@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <VSTestTargets>$(MSBuildProjectDirectory)/VSTest.targets</VSTestTargets>
+    <LangVersion>latest</LangVersion>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Lizen.Sdk\Lizen.Sdk.csproj" />
+  </ItemGroup>
+
+  <!--
+    Zero third-party NuGet dependencies: `dotnet test` builds this console test
+    runner and VSTest.targets (imported after the .NET SDK targets via
+    VSTestTargets) executes it directly and propagates its exit code.
+  -->
+
+</Project>
