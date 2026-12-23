@@ -49,5 +49,5 @@
 | [T05](./T05-lizen-server.md) | `lizen-server` CLI + Wire v1 `/v1/rpc` `/v1/ws` + 强制 2FA Admin REST API + `rust-embed` | `main` (`093f0a3`) | ✅ 已验收合并 | **→ 已触发 T06 UI 接入** |
 | [T06](./T06-web-wire.md) | `web/` 接入真实 Admin API（严格沿用 `satnaing/shadcn-admin`，自动双语） | `main` (`0eba1aa`) | ✅ 已验收合并 | 单二进制 `embed-ui` 实机全链路验收通过 |
 | [T07](./T07-lizen-sdk-core.md) | `lizen-sdk-core` 零-tokio C ABI + 跨平台 HWID + TLS SPKI Pinning + C 头文件 | `main` (`8bd4f34`) | ✅ 已验收合并 | — |
-| [T08](./T08-language-sdks.md) | C/C++17、C#/.NET、Python 3.9+、易语言薄封装 SDK + 跨语言真实联调 | `feat/t08-sdks` | 🟡 已就绪待执行 | — |
-| `T09` | Docker / 宝塔脚本 + 三库 CI 矩阵 + `rust-embed` 单文件打包 | `feat/t09-release` | ⬜ 待规划 | — |
+| [T08](./T08-language-sdks.md) | C/C++17、C#/.NET、Python 3.9+、易语言薄封装 SDK + 跨语言真实联调 | `main` (`b7ba2da`) | ✅ 已验收合并 | — |
+| [T09](./T09-release-packaging.md) | Docker / 宝塔脚本 + 三库 CI 矩阵 + `rust-embed` 单文件发行打包 + v0.1 README | `feat/t09-release` | 🟡 已就绪待执行 | — |
