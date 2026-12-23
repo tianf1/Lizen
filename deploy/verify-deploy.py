@@ -13,6 +13,10 @@ import sys
 from pathlib import Path
 from typing import Dict, List
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = Path(__file__).resolve().parents[1]
 
 PASSED: List[str] = []
@@ -309,6 +313,8 @@ check_contains(
         "docker build -f deploy/Dockerfile -t lizen:ci-check .",
         "if (-not (Test-Path $py3))",
         "$py3 = Join-Path $pyDir \"python3.exe\"",
+        'PYTHONUTF8: "1"',
+        'PYTHONIOENCODING: "utf-8"',
     ],
     "CI workflow",
 )
@@ -341,6 +347,8 @@ check_contains(
         "docker/setup-buildx-action@v3",
         "if (-not (Test-Path $py3))",
         "$py3 = Join-Path $pyDir \"python3.exe\"",
+        'PYTHONUTF8: "1"',
+        'PYTHONIOENCODING: "utf-8"',
     ],
     "Release workflow",
 )

@@ -260,6 +260,21 @@ impl StateStore for InMemoryStateStore {
         Ok(())
     }
 
+    async fn release_rate_limit(&self, bucket_key: &str) -> DomainResult<()> {
+        let now = Instant::now();
+        if let Entry::Occupied(mut occupied) = self.rate_limits.entry(bucket_key.to_owned()) {
+            let bucket = occupied.get();
+            let expired = now.saturating_duration_since(bucket.window_started) >= bucket.window;
+            if expired || bucket.count <= 1 {
+                occupied.remove();
+            } else {
+                let next_count = occupied.get().count.saturating_sub(1);
+                occupied.get_mut().count = next_count;
+            }
+        }
+        Ok(())
+    }
+
     async fn upsert_online_session(
         &self,
         session: OnlineSessionSnapshot,

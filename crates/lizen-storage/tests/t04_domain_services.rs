@@ -2727,3 +2727,179 @@ async fn test_admin_login_pair_lockout_and_trusted_ip_immunity() {
         35
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_admin_login_l2_reservation_is_atomic_under_concurrency() {
+    let env = setup("admin-l2-concurrent").await;
+    let bootstrap = BootstrapAdminInput::new("root@example.com", "Sup3rSecret!pass");
+    let admin = env
+        .admin_auth
+        .bootstrap_admin(&bootstrap)
+        .await
+        .expect("bootstrap admin");
+    let workspace_id = admin.workspace_id.expect("workspace id");
+
+    let barrier = Arc::new(Barrier::new(12));
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let auth = Arc::clone(&env.admin_auth);
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            auth.start_admin_login("root@example.com", "wrong-password", "198.51.100.10")
+                .await
+        }));
+    }
+    let mut invalid = 0_usize;
+    let mut limited = 0_usize;
+    for handle in handles {
+        match handle.await.expect("join login task") {
+            Err(DomainError::InvalidCredentials) => invalid += 1,
+            Err(DomainError::RateLimited { .. }) => limited += 1,
+            other => panic!("unexpected concurrent result: {other:?}"),
+        }
+    }
+    assert_eq!(invalid, 5, "exactly five L2 failures may pass");
+    assert_eq!(
+        limited, 7,
+        "remaining seven concurrent requests must be limited"
+    );
+    let logs = audit_events(&env, workspace_id, None).await;
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "admin.login_failed")
+            .count(),
+        5
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn test_admin_login_l3_reservation_is_atomic_under_concurrency() {
+    let env = setup("admin-l3-concurrent").await;
+    let bootstrap = BootstrapAdminInput::new("root@example.com", "Sup3rSecret!pass");
+    let admin = env
+        .admin_auth
+        .bootstrap_admin(&bootstrap)
+        .await
+        .expect("bootstrap admin");
+    let workspace_id = admin.workspace_id.expect("workspace id");
+
+    let barrier = Arc::new(Barrier::new(40));
+    let mut handles = Vec::new();
+    for index in 0..40_u16 {
+        let auth = Arc::clone(&env.admin_auth);
+        let barrier = Arc::clone(&barrier);
+        let client_ip = format!("198.51.{}.{}", 100 + index / 250, 1 + index % 250);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            auth.start_admin_login("root@example.com", "wrong-password", &client_ip)
+                .await
+        }));
+    }
+    let mut invalid = 0_usize;
+    let mut limited = 0_usize;
+    for handle in handles {
+        match handle.await.expect("join login task") {
+            Err(DomainError::InvalidCredentials) => invalid += 1,
+            Err(DomainError::RateLimited { .. }) => limited += 1,
+            other => panic!("unexpected concurrent result: {other:?}"),
+        }
+    }
+    assert_eq!(invalid, 30, "exactly thirty L3 failures may pass");
+    assert_eq!(
+        limited, 10,
+        "remaining ten concurrent requests must be limited"
+    );
+    let logs = audit_events(&env, workspace_id, None).await;
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "admin.login_failed")
+            .count(),
+        30
+    );
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "admin.login_lockout_alert")
+            .count(),
+        1,
+        "lockout alert must be deduplicated"
+    );
+}
+
+#[tokio::test]
+async fn test_admin_login_success_releases_only_its_reserved_l3_slot() {
+    let env = setup("admin-l3-release-success").await;
+    let bootstrap = BootstrapAdminInput::new("root@example.com", "Sup3rSecret!pass");
+    env.admin_auth
+        .bootstrap_admin(&bootstrap)
+        .await
+        .expect("bootstrap admin");
+
+    // Accumulate three failures from a separate attacker IP.
+    let attacker_ip = "198.51.100.21";
+    for _ in 0..3 {
+        let error = env
+            .admin_auth
+            .start_admin_login("root@example.com", "wrong-password", attacker_ip)
+            .await
+            .expect_err("wrong password must fail");
+        assert!(matches!(error, DomainError::InvalidCredentials));
+    }
+    let account_bucket = "admin:login:account_fail:root@example.com";
+    let before = env
+        .state
+        .peek_rate_limit(account_bucket, 30, Duration::from_secs(300))
+        .await
+        .expect("peek before success");
+    assert!(before.allowed);
+    assert_eq!(
+        before.remaining, 27,
+        "three attacker failures must be counted"
+    );
+
+    // A correct password from a non-trusted IP reserves L3 and then releases
+    // exactly its own slot; the three attacker failures must remain.
+    let success_ip = "198.51.100.20";
+    let step = env
+        .admin_auth
+        .start_admin_login("root@example.com", "Sup3rSecret!pass", success_ip)
+        .await
+        .expect("correct password login step");
+    assert!(matches!(
+        step,
+        AdminLoginStep::RequiresTwoFactorEnrollment { .. }
+    ));
+    let after = env
+        .state
+        .peek_rate_limit(account_bucket, 30, Duration::from_secs(300))
+        .await
+        .expect("peek after success");
+    assert!(after.allowed);
+    assert_eq!(
+        after.remaining, 27,
+        "successful login must not consume or clear L3 failure quota"
+    );
+
+    // The successful (IP, account) pair bucket is reset; the attacker pair
+    // bucket keeps its three failures.
+    let success_pair = env
+        .state
+        .peek_rate_limit(
+            "admin:login:pair_fail:198.51.100.20:root@example.com",
+            5,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("peek success pair");
+    assert_eq!(success_pair.remaining, 5);
+    let attacker_pair = env
+        .state
+        .peek_rate_limit(
+            "admin:login:pair_fail:198.51.100.21:root@example.com",
+            5,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("peek attacker pair");
+    assert_eq!(attacker_pair.remaining, 2);
+}

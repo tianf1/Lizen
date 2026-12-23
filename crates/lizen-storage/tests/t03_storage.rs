@@ -2468,3 +2468,107 @@ async fn run_external_backend_contract(label: &str, url: &str) {
         .await
         .unwrap_or_else(|error| panic!("{label}: close store failed: {error}"));
 }
+
+#[tokio::test]
+async fn test_in_memory_state_store_release_rate_limit() {
+    let store = InMemoryStateStore::new();
+    let bucket = "admin:login:pair_fail:release";
+    let window = Duration::from_secs(60);
+
+    // Releasing a missing bucket is a no-op.
+    store
+        .release_rate_limit("missing-bucket")
+        .await
+        .expect("release missing bucket");
+
+    let _ = store
+        .check_rate_limit(bucket, 3, window)
+        .await
+        .expect("consume 1");
+    let _ = store
+        .check_rate_limit(bucket, 3, window)
+        .await
+        .expect("consume 2");
+    let before = store
+        .peek_rate_limit(bucket, 3, window)
+        .await
+        .expect("peek before release");
+    assert_eq!(before.remaining, 1);
+
+    // One release returns exactly one reserved unit without resetting the bucket.
+    store
+        .release_rate_limit(bucket)
+        .await
+        .expect("release once");
+    let after_one = store
+        .peek_rate_limit(bucket, 3, window)
+        .await
+        .expect("peek after one release");
+    assert!(after_one.allowed);
+    assert_eq!(after_one.remaining, 2);
+
+    // count<=1 removes the bucket, restoring full quota.
+    store
+        .release_rate_limit(bucket)
+        .await
+        .expect("release to zero");
+    let after_zero = store
+        .peek_rate_limit(bucket, 3, window)
+        .await
+        .expect("peek after zero");
+    assert_eq!(after_zero.remaining, 3);
+    assert!(store.release_rate_limit(bucket).await.is_ok());
+
+    // Exhausted bucket: releasing restores exactly one usable slot.
+    let full_bucket = "admin:login:account_fail:release";
+    for _ in 0..3 {
+        let decision = store
+            .check_rate_limit(full_bucket, 3, window)
+            .await
+            .expect("consume full bucket");
+        assert!(decision.allowed);
+    }
+    assert!(
+        !store
+            .peek_rate_limit(full_bucket, 3, window)
+            .await
+            .expect("peek exhausted")
+            .allowed
+    );
+    store
+        .release_rate_limit(full_bucket)
+        .await
+        .expect("release exhausted bucket");
+    let restored = store
+        .peek_rate_limit(full_bucket, 3, window)
+        .await
+        .expect("peek restored");
+    assert!(restored.allowed);
+    assert_eq!(restored.remaining, 1);
+    assert!(
+        store
+            .check_rate_limit(full_bucket, 3, window)
+            .await
+            .expect("consume restored slot")
+            .allowed
+    );
+
+    // Expired buckets are removed (no-op) and a subsequent check starts fresh.
+    let expired_bucket = "release-expired";
+    let short_window = Duration::from_millis(50);
+    let _ = store
+        .check_rate_limit(expired_bucket, 1, short_window)
+        .await
+        .expect("consume short bucket");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    store
+        .release_rate_limit(expired_bucket)
+        .await
+        .expect("release expired bucket");
+    let fresh = store
+        .check_rate_limit(expired_bucket, 1, short_window)
+        .await
+        .expect("fresh after expired release");
+    assert!(fresh.allowed);
+    assert_eq!(fresh.remaining, 0);
+}

@@ -59,6 +59,10 @@ pub trait StateStore: Send + Sync {
     /// Clears a rate-limit bucket (a missing bucket is a successful no-op).
     async fn reset_rate_limit(&self, bucket_key: &str) -> DomainResult<()>;
 
+    /// Atomically releases one previously reserved unit from `bucket_key`
+    /// (saturating at zero; missing or expired buckets are a no-op).
+    async fn release_rate_limit(&self, bucket_key: &str) -> DomainResult<()>;
+
     /// Inserts or refreshes an online session snapshot with a `TTL`.
     async fn upsert_online_session(
         &self,

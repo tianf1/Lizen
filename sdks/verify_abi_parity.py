@@ -15,6 +15,10 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = ROOT / "crates" / "lizen-sdk-core" / "include" / "lizen_core.h"
 CPP_HEADER = ROOT / "sdks" / "cpp" / "include" / "lizen.hpp"

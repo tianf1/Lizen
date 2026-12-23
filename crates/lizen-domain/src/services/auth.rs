@@ -609,26 +609,16 @@ impl AdminAuthService {
         Ok(())
     }
 
-    async fn record_login_failure(
+    async fn rollback_login_reservations(
         &self,
         pair_bucket: &str,
         account_bucket: &str,
-    ) -> DomainResult<RateLimitDecision> {
-        let _ = self
-            .state
-            .check_rate_limit(
-                pair_bucket,
-                ADMIN_LOGIN_PAIR_FAIL_MAX,
-                ADMIN_LOGIN_PAIR_FAIL_WINDOW,
-            )
-            .await?;
-        self.state
-            .check_rate_limit(
-                account_bucket,
-                ADMIN_LOGIN_ACCOUNT_FAIL_MAX,
-                ADMIN_LOGIN_ACCOUNT_FAIL_WINDOW,
-            )
-            .await
+        account_reserved: bool,
+    ) {
+        let _ = self.state.release_rate_limit(pair_bucket).await;
+        if account_reserved {
+            let _ = self.state.release_rate_limit(account_bucket).await;
+        }
     }
 
     async fn audit_login_failed(
@@ -689,12 +679,21 @@ impl AdminAuthService {
         admin: &crate::AdminUser,
         client_ip: &str,
         reason: &str,
-        pair_bucket: &str,
+        reserved_account_decision: Option<RateLimitDecision>,
         account_bucket: &str,
     ) -> DomainResult<()> {
-        let account_decision = self
-            .record_login_failure(pair_bucket, account_bucket)
-            .await?;
+        let account_decision = match reserved_account_decision {
+            Some(decision) => decision,
+            None => {
+                self.state
+                    .check_rate_limit(
+                        account_bucket,
+                        ADMIN_LOGIN_ACCOUNT_FAIL_MAX,
+                        ADMIN_LOGIN_ACCOUNT_FAIL_WINDOW,
+                    )
+                    .await?
+            }
+        };
         self.audit_login_failed(admin, client_ip, reason).await?;
         if !account_decision.allowed || account_decision.remaining == 0 {
             self.maybe_audit_lockout_alert(admin, client_ip).await?;
@@ -834,12 +833,12 @@ impl AdminAuthService {
         }
 
         let normalized_email = normalize_login_email(email);
-        // L2: per-(IP, account) failure budget, checked without incrementing so
-        // successful logins do not consume it.
+        // Reserve-before-Argon2: L2 consumes one slot atomically before any
+        // password hashing so concurrent requests cannot race past the cap.
         let pair_bucket = format!("admin:login:pair_fail:{client_ip}:{normalized_email}");
         let pair_decision = self
             .state
-            .peek_rate_limit(
+            .check_rate_limit(
                 &pair_bucket,
                 ADMIN_LOGIN_PAIR_FAIL_MAX,
                 ADMIN_LOGIN_PAIR_FAIL_WINDOW,
@@ -851,48 +850,80 @@ impl AdminAuthService {
             });
         }
 
-        // L3: cross-IP failure budget. Administrators who previously completed
-        // full 2FA from this IP are exempt from the L3 gate (but remain bound
-        // by L1 and L2).
+        // L3: cross-IP failure budget, reserved atomically before Argon2 for
+        // every untrusted IP. 2FA-verified trusted IPs skip the L3 gate.
         let trusted_ip = self.is_trusted_login_ip(&normalized_email, client_ip);
         let account_bucket = format!("admin:login:account_fail:{normalized_email}");
-        if !trusted_ip {
-            let account_decision = self
+        let account_reserved = !trusted_ip;
+        let mut reserved_account_decision: Option<RateLimitDecision> = None;
+        if account_reserved {
+            let account_decision = match self
                 .state
-                .peek_rate_limit(
+                .check_rate_limit(
                     &account_bucket,
                     ADMIN_LOGIN_ACCOUNT_FAIL_MAX,
                     ADMIN_LOGIN_ACCOUNT_FAIL_WINDOW,
                 )
-                .await?;
+                .await
+            {
+                Ok(decision) => decision,
+                Err(error) => {
+                    let _ = self.state.release_rate_limit(&pair_bucket).await;
+                    return Err(error);
+                }
+            };
             if !account_decision.allowed {
-                if let Some(admin) = self.admins.find_admin_by_email(&normalized_email).await? {
+                let _ = self.state.release_rate_limit(&pair_bucket).await;
+                if let Ok(Some(admin)) = self.admins.find_admin_by_email(&normalized_email).await {
                     self.maybe_audit_lockout_alert(&admin, client_ip).await?;
                 }
                 return Err(DomainError::RateLimited {
                     reset_after_ms: account_decision.reset_after_ms,
                 });
             }
+            reserved_account_decision = Some(account_decision);
         }
 
-        let Some(admin) = self.admins.find_admin_by_email(&normalized_email).await? else {
-            // Equalize timing with a real Argon2 verification.
-            let _ = self.hasher.verify_dummy_async(password).await?;
-            let _ = self
-                .record_login_failure(&pair_bucket, &account_bucket)
-                .await?;
-            return Err(DomainError::InvalidCredentials);
+        let admin = match self.admins.find_admin_by_email(&normalized_email).await {
+            Ok(Some(admin)) => admin,
+            Ok(None) => {
+                // Unknown account: timing-equalized dummy hash; the reserved L2
+                // (and L3 for untrusted IP) slots stay consumed as failures.
+                if let Err(error) = self.hasher.verify_dummy_async(password).await {
+                    self.rollback_login_reservations(
+                        &pair_bucket,
+                        &account_bucket,
+                        account_reserved,
+                    )
+                    .await;
+                    return Err(error);
+                }
+                return Err(DomainError::InvalidCredentials);
+            }
+            Err(error) => {
+                self.rollback_login_reservations(&pair_bucket, &account_bucket, account_reserved)
+                    .await;
+                return Err(error);
+            }
         };
-        let password_valid = self
+        let password_valid = match self
             .hasher
             .verify_password_async(password, &admin.password_hash)
-            .await?;
+            .await
+        {
+            Ok(valid) => valid,
+            Err(error) => {
+                self.rollback_login_reservations(&pair_bucket, &account_bucket, account_reserved)
+                    .await;
+                return Err(error);
+            }
+        };
         if !password_valid {
             self.handle_existing_login_failure(
                 &admin,
                 client_ip,
                 "invalid_credentials",
-                &pair_bucket,
+                reserved_account_decision,
                 &account_bucket,
             )
             .await?;
@@ -903,13 +934,18 @@ impl AdminAuthService {
                 &admin,
                 client_ip,
                 "inactive_account",
-                &pair_bucket,
+                reserved_account_decision,
                 &account_bucket,
             )
             .await?;
             return Err(DomainError::InvalidCredentials);
         }
         self.state.reset_rate_limit(&pair_bucket).await?;
+        if account_reserved {
+            // Return only this request's reserved L3 slot; never reset the
+            // account bucket or erase concurrent distributed failure counts.
+            self.state.release_rate_limit(&account_bucket).await?;
+        }
 
         let has_totp = admin.totp_secret_enc.is_some();
         let has_passkey = admin

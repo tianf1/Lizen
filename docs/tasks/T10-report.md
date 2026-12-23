@@ -1,22 +1,22 @@
 # T10 交付报告：代理可信链加固、防管理员定向锁死 DoS、审计网络取证与 CI 全绿修复
 
 - **分支**：`feat/t10-security-hardening`（基于最新 `main` `e95dd0e` 切出，未在 `main` 上修改）
-- **状态**：完成（含 Architect Audit Round-1 返工修复）。§6 全部验收命令退出码 `0`；额外验证临时移开 `web/dist` 后 CLI doctor 回归测试仍通过
+- **状态**：完成（含 Architect Audit Round-1 / Round-2 返工修复）。§6 / §7 全部验收命令退出码 `0`；额外验证临时移开 `web/dist` 后 CLI doctor 回归测试仍通过
 - **修改范围**：仅任务书 Allowed Paths 内文件；`web/**`、`crates/lizen-proto/**`、`crates/lizen-sdk-core/**`、`sdks/**`、`Cargo.toml`、`Cargo.lock`、`AGENTS.md`、`SECURITY.md`、`README*.md`、其他文档零改动
 - **本机工具链**：`cargo +1.90.0`（rustc 1.90.0、rustfmt 1.8.0、clippy 0.1.90）可用，全部验收均使用该工具链；默认 stable 为 rustc 1.100.1
 
 ---
 
-## 1. 改动清单（20 个文件，均在 Allowed Paths 内；含 Round-1 定向放行的 t07 单行字段补充）
+## 1. 改动清单（22 个文件，均在 Allowed Paths 内；含 Round-1 定向放行 t07 单行字段与 Round-2 定向放行 SDK Python 脚本 UTF-8 修复）
 
 | 路径 | 类型 | 说明 |
 |---|---|---|
-| `crates/lizen-domain/src/ports.rs` | 修改 | `StateStore` 新增只读 `peek_rate_limit` 与 `reset_rate_limit` 原语 |
-| `crates/lizen-domain/src/services/auth.rs` | 修改 | 管理员登录重构为 L1–L4 四层防爆破/防定向锁死机制；失败与锁死告警去重审计；可信登录 IP 有界缓存（4096 条 / 7 天） |
+| `crates/lizen-domain/src/ports.rs` | 修改 | `StateStore` 新增只读 `peek_rate_limit`、`reset_rate_limit` 与原子归还 `release_rate_limit` 原语 |
+| `crates/lizen-domain/src/services/auth.rs` | 修改 | 管理员登录重构为 L1–L4 四层防爆破/防定向锁死机制；Round-2 改为 Argon2id 前原子预扣 + 成功归还 / 异常回滚，消除 L2/L3 并发 TOCTOU；失败与锁死告警去重审计；可信登录 IP 有界缓存（4096 条 / 7 天） |
 | `crates/lizen-sdk-core/tests/t07_sdk_e2e.rs` | 修改（Round-1 定向放行） | 仅在 `ServerConfig` 字面量中补充 `trusted_proxies: lizen_server::config::default_trusted_proxies()` 一行，未改动 `lizen-sdk-core/src/**` 或该测试其他行 |
-| `crates/lizen-storage/src/state/memory.rs` | 修改 | 实现 `peek_rate_limit`（只读、不改计数）与 `reset_rate_limit`；校验 `max_requests > 0` 与非零窗口 |
-| `crates/lizen-storage/tests/t03_storage.rs` | 修改 | 新增 peek 只读不递增、reset 清除、窗口过期与非法参数契约测试 |
-| `crates/lizen-storage/tests/t04_domain_services.rs` | 修改 | 新增单 IP 5 次失败截断、其他 IP 正常登录、6 个外部 IP 分布式 30 次触发告警去重、可信 IP 免疫 L3 但仍受 L2 约束测试 |
+| `crates/lizen-storage/src/state/memory.rs` | 修改 | 实现 `peek_rate_limit`（只读、不改计数）、`reset_rate_limit` 与分片锁内原子 `release_rate_limit`；校验 `max_requests > 0` 与非零窗口 |
+| `crates/lizen-storage/tests/t03_storage.rs` | 修改 | 新增 peek 只读不递增、reset 清除、Round-2 `release_rate_limit` 递减/归零移除/不存在/过期 no-op/恢复 1 配额、窗口过期与非法参数契约测试 |
+| `crates/lizen-storage/tests/t04_domain_services.rs` | 修改 | 新增单 IP 5 次失败截断、其他 IP 正常登录、6 个外部 IP 分布式 30 次触发告警去重、可信 IP 免疫 L3 但仍受 L2 约束测试；Round-2 新增 Barrier 并发 L2（12→5/7）、L3（40→30/10）与合法登录只归还自身 L3 槽位测试 |
 | `crates/lizen-server/src/config.rs` | 修改 | `TrustedCidr` 零依赖解析/规范化/前缀匹配、拒绝 `/0` 与非法掩码；可信代理列表解析与默认环回白名单；启动 fail-fast 校验；`ServerConfig` 原生 `trusted_proxies` 值字段（Round-1 移除 Deref/全局表/Box::leak） |
 | `crates/lizen-server/src/cli.rs` | 修改 | 新增 `--trusted-proxies` / `LIZEN_TRUSTED_PROXIES`（默认 `127.0.0.0/8,::1/128`）；`serve` 启动 fail-fast；`doctor` 新增 `proxy_trust` 体检项；Round-1 起无论 trust_proxy 开关均拦截非法列表 |
 | `crates/lizen-server/src/extract.rs` | 修改 | `ClientNetworkInfo`、任务局部网络上下文、受信 peer 白名单校验、从右往左剥离受信代理 XFF、畸形/非 UTF-8/冲突头 fail-closed、审计 XFF 快照清洗与尾部保留 256 字符；Round-1 起空/纯逗号 XFF 也直接 fail-closed 且不降级 X-Real-IP |
@@ -27,10 +27,12 @@
 | `deploy/.env.example` | 修改 | 新增 `LIZEN_TRUSTED_PROXIES=127.0.0.0/8,::1/128` 与最小权限注释 |
 | `deploy/docker-compose.yml` | 修改 | 透传 `LIZEN_TRUSTED_PROXIES`（默认环回） |
 | `deploy/README.md` | 修改 | 补充可信代理 CIDR 配置与防 XFF 伪造安全说明（Docker 跨容器具体 IP、绝不宽泛网段、CDN `set_real_ip_from`/`real_ip_header`） |
-| `deploy/verify-deploy.py` | 修改 | 断言 Nginx 使用 `$remote_addr` 覆盖并反向正则禁止 `$proxy_add_x_forwarded_for`；断言 `LIZEN_TRUSTED_PROXIES` 出现在模板/Compose/README；断言两工作流 Windows `python3.exe` 存在性 `Test-Path` 守卫 |
-| `.github/workflows/ci.yml` | 修改 | Windows `python3` 别名步骤改为 `Test-Path $py3` 幂等守卫，不再对自身 `Copy-Item -Force` |
-| `.github/workflows/release.yml` | 修改 | 同上，修复 Windows release 打包步骤 |
-| `docs/tasks/T10-report.md` | 新增 | 本报告与完整验收输出 |
+| `deploy/verify-deploy.py` | 修改 | 断言 Nginx 使用 `$remote_addr` 覆盖并反向正则禁止 `$proxy_add_x_forwarded_for`；断言 `LIZEN_TRUSTED_PROXIES` 出现在模板/Compose/README；断言两工作流 Windows `python3.exe` 存在性 `Test-Path` 守卫；Round-2 新增 UTF-8 标准流防崩溃配置与两工作流 `PYTHONUTF8` / `PYTHONIOENCODING` 断言 |
+| `.github/workflows/ci.yml` | 修改 | Windows `python3` 别名步骤改为 `Test-Path $py3` 幂等守卫；Round-2 顶层 env 新增 `PYTHONUTF8: "1"` 与 `PYTHONIOENCODING: "utf-8"` |
+| `.github/workflows/release.yml` | 修改 | 同上修复 Windows release 打包步骤，并新增 `PYTHONUTF8` / `PYTHONIOENCODING` 顶层 env |
+| `docs/tasks/T10-report.md` | 新增 | 本报告与 Round-0 / Round-1 / Round-2 完整验收输出 |
+| `sdks/verify_abi_parity.py` | 修改（Round-2 定向放行） | 顶部统一将 stdout/stderr `reconfigure(encoding="utf-8", errors="replace")`，消除 Windows cp1252 下输出易语言中文提示的 `UnicodeEncodeError` |
+| `sdks/run_e2e.py` | 修改（Round-2 定向放行） | 顶部统一 UTF-8 标准流配置；唯一 `subprocess.run(..., text=True)` 显式补充 `encoding="utf-8", errors="replace"` |
 
 未修改任何 Forbidden Paths，也未引入任何新依赖（`Cargo.toml` / `Cargo.lock` 零改动）。
 
@@ -90,7 +92,7 @@
 - **单元/契约测试**：`TrustedCidr` 解析/规范化/拒绝非法、`extract_client_network` 完整矩阵、任务局部上下文、`merge_network_detail` 合并语义、可信 IP 缓存有界淘汰、`peek/reset_rate_limit` 只读与重置。
 - **域服务测试**：L2 截断、跨 IP 正常登录、L3 分布式阈值与告警去重、可信 IP 免疫 L3 与 L2 约束、未知邮箱无审计。
 - **HTTP/Wire E2E**：攻击 #1 轮换 XFF 绕过失效、攻击 #2 黑名单拒绝 + 白名单注册 + 审计 `network` 取证、攻击 #3 定向锁死期间可信 IP 正常登录并完成 TOTP、`AppState::new` 无白名单 fail-fast。
-- **全量结果**：20 个 test target（含 doc-tests）/ **126 项测试全部通过**（Round-1 新增空/纯逗号 XFF 单元测试与 doctor 非法代理列表断言）。
+- **全量结果**：20 个 test target（含 doc-tests）/ **130 项测试全部通过**（Round-1 新增空/纯逗号 XFF 单元测试与 doctor 非法代理列表断言；Round-2 新增 `release_rate_limit` 契约测试、L2 12 并发 5/7、L3 40 并发 30/10、合法登录只归还自身 L3 槽位测试）。
 
 ---
 
@@ -865,4 +867,385 @@ index e951623..add3a45 100644
          cookie_secure: false,
          cors_origins: Vec::new(),
          ui_dir: None,
+```
+
+---
+
+## 7. Architect Audit Round-2 返工修复与完整复验
+
+### 7.1 返工修复说明
+
+| 项 | 级别 | 修复内容 |
+|---|---|---|
+| 1 | P1（并发安全） | **L2/L3 改为 Argon2id 前原子预扣 + 成功归还 / 异常回滚**：`StateStore` 新增 `release_rate_limit`，`InMemoryStateStore` 通过 `DashMap::entry` 在分片锁内原子递减、归零/过期移除、缺失/过期 no-op；`start_admin_login` 在进入 Argon2id 前分别以 `check_rate_limit` 原子预扣 L2（5/60s）与 L3（30/300s，仅非可信 IP）。L3 拒绝时先 `release_rate_limit` 退还 L2；DB/Argon2 内部错误回滚本请求预扣槽位；未知邮箱/密码错误/非 Active 直接使用已预扣结果且不重复扣减；密码正确且 Active 时 `reset_rate_limit` 清除 L2，非可信 IP 仅 `release_rate_limit` 精确归还本请求占用的 1 个 L3 槽位（绝不 reset L3，保留其他攻击 IP 计数）；可信 IP 输错密码时再调用一次 L3 `check_rate_limit` 记录失败并据其判断阈值告警。 |
+| 1（测试） | P1 | `t03_storage.rs` 新增 `release_rate_limit` 递减、归零移除、耗尽后恢复 1 配额、不存在/过期 no-op 测试；`t04_domain_services.rs` 新增 Barrier 并发测试：同 IP/账号 12 并发恰好 5 次 `InvalidCredentials` + 7 次 `RateLimited`；40 个不同外部 IP 对同一账号并发恰好 30 次 `InvalidCredentials` + 10 次 `RateLimited` 且 `admin.login_lockout_alert` 仅 1 条；非可信 IP 正确密码登录后 `account_fail` remaining 保持未减少且不清理其他攻击 IP 的失败计数。 |
+| 2 | P0（Windows CI） | `.github/workflows/ci.yml` 与 `.github/workflows/release.yml` 顶层 env 增加 `PYTHONUTF8: "1"`、`PYTHONIOENCODING: "utf-8"`；`sdks/verify_abi_parity.py`、`sdks/run_e2e.py`、`deploy/verify-deploy.py` 顶部统一 `sys.stdout` / `sys.stderr` 的 `reconfigure(encoding="utf-8", errors="replace")`；`sdks/run_e2e.py` 的 `subprocess.run(..., text=True)` 显式补充 `encoding="utf-8", errors="replace"`。`deploy/verify-deploy.py` 新增两工作流上述两项 env 的静态断言。 |
+
+本轮允许修改的文件（全部在白名单内）：`crates/lizen-domain/src/ports.rs`、`crates/lizen-domain/src/services/auth.rs`、`crates/lizen-storage/src/state/memory.rs`、`crates/lizen-storage/tests/t03_storage.rs`、`crates/lizen-storage/tests/t04_domain_services.rs`、`sdks/verify_abi_parity.py`、`sdks/run_e2e.py`、`deploy/verify-deploy.py`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`docs/tasks/T10-report.md`。未触及 `web/**`、`Cargo.toml`、`Cargo.lock`、`crates/lizen-proto/**`、`crates/lizen-sdk-core/**` 及未列路径；未提交 `docs/tasks/T10-fixes-r2.md`。
+
+### 7.2 Round-2 复验命令完整输出
+
+#### 7.2.1 `git diff --name-only main`
+
+```text
+.github/workflows/ci.yml
+.github/workflows/release.yml
+crates/lizen-domain/src/ports.rs
+crates/lizen-domain/src/services/auth.rs
+crates/lizen-sdk-core/tests/t07_sdk_e2e.rs
+crates/lizen-server/src/cli.rs
+crates/lizen-server/src/config.rs
+crates/lizen-server/src/extract.rs
+crates/lizen-server/src/state.rs
+crates/lizen-server/src/wire.rs
+crates/lizen-server/tests/t05_server_e2e.rs
+crates/lizen-storage/src/state/memory.rs
+crates/lizen-storage/tests/t03_storage.rs
+crates/lizen-storage/tests/t04_domain_services.rs
+deploy/.env.example
+deploy/README.md
+deploy/docker-compose.yml
+deploy/nginx-baota.conf
+deploy/verify-deploy.py
+docs/tasks/T10-report.md
+sdks/run_e2e.py
+sdks/verify_abi_parity.py
+```
+
+#### 7.2.2 `cargo +1.90.0 fmt --all -- --check`（exit 0，无输出）
+
+```text
+
+```
+
+#### 7.2.3 `cargo +1.90.0 clippy --workspace --all-targets -- -D warnings`（exit 0）
+
+```text
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.80s
+```
+
+#### 7.2.4 `cargo +1.90.0 test --workspace`（exit 0，130 项测试全部通过）
+
+```text
+   Compiling lizen-domain v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-domain)
+   Compiling lizen-storage v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-storage)
+   Compiling lizen-cloudfn v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-cloudfn)
+   Compiling lizen-payments v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-payments)
+   Compiling lizen-server v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-server)
+   Compiling lizen-sdk-core v0.1.0 (/Users/tfone/.gemini/antigravity/scratch/lizen/crates/lizen-sdk-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 36.84s
+     Running unittests src/lib.rs (target/debug/deps/lizen_cloudfn-848a2484370eedfe)
+
+running 1 test
+test tests::links_against_domain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/lizen_domain-8e4ad448f1ba0821)
+
+running 9 tests
+test codec::tests::protocol_enum_codecs_round_trip ... ok
+test enums::tests::round_trips_every_enum_through_its_stable_string ... ok
+test services::auth::tests::totp_generates_uri_and_verifies_with_plus_minus_one_step ... ok
+test services::session::tests::semver_comparator_handles_prefixes_and_missing_components ... ok
+test tests::supports_proto_v1 ... ok
+test services::licensing::tests::license_generator_format_charset_and_uniqueness ... ok
+test services::auth::tests::argon2id_hash_and_verify_round_trip ... ok
+test services::auth::tests::trusted_login_ip_cache_prunes_expired_and_evicts_oldest ... ok
+test services::auth::tests::production_argon2id_params_match_protocol ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.52s
+
+     Running unittests src/lib.rs (target/debug/deps/lizen_payments-0e81d4a6da7f916a)
+
+running 1 test
+test tests::links_against_domain ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/deps/lizen_proto-a4ef4c5415d0538b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/protocol_tests.rs (target/debug/deps/protocol_tests-99f89ad4f67454fc)
+
+running 20 tests
+test license_key_and_token_hashing_and_ct_eq ... ok
+test hwid_normalization_and_hmac_digest_determinism ... ok
+test hwid_strict_fuzzy_and_empty_sets ... ok
+test hwid_custom_weights_and_mode_serde ... ok
+test debug_redaction_and_zeroize_prevent_secret_leaks ... ok
+test key_encoding_roundtrips_and_ring_validation ... ok
+test vault_roundtrip_rotation_and_substitution_attacks ... ok
+test vault_deterministic_seal_and_reencrypt ... ok
+test offline_lease_rejects_tampering_wrong_key_app_and_format ... ok
+test offline_lease_issue_verify_and_perpetual_drift ... ok
+test offline_lease_time_rollback_and_hwid_checks ... ok
+test wire_v1_forward_secrecy_holds_even_if_app_kex_priv_leaks ... ok
+test wire_v1_clock_skew_boundaries_and_signed_skew_response ... ok
+test wire_v1_rejects_low_order_curve_keys ... ok
+test wire_v1_full_roundtrip_and_typed_rpc_frames ... ok
+test wire_v1_rejects_ciphertext_bitflip_and_header_tampering ... ok
+test wire_v1_rejects_corrupted_ct_and_wrong_version_after_valid_sig ... ok
+test wire_v1_rejects_nonce_mismatch_before_signature_check ... ok
+test wire_v1_rejects_bad_signature_before_decryption ... ok
+test wire_v1_deterministic_test_vector ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running unittests src/lib.rs (target/debug/deps/lizen_sdk_core-11136962f0ce5e83)
+
+running 23 tests
+test config::tests::pin_parsing_supports_base64url_and_lowercase_hex ... ok
+test config::tests::invalid_pin_formats_are_rejected ... ok
+test config::tests::base_url_requires_http_or_https_without_query ... ok
+test ffi::tests::ffi_null_and_invalid_utf8_inputs_return_errors_without_panicking ... ok
+test ffi::tests::ffi_invalid_json_and_null_client_are_rejected ... ok
+test ffi::tests::ffi_guard_converts_panics_into_internal_panic_status ... ok
+test ffi::tests::ffi_version_and_null_free_are_safe ... ok
+test config::tests::from_json_returns_normalized_defaults_and_rejects_unsafe_configs ... ok
+test ffi::tests::ffi_rejects_invalid_uuid_null_ws_args_and_oversized_inputs ... ok
+test push::tests::websocket_push_kick_requires_session_and_fresh_timestamp ... ok
+test push::tests::websocket_push_valid_signature_passes ... ok
+test tests::sdk_uses_proto_v1 ... ok
+test transport::tests::extracts_exact_spki_der_from_certificate ... ok
+test transport::tests::rpc_and_ws_urls_preserve_base_path_and_encode_ticket ... ok
+test transport::tests::tls_spki_backup_pin_matches ... ok
+test transport::tests::tls_spki_matches_intermediate_chain_certificate ... ok
+test transport::tests::tls_spki_primary_pin_matches ... ok
+test transport::tests::tls_spki_wrong_pin_returns_mismatch ... ok
+test push::tests::websocket_push_tampered_command_ts_or_payload_is_rejected ... ok
+test push::tests::websocket_push_wrong_public_key_is_rejected ... ok
+test hwid::tests::host_collection_is_nonempty_and_digests_are_32_byte_hmacs ... ok
+test ffi::tests::ffi_create_collect_hwid_and_free ... ok
+test hwid::tests::custom_factors_are_prefixed_hashed_and_never_exposed_in_plaintext ... ok
+
+test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+     Running tests/t07_sdk_e2e.rs (target/debug/deps/t07_sdk_e2e-f32606b030472ba7)
+
+running 8 tests
+test test_sdk_auto_clock_skew_recovery ... ok
+test test_sdk_activate_heartbeat_consume_logout_e2e ... ok
+test test_sdk_websocket_concurrent_connect_lifecycle ... ok
+test test_sdk_account_register_recharge_and_login_e2e ... ok
+test test_sdk_websocket_signed_kick_callback_e2e ... ok
+test test_sdk_c_abi_full_lifecycle_and_header_compile ... ok
+test test_sdk_ws_disconnect_waits_for_callback_completion_e2e ... ok
+test test_sdk_offline_lease_verify_and_rollback_detection ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+     Running unittests src/lib.rs (target/debug/deps/lizen_server-ccafe18c54bb029b)
+
+running 22 tests
+test config::tests::proxy_trust_requires_non_empty_allowlist_when_enabled ... ok
+test config::tests::trusted_proxy_list_dedups_and_defaults_to_loopback ... ok
+test config::tests::trusted_cidr_canonicalizes_ipv4_mapped_ipv6 ... ok
+test config::tests::trusted_cidr_rejects_wildcard_and_malformed_masks ... ok
+test config::tests::trusted_cidr_supports_ipv4_ipv6_bare_and_network_masking ... ok
+test extract::tests::all_trusted_xff_entries_return_leftmost_trusted_address ... ok
+test extract::tests::empty_xff_header_fails_closed_without_x_real_ip_fallback ... ok
+test extract::tests::ipv4_mapped_peer_is_canonicalized_before_allowlist_check ... ok
+test extract::tests::malformed_rightmost_xff_token_fails_closed_to_peer ... ok
+test extract::tests::multi_hop_trusted_chain_is_peeled_from_right_to_left ... ok
+test extract::tests::multiple_xff_header_lines_are_combined_in_order ... ok
+test extract::tests::non_utf8_xff_header_fails_closed ... ok
+test extract::tests::trust_proxy_false_ignores_xff_and_x_real_ip ... ok
+test extract::tests::trusted_proxy_uses_rightmost_untrusted_xff_entry ... ok
+test extract::tests::untrusted_tcp_peer_fails_closed_even_when_trust_proxy_enabled ... ok
+test extract::tests::x_real_ip_requires_exactly_one_valid_header ... ok
+test extract::tests::oversized_xff_snapshot_keeps_rightmost_evidence_and_cleans_controls ... ok
+test static_ui::tests::rejects_traversal_and_normalizes_spa_paths ... ok
+test state::tests::omitted_forwarded_for_is_absent_from_network_object ... ok
+test state::tests::network_detail_is_added_to_empty_and_object_details ... ok
+test state::tests::existing_network_key_and_non_object_details_are_preserved ... ok
+test extract::tests::task_local_network_context_is_scoped ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/deps/lizen-a587aefa78013beb)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/t05_server_e2e.rs (target/debug/deps/t05_server_e2e-54647e3e7bf0d7b1)
+
+running 13 tests
+test test_app_state_rejects_trust_proxy_without_trusted_cidrs ... ok
+test test_health_ready_security_headers_and_api_404_isolation ... ok
+test test_admin_crud_apps_keys_subjects_blacklist_audit_and_sanitization ... ok
+test test_admin_mandatory_2fa_full_http_lifecycle ... ok
+test test_trust_proxy_blocks_spoofed_forwarded_ip ... ok
+test test_trusted_proxy_blacklist_and_network_audit_forensics ... ok
+test test_websocket_ticket_and_millisecond_kick_push ... ok
+test test_wire_v1_http_rpc_end_to_end_and_body_limit ... ok
+test test_t04_hardening_recharge_ratelimit_and_empty_hwid_no_burn ... ok
+test test_admin_login_lockout_resilience_and_trusted_ip_e2e ... ok
+test test_trusted_proxy_blocks_xff_rate_limit_bypass ... ok
+test test_cli_init_migrate_keygen_reencrypt_and_doctor ... ok
+test test_websocket_revalidation_closes_banned_subject_without_kick ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.93s
+
+     Running unittests src/lib.rs (target/debug/deps/lizen_storage-4759f1006043af52)
+
+running 3 tests
+test tests::links_against_domain ... ok
+test state::memory::tests::nonce_zero_ttl_is_rejected_and_publish_does_not_allocate_channels ... ok
+test state::memory::tests::expired_rate_limit_buckets_are_swept ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests/t03_storage.rs (target/debug/deps/t03_storage-29bb3cc862a7c13b)
+
+running 15 tests
+test test_external_database_backends_when_configured ... ok
+test test_in_memory_state_store_peek_and_reset_rate_limit ... ok
+test test_entitlement_stacking_rules_and_grant_validation ... ok
+test test_application_keys_envelope_encrypted_at_rest ... ok
+test test_blacklist_and_append_only_audit_logs ... ok
+test test_migrations_idempotent_and_sqlite_wal ... ok
+test test_in_memory_state_store_release_rate_limit ... ok
+test test_license_key_concurrent_redemption_prevents_double_spend ... ok
+test test_concurrent_stacking_of_distinct_keys_is_atomic ... ok
+test test_sqlite_memory_mode_connects_without_wal_error ... ok
+test test_in_memory_state_store_concurrent_nonce_replay ... ok
+test test_session_token_rotation_and_kick ... ok
+test test_workspace_isolation_enforced ... ok
+test test_session_expiry_and_concurrent_rotation ... ok
+test test_in_memory_state_store_rate_limit_and_pubsub_kick ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.52s
+
+     Running tests/t04_domain_services.rs (target/debug/deps/t04_domain_services-2491ee82f1748f82)
+
+running 15 tests
+test test_admin_login_l2_reservation_is_atomic_under_concurrency ... ok
+test test_audit_hardening_admin_2fa_overwrite_and_rate_limit ... ok
+test test_blacklist_enforcement_and_atomic_usage_consumption ... ok
+test test_concurrency_reject_new_and_evict_oldest_broadcast ... ok
+test test_admin_login_success_releases_only_its_reserved_l3_slot ... ok
+test test_heartbeat_rotation_version_update_and_token_clone_autokill ... ok
+test test_admin_login_l3_reservation_is_atomic_under_concurrency ... ok
+test test_account_register_login_recharge_and_auth_mode_guards ... ok
+test test_hwid_device_limit_and_atomic_rebind_deduction ... ok
+test test_offline_lease_issuance_and_local_proto_verify ... ok
+test test_wire_gateway_replay_and_clock_skew_signed_responses ... ok
+test test_wire_v1_end_to_end_key_activation_and_relogin ... ok
+test test_mandatory_admin_2fa_enrollment_and_totp_anti_replay ... ok
+test test_audit_hardening_recharge_auth_and_concurrency_limits ... ok
+test test_admin_login_pair_lockout_and_trusted_ip_immunity ... ok
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.51s
+
+   Doc-tests lizen_cloudfn
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests lizen_domain
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests lizen_payments
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests lizen_proto
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests lizen_sdk_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests lizen_server
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests lizen_storage
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+#### 7.2.5 `python3 deploy/verify-deploy.py`（exit 0）
+
+```text
+[PASS] Dockerfile: required markers present
+[PASS] Dockerfile: three stages in order (web-builder, rust-builder, runtime)
+[PASS] Dockerfile: no root USER
+[PASS] Dockerfile no hardcoded master key: pattern check passed
+[PASS] .dockerignore: required markers present
+[PASS] Compose base: required markers present
+[PASS] Compose base no hardcoded master key: pattern check passed
+[PASS] Compose PostgreSQL overlay: required markers present
+[PASS] PostgreSQL overlay has no default password: pattern check passed
+[PASS] Compose MySQL overlay: required markers present
+[PASS] MySQL overlay has no default password: pattern check passed
+[PASS] .env.example: required markers present
+[PASS] .env.example: LIZEN_MASTER_KEY left blank
+[PASS] .env.example: no default administrator password
+[PASS] CI workflow: required markers present
+[PASS] ci.yml indentation uses spaces
+[PASS] Release workflow: required markers present
+[PASS] release.yml indentation uses spaces
+[PASS] systemd unit: required markers present
+[PASS] Nginx Baota template: required markers present
+[PASS] Nginx template must overwrite X-Forwarded-For (never append client-supplied hops): pattern check passed
+[PASS] install.sh: required markers present
+[PASS] install.sh: password only via environment or hidden prompt
+[PASS] install.sh: init invocation has no password flag
+[PASS] install.sh: dry-run exits before host mutation
+[PASS] install.sh: chown -R lizen:lizen + chmod 0750 run after init/doctor and before service start
+[PASS] install.sh: systemd unit paths are rendered from --install-dir/--data-dir/--config-dir
+[PASS] install.sh: unit template renderer escapes sed replacement metacharacters
+[PASS] package-release.sh: required markers present
+[PASS] package-release.sh: never deletes a hard-coded absolute path
+[PASS] package-release.sh: init uses LIZEN_INIT_PASSWORD env only
+[PASS] bash -n deploy/install.sh: exit 0
+[PASS] bash -n deploy/package-release.sh: exit 0
+[PASS] install.sh --dry-run: exit 0
+[PASS] install.sh --dry-run output contains the planned safe steps
+[PASS] deploy README non-interactive install: required markers present
+[PASS] deploy/README.md: preserves password only through sudo --preserve-env
+[PASS] secret scan: no hardcoded master key, admin password or weak defaults
+[PASS] English README: required markers present
+[PASS] Chinese README: required markers present
+[PASS] English README EPL platform row: required markers present
+[PASS] Chinese README EPL platform row: required markers present
+[PASS] README.md: no hardcoded key or password
+[PASS] README.zh-CN.md: no hardcoded key or password
+
+verify-deploy: 44 passed, 0 failed
+ALL DEPLOYMENT CHECKS PASSED
+```
+
+#### 7.2.6 `python3 sdks/verify_abi_parity.py`（exit 0）
+
+```text
+[OK] parsed lizen_core.h: 16 exported functions (with full signatures), 13 status codes
+[OK] C++ lizen.hpp: 16 functions + 13 status values
+[OK] Python _ffi.py/errors.py: exact 16 prototypes/restypes + 13 statuses + c_void_p release safety
+[OK] C# NativeMethods.cs/LizenStatus.cs: exact 16 DllImports + DLL name + Cdecl + ExactSpelling + per-param I1 + 13 statuses
+[OK] EPL LizenSDK.e.txt: exact 16 @cdecl DLL commands (params/types/参考) + 13 constants
+[OK] EPL example_main.e.txt: valid 如果/否则/如果结束 and logical .判断 conditions
+[OK] verifier mutation self-tests: 12 negative ABI drift mutations rejected
+ABI parity check PASSED: 16 functions x 4 languages, 13 status codes x 4 languages, exact Python/C#/EPL signatures, C# bool marshalling + EPL @cdecl + Python pointer release verified
 ```
