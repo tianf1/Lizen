@@ -69,7 +69,10 @@ jobs:
         shell: pwsh
         run: |
           $pyDir = Split-Path (Get-Command python).Source
-          Copy-Item (Join-Path $pyDir "python.exe") (Join-Path $pyDir "python3.exe") -Force
+          $py3 = Join-Path $pyDir "python3.exe"
+          if (-not (Test-Path $py3)) {
+            Copy-Item (Join-Path $pyDir "python.exe") $py3 -Force
+          }
       - uses: Swatinem/rust-cache@v2
       - name: Install frontend dependencies
         if: matrix.package

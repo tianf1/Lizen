@@ -2550,3 +2550,180 @@ async fn test_audit_hardening_recharge_auth_and_concurrency_limits() {
         .expect("basic exists");
     assert_eq!(after_second.status, EntitlementStatus::Active);
 }
+
+#[tokio::test]
+async fn test_admin_login_pair_lockout_and_trusted_ip_immunity() {
+    let env = setup("admin-login-lockout").await;
+    let now = now_secs();
+    let bootstrap = BootstrapAdminInput::new("root@example.com", "Sup3rSecret!pass");
+    let admin = env
+        .admin_auth
+        .bootstrap_admin(&bootstrap)
+        .await
+        .expect("bootstrap admin");
+    let workspace_id = admin.workspace_id.expect("workspace id");
+
+    // Attacker IP A: five wrong passwords exhaust only the (IP, account) pair
+    // bucket; the sixth request is rejected before Argon2.
+    let attacker_ip = "198.51.100.10";
+    for attempt in 1..=5 {
+        let error = env
+            .admin_auth
+            .start_admin_login("root@example.com", "wrong-password", attacker_ip)
+            .await
+            .expect_err("wrong password must fail");
+        assert!(
+            matches!(error, DomainError::InvalidCredentials),
+            "attempt {attempt} must be InvalidCredentials, got {error:?}"
+        );
+    }
+    let blocked = env
+        .admin_auth
+        .start_admin_login("root@example.com", "wrong-password", attacker_ip)
+        .await
+        .expect_err("sixth pair attempt must be rate limited");
+    assert!(matches!(blocked, DomainError::RateLimited { .. }));
+
+    // A different IP B with the correct password is not affected by IP A's
+    // pair failures and can proceed to mandatory 2FA enrollment.
+    let trusted_ip = "198.51.100.11";
+    let step = env
+        .admin_auth
+        .start_admin_login("root@example.com", "Sup3rSecret!pass", trusted_ip)
+        .await
+        .expect("other IP must not be locked out");
+    let (admin_id, pending_secret) = match step {
+        AdminLoginStep::RequiresTwoFactorEnrollment {
+            admin_id,
+            totp_secret,
+            ..
+        } => (admin_id, totp_secret),
+        other @ AdminLoginStep::RequiresTwoFactorVerification { .. } => {
+            panic!("expected enrollment step, got {other:?}")
+        }
+    };
+    let enroll_code = env
+        .totp
+        .generate_code(&pending_secret, now)
+        .expect("enrollment code");
+    env.admin_auth
+        .confirm_totp_enrollment(admin_id, &pending_secret, &enroll_code, now, trusted_ip)
+        .await
+        .expect("complete 2FA enrollment from trusted IP B");
+
+    // Distributed attack: five more external IPs each burn five failures.
+    // Together with IP A's five failures this reaches the 30-failure L3
+    // threshold for the account.
+    for ip_octet in 20..25_u8 {
+        let ip = format!("198.51.100.{ip_octet}");
+        for _ in 0..5 {
+            let error = env
+                .admin_auth
+                .start_admin_login("root@example.com", "wrong-password", &ip)
+                .await
+                .expect_err("distributed wrong password must fail");
+            assert!(matches!(error, DomainError::InvalidCredentials));
+        }
+    }
+    let logs = audit_events(&env, workspace_id, None).await;
+    let failed_logs: Vec<_> = logs
+        .iter()
+        .filter(|log| log.event_type == "admin.login_failed")
+        .collect();
+    assert_eq!(failed_logs.len(), 30);
+    assert!(failed_logs
+        .iter()
+        .all(|log| log.detail_json.as_deref() == Some("{\"reason\":\"invalid_credentials\"}")));
+    let alert_logs: Vec<_> = logs
+        .iter()
+        .filter(|log| log.event_type == "admin.login_lockout_alert")
+        .collect();
+    assert_eq!(alert_logs.len(), 1, "lockout alert must be deduplicated");
+    let alert_detail: serde_json::Value =
+        serde_json::from_str(alert_logs[0].detail_json.as_deref().expect("alert detail"))
+            .expect("alert detail JSON");
+    assert_eq!(alert_detail["email"], "root@example.com");
+    assert_eq!(alert_detail["threshold"], 30);
+    assert_eq!(alert_detail["window_secs"], 300);
+
+    // A new external IP is now blocked at L3 even with the correct password.
+    let blocked_correct = env
+        .admin_auth
+        .start_admin_login("root@example.com", "Sup3rSecret!pass", "198.51.100.99")
+        .await
+        .expect_err("L3 must block fresh external IPs");
+    assert!(matches!(blocked_correct, DomainError::RateLimited { .. }));
+    // Another external failure must not spam the alert audit (1 / 300s dedup).
+    let _ = env
+        .admin_auth
+        .start_admin_login("root@example.com", "wrong-password", "198.51.100.98")
+        .await
+        .expect_err("L3 remains blocked");
+    let logs = audit_events(&env, workspace_id, None).await;
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "admin.login_lockout_alert")
+            .count(),
+        1
+    );
+
+    // The IP that previously completed full 2FA is exempt from L3 and can
+    // still log in with the correct password, then finish TOTP verification.
+    let step = env
+        .admin_auth
+        .start_admin_login("root@example.com", "Sup3rSecret!pass", trusted_ip)
+        .await
+        .expect("trusted IP must bypass L3 lockout");
+    assert!(matches!(
+        step,
+        AdminLoginStep::RequiresTwoFactorVerification {
+            admin_id: id,
+            has_totp: true,
+            ..
+        } if id == admin_id
+    ));
+    let verify_time = now + 30;
+    let verify_code = env
+        .totp
+        .generate_code(&pending_secret, verify_time)
+        .expect("verification code");
+    let verified = env
+        .admin_auth
+        .verify_admin_totp(admin_id, &verify_code, verify_time, trusted_ip)
+        .await
+        .expect("trusted IP completes full 2FA login");
+    assert_eq!(verified.id, admin_id);
+
+    // Trusted-IP immunity does NOT bypass L2: five wrong passwords from the
+    // trusted IP still trigger a RateLimited response on the sixth attempt.
+    for _ in 0..5 {
+        let error = env
+            .admin_auth
+            .start_admin_login("root@example.com", "wrong-password", trusted_ip)
+            .await
+            .expect_err("wrong password from trusted IP must fail");
+        assert!(matches!(error, DomainError::InvalidCredentials));
+    }
+    let trusted_blocked = env
+        .admin_auth
+        .start_admin_login("root@example.com", "wrong-password", trusted_ip)
+        .await
+        .expect_err("trusted IP is still bounded by L2 pair failures");
+    assert!(matches!(trusted_blocked, DomainError::RateLimited { .. }));
+
+    // Unknown accounts still fail uniformly and never write login_failed audit
+    // rows (prevents audit-log flooding with arbitrary emails).
+    let unknown = env
+        .admin_auth
+        .start_admin_login("ghost@example.com", "whatever", "198.51.100.200")
+        .await
+        .expect_err("unknown account must fail uniformly");
+    assert!(matches!(unknown, DomainError::InvalidCredentials));
+    let logs = audit_events(&env, workspace_id, None).await;
+    assert_eq!(
+        logs.iter()
+            .filter(|log| log.event_type == "admin.login_failed")
+            .count(),
+        35
+    );
+}

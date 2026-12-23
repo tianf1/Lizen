@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::auth::random_token;
 use crate::error::ApiError;
-use crate::extract::{client_ip, ApiJson, ApiQuery};
+use crate::extract::{client_ip, extract_client_network, scope_request_network, ApiJson, ApiQuery};
 use crate::state::AppState;
 use crate::unix_secs;
 
@@ -259,12 +259,17 @@ pub async fn ws(
     if !session_is_live(&state, &grant).await {
         return Err(invalid_ticket());
     }
-    let client_ip = client_ip(&state.config, &headers, peer);
+    let network_info = extract_client_network(&state.config, &headers, peer);
+    let client_ip = network_info.client_ip.clone();
     Ok(upgrade
         .max_message_size(WS_FRAME_LIMIT)
         .max_frame_size(WS_FRAME_LIMIT)
         .on_upgrade(move |socket| async move {
-            handle_socket(state, grant, receiver, client_ip, socket).await;
+            scope_request_network(
+                network_info,
+                handle_socket(state, grant, receiver, client_ip, socket),
+            )
+            .await;
         }))
 }
 

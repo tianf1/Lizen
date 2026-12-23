@@ -23,8 +23,8 @@ use tracing_subscriber::EnvFilter;
 use zeroize::Zeroize as _;
 
 use crate::config::{
-    build_key_ring, format_master_key, parse_cors_origins, parse_master_key, ServerConfig,
-    ServerMode,
+    build_key_ring, format_master_key, parse_cors_origins, parse_master_key, parse_trusted_proxies,
+    validate_trust_proxy_config, ServerConfig, ServerMode, TrustedCidr,
 };
 use crate::state::{build_router, AppState};
 use crate::static_ui::StaticUi;
@@ -95,6 +95,14 @@ pub struct GlobalArgs {
         global = true
     )]
     pub trust_proxy: bool,
+    /// Comma-separated CIDRs of trusted reverse proxies (only used with --trust-proxy).
+    #[arg(
+        long,
+        env = "LIZEN_TRUSTED_PROXIES",
+        default_value = "127.0.0.0/8,::1/128",
+        global = true
+    )]
+    pub trusted_proxies: String,
     /// Add Secure to the admin session cookie (set false for local HTTP).
     #[arg(
         long,
@@ -231,8 +239,11 @@ fn init_tracing() {
         .try_init();
 }
 
-fn server_config(global: &GlobalArgs) -> Result<ServerConfig, CliError> {
-    Ok(ServerConfig {
+fn server_config_with_proxies(
+    global: &GlobalArgs,
+    trusted_proxies: Vec<TrustedCidr>,
+) -> Result<ServerConfig, CliError> {
+    let mut config = ServerConfig {
         database_url: global.database_url.clone(),
         bind: global.bind.clone(),
         mode: global.mode,
@@ -240,7 +251,16 @@ fn server_config(global: &GlobalArgs) -> Result<ServerConfig, CliError> {
         cookie_secure: global.cookie_secure,
         cors_origins: parse_cors_origins(&global.cors_origins).map_err(CliError::Config)?,
         ui_dir: global.ui_dir.clone(),
-    })
+    };
+    config.set_trusted_proxies(trusted_proxies);
+    Ok(config)
+}
+
+fn server_config(global: &GlobalArgs) -> Result<ServerConfig, CliError> {
+    let trusted_proxies =
+        parse_trusted_proxies(&global.trusted_proxies).map_err(CliError::Config)?;
+    validate_trust_proxy_config(global.trust_proxy, &trusted_proxies).map_err(CliError::Config)?;
+    server_config_with_proxies(global, trusted_proxies)
 }
 
 async fn serve(mut global: GlobalArgs) -> Result<(), CliError> {
@@ -460,7 +480,11 @@ struct DoctorReport {
 #[allow(clippy::too_many_lines)]
 async fn doctor(global: &GlobalArgs, args: &DoctorArgs) -> Result<(), CliError> {
     let mut checks = Vec::new();
-    let config = server_config(global)?;
+    let proxy_parse = parse_trusted_proxies(&global.trusted_proxies);
+    let trusted_proxies_for_config = proxy_parse
+        .as_ref()
+        .map_or_else(|_| Vec::new(), Clone::clone);
+    let config = server_config_with_proxies(global, trusted_proxies_for_config)?;
 
     let ring_result = build_key_ring(global.master_key.as_deref(), &global.previous_master_keys);
     let (ring, master_error) = match ring_result {
@@ -595,6 +619,42 @@ async fn doctor(global: &GlobalArgs, args: &DoctorArgs) -> Result<(), CliError> 
             detail: master_error.unwrap_or_else(|| "master key missing".to_owned()),
         }),
     }
+
+    let proxy_trust_check = if global.trust_proxy {
+        match &proxy_parse {
+            Ok(proxies) if !proxies.is_empty() => DoctorCheck {
+                name: "proxy_trust",
+                ok: true,
+                detail: format!(
+                    "enabled ({})",
+                    proxies
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+            },
+            Ok(_) => DoctorCheck {
+                name: "proxy_trust",
+                ok: false,
+                detail:
+                    "trust_proxy=true requires at least one trusted proxy CIDR (LIZEN_TRUSTED_PROXIES)"
+                        .to_owned(),
+            },
+            Err(error) => DoctorCheck {
+                name: "proxy_trust",
+                ok: false,
+                detail: format!("invalid LIZEN_TRUSTED_PROXIES: {error}"),
+            },
+        }
+    } else {
+        DoctorCheck {
+            name: "proxy_trust",
+            ok: true,
+            detail: "disabled (direct TCP peer)".to_owned(),
+        }
+    };
+    checks.push(proxy_trust_check);
 
     match &store {
         Some(store) => match store.count_admins().await {

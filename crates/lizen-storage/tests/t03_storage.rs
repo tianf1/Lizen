@@ -1147,6 +1147,106 @@ async fn test_in_memory_state_store_concurrent_nonce_replay() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn test_in_memory_state_store_peek_and_reset_rate_limit() {
+    let store = InMemoryStateStore::new();
+    let bucket = "admin:login:pair_fail:peek";
+    let window = Duration::from_secs(60);
+
+    let empty = store
+        .peek_rate_limit(bucket, 2, window)
+        .await
+        .expect("peek empty");
+    assert!(empty.allowed);
+    assert_eq!(empty.remaining, 2);
+    assert!(empty.reset_after_ms > 0 && empty.reset_after_ms <= 60_000);
+    // Peeking must never consume quota.
+    assert_eq!(
+        store
+            .peek_rate_limit(bucket, 2, window)
+            .await
+            .expect("peek again")
+            .remaining,
+        2
+    );
+
+    let first = store
+        .check_rate_limit(bucket, 2, window)
+        .await
+        .expect("first check");
+    assert!(first.allowed);
+    assert_eq!(first.remaining, 1);
+    let peeked = store
+        .peek_rate_limit(bucket, 2, window)
+        .await
+        .expect("peek after first");
+    assert!(peeked.allowed);
+    assert_eq!(peeked.remaining, 1);
+
+    let second = store
+        .check_rate_limit(bucket, 2, window)
+        .await
+        .expect("second check");
+    assert!(second.allowed);
+    assert_eq!(second.remaining, 0);
+    let exhausted = store
+        .peek_rate_limit(bucket, 2, window)
+        .await
+        .expect("peek exhausted");
+    assert!(!exhausted.allowed);
+    assert_eq!(exhausted.remaining, 0);
+    assert!(exhausted.reset_after_ms > 0);
+
+    store
+        .reset_rate_limit(bucket)
+        .await
+        .expect("reset existing bucket");
+    let after_reset = store
+        .peek_rate_limit(bucket, 2, window)
+        .await
+        .expect("peek after reset");
+    assert!(after_reset.allowed);
+    assert_eq!(after_reset.remaining, 2);
+    store
+        .reset_rate_limit("never-created-bucket")
+        .await
+        .expect("reset missing bucket is a no-op");
+
+    // Expired windows are reported as fresh by peek without mutating them.
+    let short_bucket = "peek-short-window";
+    let short_window = Duration::from_millis(60);
+    let _ = store
+        .check_rate_limit(short_bucket, 1, short_window)
+        .await
+        .expect("consume short bucket");
+    assert!(
+        !store
+            .peek_rate_limit(short_bucket, 1, short_window)
+            .await
+            .expect("peek short bucket")
+            .allowed
+    );
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    let expired = store
+        .peek_rate_limit(short_bucket, 1, short_window)
+        .await
+        .expect("peek expired bucket");
+    assert!(expired.allowed);
+    assert_eq!(expired.remaining, 1);
+
+    // Zero quota or zero windows are rejected consistently on both paths.
+    assert!(store.peek_rate_limit(bucket, 0, window).await.is_err());
+    assert!(store
+        .peek_rate_limit(bucket, 1, Duration::ZERO)
+        .await
+        .is_err());
+    assert!(store.check_rate_limit(bucket, 0, window).await.is_err());
+    assert!(store
+        .check_rate_limit(bucket, 1, Duration::ZERO)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn test_in_memory_state_store_rate_limit_and_pubsub_kick() {
     let store = InMemoryStateStore::new();
 

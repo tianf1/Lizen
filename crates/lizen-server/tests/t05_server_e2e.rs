@@ -129,6 +129,7 @@ async fn start_server(name: &str, adjust: impl FnOnce(&mut ServerConfig)) -> Tes
         cors_origins: Vec::new(),
         ui_dir: None,
     };
+    config.set_trusted_proxies(lizen_server::config::default_trusted_proxies());
     adjust(&mut config);
     let app_state = Arc::new(
         AppState::new(
@@ -1984,14 +1985,21 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
     );
     drop(store_k2);
 
-    let ui_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web/dist");
+    let ui_dir = temp.path.join("ui-dist");
+    std::fs::create_dir_all(&ui_dir).expect("create temp ui dir");
+    std::fs::write(
+        ui_dir.join("index.html"),
+        "<!doctype html><html><body><div id=\"root\"></div></body></html>",
+    )
+    .expect("write minimal index.html");
+    let ui_dir = ui_dir.to_string_lossy().into_owned();
     let doctor = run_lizen(&[
         "--database-url",
         db_url_str,
         "--master-key",
         &k2_text,
         "--ui-dir",
-        ui_dir,
+        &ui_dir,
         "doctor",
         "--json",
     ]);
@@ -2012,6 +2020,7 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
         "admin_initialized",
         "system_clock",
         "frontend",
+        "proxy_trust",
     ] {
         let check = checks
             .iter()
@@ -2024,13 +2033,130 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
         "--database-url",
         db_url_str,
         "--ui-dir",
-        ui_dir,
+        &ui_dir,
         "doctor",
         "--json",
     ]);
     assert!(!bad_doctor.status.success());
     let bad_report: Value = serde_json::from_slice(&bad_doctor.stdout).expect("bad doctor JSON");
     assert_eq!(bad_report["ok"], false);
+
+    let disabled_check = checks
+        .iter()
+        .find(|check| check["name"] == "proxy_trust")
+        .expect("proxy_trust check");
+    assert_eq!(disabled_check["detail"], "disabled (direct TCP peer)");
+
+    let enabled_doctor = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--master-key",
+        &k2_text,
+        "--ui-dir",
+        &ui_dir,
+        "--trust-proxy",
+        "--trusted-proxies",
+        "127.0.0.0/8,::1/128",
+        "doctor",
+        "--json",
+    ]);
+    let enabled_stdout = String::from_utf8_lossy(&enabled_doctor.stdout).into_owned();
+    assert!(
+        enabled_doctor.status.success(),
+        "doctor with valid proxy trust failed: stdout={enabled_stdout} stderr={}",
+        String::from_utf8_lossy(&enabled_doctor.stderr)
+    );
+    let enabled_report: Value = serde_json::from_str(&enabled_stdout).expect("enabled JSON");
+    assert_eq!(enabled_report["ok"], true);
+    let enabled_check = enabled_report["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "proxy_trust")
+        .expect("proxy_trust check");
+    assert_eq!(enabled_check["ok"], true);
+    assert_eq!(enabled_check["detail"], "enabled (127.0.0.0/8,::1/128)");
+
+    for bad_proxy_list in ["", "0.0.0.0/0"] {
+        let invalid_proxy_doctor = run_lizen(&[
+            "--database-url",
+            db_url_str,
+            "--master-key",
+            &k2_text,
+            "--ui-dir",
+            &ui_dir,
+            "--trust-proxy",
+            "--trusted-proxies",
+            bad_proxy_list,
+            "doctor",
+            "--json",
+        ]);
+        assert!(!invalid_proxy_doctor.status.success());
+        let report: Value =
+            serde_json::from_slice(&invalid_proxy_doctor.stdout).expect("proxy doctor JSON");
+        assert_eq!(report["ok"], false);
+        let check = report["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .find(|check| check["name"] == "proxy_trust")
+            .expect("proxy_trust check");
+        assert_eq!(check["ok"], false, "proxy list {bad_proxy_list:?}");
+    }
+
+    let bad_serve = run_lizen(&[
+        "--database-url",
+        db_url_str,
+        "--master-key",
+        &k2_text,
+        "--trust-proxy",
+        "--trusted-proxies",
+        "",
+        "serve",
+    ]);
+    assert!(!bad_serve.status.success());
+    let bad_serve_stderr = String::from_utf8_lossy(&bad_serve.stderr);
+    assert!(
+        bad_serve_stderr.contains("trust_proxy=true requires at least one trusted proxy CIDR"),
+        "unexpected serve failure: {bad_serve_stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_app_state_rejects_trust_proxy_without_trusted_cidrs() {
+    let db = TempDb::new("t10-fail-closed-config");
+    let key_ring = Arc::new(MasterKeyRing::new(
+        MasterKey::generate("k1").expect("master key"),
+    ));
+    let store = Arc::new(
+        SeaOrmStore::connect_and_migrate(&db.url(), Arc::clone(&key_ring))
+            .await
+            .expect("migrate"),
+    );
+    let state_store = Arc::new(InMemoryStateStore::new());
+    let mut config = ServerConfig {
+        database_url: db.url(),
+        bind: "127.0.0.1:0".to_owned(),
+        mode: ServerMode::SelfHosted,
+        trust_proxy: true,
+        cookie_secure: false,
+        cors_origins: Vec::new(),
+        ui_dir: None,
+    };
+    config.set_trusted_proxies(Vec::new());
+    let error = AppState::new(
+        store,
+        state_store as Arc<dyn StateStore>,
+        config,
+        &key_ring,
+        None,
+        PasswordHasher::testing(),
+    )
+    .expect_err("AppState must reject trust_proxy without trusted proxies");
+    assert!(
+        matches!(error, DomainError::InvalidInput(ref message) if message.contains("trust_proxy=true")),
+        "unexpected error: {error:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2205,4 +2331,379 @@ async fn test_t04_hardening_recharge_ratelimit_and_empty_hwid_no_burn() {
         .await
         .expect("healthz");
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+// ---------------------------------------------------------------------------
+// T10 security hardening regressions (trusted proxy, blacklist, lockout DoS)
+// ---------------------------------------------------------------------------
+
+async fn raw_admin_login(
+    base: &str,
+    xff: Option<&str>,
+    email: &str,
+    password: &str,
+) -> (StatusCode, Value) {
+    let client = Client::new();
+    let mut request = client
+        .post(format!("{base}/api/v1/admin/auth/login"))
+        .json(&json!({"email": email, "password": password}));
+    if let Some(value) = xff {
+        request = request.header("x-forwarded-for", value);
+    }
+    let response = request.send().await.expect("admin login request");
+    let status = response.status();
+    let text = response.text().await.expect("admin login body");
+    let body = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+    (status, body)
+}
+
+async fn rpc_call_with_xff(
+    client: &Client,
+    base: &str,
+    app_id: Uuid,
+    kex_pub: &str,
+    sign_pub: &str,
+    op: &str,
+    payload: Value,
+    ts: i64,
+    xff: &str,
+) -> RpcResponse<Value> {
+    let request = RpcRequest {
+        op: op.to_owned(),
+        sdk_version: "t10-test/0.1.0".to_owned(),
+        payload,
+    };
+    let kex = AppKexPublicKey::from_base64url(kex_pub).expect("kex pub");
+    let sign = AppSignPublicKey::from_base64url(sign_pub).expect("sign pub");
+    let (envelope, session) =
+        seal_json_request(app_id, &kex, sign, ts, &request).expect("seal request");
+    let response = client
+        .post(format!("{base}/v1/rpc"))
+        .header("x-forwarded-for", xff)
+        .json(&envelope)
+        .send()
+        .await
+        .expect("rpc request with xff");
+    assert_eq!(response.status(), StatusCode::OK);
+    let response_envelope: ResponseEnvelope = response.json().await.expect("response envelope");
+    session
+        .open_json_response::<RpcResponse<Value>>(&response_envelope)
+        .expect("open response")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_trusted_proxy_blocks_xff_rate_limit_bypass() {
+    let server = start_server("t10-xff-ratelimit", |config| {
+        config.trust_proxy = true;
+        config.set_trusted_proxies(
+            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies"),
+        );
+    })
+    .await;
+    let base = server.base.as_str();
+
+    // Same account: rotating the attacker-controlled left XFF hop must not
+    // change the authoritative rightmost client IP (198.51.100.40). Five
+    // failures exhaust L2 and the sixth request is rejected before Argon2.
+    for attempt in 1..=5_u8 {
+        let xff = format!("203.0.113.{attempt}, 198.51.100.40");
+        let (status, _) = raw_admin_login(base, Some(&xff), ADMIN_EMAIL, "wrong-password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let sixth_xff = "203.0.113.99, 198.51.100.40";
+    let (status, body) =
+        raw_admin_login(base, Some(sixth_xff), ADMIN_EMAIL, "wrong-password").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+
+    // Different accounts share L1 for the authoritative client IP. 24 more
+    // requests bring the total to 30; the 31st must hit the IP bucket even
+    // though the forged left prefix rotates on every request.
+    for index in 0..24_u8 {
+        let xff = format!("203.0.113.{}, 198.51.100.40", 100 + index);
+        let (status, _) = raw_admin_login(
+            base,
+            Some(&xff),
+            &format!("unknown-{index}@example.invalid"),
+            "wrong-password",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, body) = raw_admin_login(
+        base,
+        Some("203.0.113.250, 198.51.100.40"),
+        "unknown-31@example.invalid",
+        "wrong-password",
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_trusted_proxy_blacklist_and_network_audit_forensics() {
+    let server = start_server("t10-proxy-blacklist", |config| {
+        config.trust_proxy = true;
+        config.set_trusted_proxies(
+            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies"),
+        );
+    })
+    .await;
+    let client = http_client();
+    let token = login_and_enroll(&client, &server.base).await;
+    let app = create_app(
+        &client,
+        &server.base,
+        &token,
+        json!({
+            "name": "T10 Proxy Forensics",
+            "slug": "t10-proxy-forensics",
+            "auth_mode": "hybrid",
+            "heartbeat_mode": "http_heartbeat"
+        }),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("app uuid");
+    let kex_pub = app["kex_pub_key"].as_str().expect("kex").to_owned();
+    let sign_pub = app["sign_pub_key"].as_str().expect("sign").to_owned();
+
+    admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        "/api/v1/admin/blacklist",
+        Some(json!({
+            "target_type": "ip",
+            "target_value": "198.51.100.55",
+            "reason": "T10 blocked proxy client"
+        })),
+    )
+    .await;
+
+    let blocked = rpc_call_with_xff(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "register",
+        json!({
+            "username": "blocked-proxy-user",
+            "email": "blocked-proxy@example.invalid",
+            "password": "BlockedPass!234",
+        }),
+        lizen_server::unix_secs(),
+        "203.0.113.77, 198.51.100.55",
+    )
+    .await;
+    assert!(!blocked.ok);
+    assert_eq!(blocked.code.as_deref(), Some("BLACKLISTED"));
+
+    let allowed = rpc_call_with_xff(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "register",
+        json!({
+            "username": "allowed-proxy-user",
+            "email": "allowed-proxy@example.invalid",
+            "password": "AllowedPass!234",
+        }),
+        lizen_server::unix_secs(),
+        "203.0.113.78, 198.51.100.56",
+    )
+    .await;
+    assert!(
+        allowed.ok,
+        "allowed client registration failed: {:?}",
+        allowed.message
+    );
+    let data = allowed.data.expect("register data");
+    assert_eq!(data["username"], "allowed-proxy-user");
+
+    let (audit, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        "/api/v1/admin/audit-logs?limit=200",
+        None,
+    )
+    .await;
+    let logs = audit["audit_logs"].as_array().expect("audit logs");
+    let registered: Vec<&Value> = logs
+        .iter()
+        .filter(|row| row["event_type"] == "subject.registered")
+        .collect();
+    assert_eq!(
+        registered.len(),
+        1,
+        "only the allowed registration should audit"
+    );
+    let row = registered[0];
+    assert_eq!(row["ip"], "198.51.100.56");
+    let detail_text = row["detail_json"].as_str().expect("detail_json string");
+    let detail: Value = serde_json::from_str(detail_text).expect("detail JSON");
+    assert_eq!(detail["username"], "allowed-proxy-user");
+    assert_eq!(detail["network"]["peer_ip"], "127.0.0.1");
+    assert_eq!(detail["network"]["via_trusted_proxy"], true);
+    let forwarded_for = detail["network"]["forwarded_for"]
+        .as_str()
+        .expect("forwarded_for snapshot");
+    assert!(forwarded_for.contains("203.0.113.78"));
+    assert!(forwarded_for.contains("198.51.100.56"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_admin_login_lockout_resilience_and_trusted_ip_e2e() {
+    let server = start_server("t10-admin-lockout", |config| {
+        config.trust_proxy = true;
+        config.set_trusted_proxies(
+            lizen_server::config::parse_trusted_proxies("127.0.0.1/32").expect("trusted proxies"),
+        );
+    })
+    .await;
+    let base = server.base.as_str();
+    let attacker_ip = "198.51.100.70";
+    let trusted_ip = "198.51.100.71";
+
+    // Single attacker IP is cut off at L2 after five failures.
+    for _ in 0..5 {
+        let (status, _) =
+            raw_admin_login(base, Some(attacker_ip), ADMIN_EMAIL, "wrong-password").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, body) =
+        raw_admin_login(base, Some(attacker_ip), ADMIN_EMAIL, "wrong-password").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+
+    // Another IP can still authenticate with the correct password and enroll
+    // TOTP, becoming a 2FA-verified trusted login IP.
+    let (status, login) =
+        raw_admin_login(base, Some(trusted_ip), ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(login["status"], "requires_2fa_enrollment");
+    let challenge = login["challenge_token"]
+        .as_str()
+        .expect("challenge")
+        .to_owned();
+    let secret = login["totp_secret"].as_str().expect("secret").to_owned();
+    let totp = TotpService::new();
+    let enroll_code = totp
+        .generate_code(&secret, lizen_server::unix_secs())
+        .expect("enroll code");
+    let enroll = client_post_json(
+        base,
+        "/api/v1/admin/auth/2fa/enroll",
+        json!({
+            "challenge_token": challenge,
+            "totp_secret": secret,
+            "code": enroll_code,
+        }),
+        Some(trusted_ip),
+    )
+    .await;
+    let (status, enrolled) = enroll;
+    assert_eq!(status, StatusCode::OK, "enrollment failed: {enrolled}");
+    let admin_token = enrolled["session_token"]
+        .as_str()
+        .expect("session token")
+        .to_owned();
+
+    // Distributed failures from five more IPs (25) plus the initial attacker's
+    // five reach the 30-failure L3 threshold for admin@example.com.
+    for octet in 80..85_u8 {
+        let ip = format!("198.51.100.{octet}");
+        for _ in 0..5 {
+            let (status, _) = raw_admin_login(base, Some(&ip), ADMIN_EMAIL, "wrong-password").await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+    let (status, body) =
+        raw_admin_login(base, Some("198.51.100.99"), ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["error"]["code"], "RATE_LIMITED");
+
+    // Verified trusted IP still logs in, including TOTP verification.
+    let (status, login) =
+        raw_admin_login(base, Some(trusted_ip), ADMIN_EMAIL, ADMIN_PASSWORD).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(login["status"], "requires_2fa_verification");
+    let challenge = login["challenge_token"]
+        .as_str()
+        .expect("challenge")
+        .to_owned();
+    // Use the next TOTP step (accepted within the +/-1 window) so the code
+    // consumed during enrollment cannot be replayed here.
+    let verify_code = totp
+        .generate_code(&secret, lizen_server::unix_secs() + 30)
+        .expect("verify code");
+    let (status, verified) = client_post_json(
+        base,
+        "/api/v1/admin/auth/2fa/verify",
+        json!({"challenge_token": challenge, "code": verify_code}),
+        Some(trusted_ip),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "trusted TOTP verification failed: {verified}"
+    );
+    assert!(verified["session_token"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+
+    // Alert audit exists exactly once, and login_failed rows were written for
+    // the 30 failed guesses against the existing administrator.
+    let req = Client::new();
+    let response = req
+        .get(format!("{base}/api/v1/admin/audit-logs?limit=200"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("audit request");
+    let (audit, _) = expect_json(response, StatusCode::OK).await;
+    let logs = audit["audit_logs"].as_array().expect("audit logs");
+    let alerts: Vec<&Value> = logs
+        .iter()
+        .filter(|row| row["event_type"] == "admin.login_lockout_alert")
+        .collect();
+    assert_eq!(alerts.len(), 1);
+    let alert_detail: Value =
+        serde_json::from_str(alerts[0]["detail_json"].as_str().expect("alert detail"))
+            .expect("alert JSON");
+    assert_eq!(alert_detail["email"], ADMIN_EMAIL);
+    assert_eq!(alert_detail["threshold"], 30);
+    assert_eq!(alert_detail["window_secs"], 300);
+    assert_eq!(
+        logs.iter()
+            .filter(|row| row["event_type"] == "admin.login_failed")
+            .count(),
+        30
+    );
+}
+
+async fn client_post_json(
+    base: &str,
+    path: &str,
+    body: Value,
+    xff: Option<&str>,
+) -> (StatusCode, Value) {
+    let client = Client::new();
+    let mut request = client.post(format!("{base}{path}")).json(&body);
+    if let Some(value) = xff {
+        request = request.header("x-forwarded-for", value);
+    }
+    let response = request.send().await.expect("post JSON request");
+    let status = response.status();
+    let text = response.text().await.expect("post JSON body");
+    let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+    (status, value)
 }

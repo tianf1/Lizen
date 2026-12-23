@@ -164,6 +164,7 @@ check_contains(
         "context: ..",
         "dockerfile: deploy/Dockerfile",
         "LIZEN_MASTER_KEY: ${LIZEN_MASTER_KEY:?Run lizen keygen to set LIZEN_MASTER_KEY}",
+        "LIZEN_TRUSTED_PROXIES",
         'read_only: true',
         'tmpfs: ["/tmp"]',
         'cap_drop: ["ALL"]',
@@ -241,6 +242,7 @@ check_contains(
         "LIZEN_BIND=",
         "LIZEN_MODE=",
         "LIZEN_TRUST_PROXY=",
+        "LIZEN_TRUSTED_PROXIES=127.0.0.0/8,::1/128",
         "LIZEN_COOKIE_SECURE=",
         "LIZEN_CORS_ORIGINS=",
         "LIZEN_COOKIE_SECRET=",
@@ -305,6 +307,8 @@ check_contains(
         "python3 sdks/run_e2e.py",
         "python3 deploy/verify-deploy.py",
         "docker build -f deploy/Dockerfile -t lizen:ci-check .",
+        "if (-not (Test-Path $py3))",
+        "$py3 = Join-Path $pyDir \"python3.exe\"",
     ],
     "CI workflow",
 )
@@ -335,6 +339,8 @@ check_contains(
         "softprops/action-gh-release@v2",
         "docker/setup-qemu-action@v3",
         "docker/setup-buildx-action@v3",
+        "if (-not (Test-Path $py3))",
+        "$py3 = Join-Path $pyDir \"python3.exe\"",
     ],
     "Release workflow",
 )
@@ -384,14 +390,22 @@ check_contains(
         "client_max_body_size 1m;",
         "proxy_set_header Host $host;",
         "proxy_set_header X-Real-IP $remote_addr;",
-        "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;",
+        "proxy_set_header X-Forwarded-For $remote_addr;",
         "proxy_set_header X-Forwarded-Proto $scheme;",
         'Cache-Control "no-store"',
         "max-age=2592000",
         "LIZEN_TRUST_PROXY=true",
+        "LIZEN_TRUSTED_PROXIES=127.0.0.0/8,::1/128",
         "LIZEN_COOKIE_SECURE=true",
     ],
     "Nginx Baota template",
+)
+check_regex(
+    "deploy/nginx-baota.conf",
+    nginx,
+    r"proxy_set_header\s+X-Forwarded-For\s+\$proxy_add_x_forwarded_for",
+    "Nginx template must overwrite X-Forwarded-For (never append client-supplied hops)",
+    expect=False,
 )
 
 # ---------------------------------------------------------------------------
@@ -561,6 +575,7 @@ check_contains(
     deploy_readme,
     [
         "sudo --preserve-env=LIZEN_INIT_PASSWORD bash deploy/install.sh --binary ./lizen --email admin@example.com",
+        "LIZEN_TRUSTED_PROXIES",
     ],
     "deploy README non-interactive install",
 )
