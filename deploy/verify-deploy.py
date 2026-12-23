@@ -235,7 +235,7 @@ check_contains(
     [
         "LIZEN_MASTER_KEY=",
         "lizen keygen",
-        "docker run --rm ghcr.io/lizen/lizen:latest keygen",
+        "docker run --rm ghcr.io/tianf1/lizen:latest keygen",
         "LIZEN_PREVIOUS_MASTER_KEYS=",
         "LIZEN_DATABASE_URL",
         "LIZEN_BIND=",

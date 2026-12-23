@@ -3,7 +3,7 @@
 # Usage (run from the repository root or from deploy/):
 #   1. cp deploy/.env.example deploy/.env
 #   2. Generate a master key and paste it into deploy/.env:
-#        docker run --rm ghcr.io/lizen/lizen:latest keygen
+#        docker run --rm ghcr.io/tianf1/lizen:latest keygen
 #      or build locally first and run:
 #        docker build -f deploy/Dockerfile -t lizen:local .
 #        docker run --rm lizen:local keygen
@@ -25,7 +25,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: ghcr.io/lizen/lizen:${LIZEN_VERSION:-latest}
+    image: ghcr.io/tianf1/lizen:${LIZEN_VERSION:-latest}
     restart: unless-stopped
     ports:
       - "127.0.0.1:${LIZEN_PORT:-8080}:8080"

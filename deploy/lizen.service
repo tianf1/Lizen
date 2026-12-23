@@ -1,6 +1,6 @@
 [Unit]
 Description=Lizen licensing and authentication server
-Documentation=https://github.com/lizen/lizen
+Documentation=https://github.com/tianf1/Lizen
 After=network-online.target
 Wants=network-online.target
 

@@ -15,7 +15,7 @@ cd deploy
 cp .env.example .env
 
 # 生成主密钥（输出形如 k1:<base64url>），将整行写入 .env 的 LIZEN_MASTER_KEY=
-docker run --rm ghcr.io/lizen/lizen:latest keygen
+docker run --rm ghcr.io/tianf1/lizen:latest keygen
 # 或本地构建镜像后：
 docker build -f Dockerfile -t lizen:local .. && docker run --rm lizen:local keygen
 
