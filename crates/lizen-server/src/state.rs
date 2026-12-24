@@ -1,17 +1,20 @@
 //! Shared application state, router assembly, security headers, CORS, and
 //! static/API fallback isolation.
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
-use axum::extract::{DefaultBodyLimit, Request, State};
+use async_trait::async_trait;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use lizen_domain::{
-    AdminAuthService, AdminRepo, ApplicationRepo, AuditActorType, AuditLog, LicensingRepo,
-    LicensingService, PasswordHasher, SecurityRepo, SessionRepo, SessionService, StateStore,
+    AdminAuthService, AdminRepo, ApplicationRepo, AuditActorType, AuditLog, AuditLogQuery,
+    BlacklistEntry, BlacklistTargetType, DomainResult, LicensingRepo, LicensingService,
+    NewBlacklistEntry, PasswordHasher, SecurityRepo, SessionRepo, SessionService, StateStore,
     WireGateway, WorkspaceRepo,
 };
 use lizen_proto::MasterKeyRing;
@@ -19,14 +22,127 @@ use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::admin;
 use crate::auth::{self, AdminSessionStore, ChallengeStore, ServerCrypto};
-use crate::config::ServerConfig;
+use crate::config::{validate_trust_proxy_config, ServerConfig};
 use crate::error::ApiError;
+use crate::extract::{
+    current_request_network, extract_client_network, scope_request_network, ClientNetworkInfo,
+};
 use crate::static_ui::StaticUi;
 use crate::wire::{self, ServerWsTicketPort, WsTicketStore};
 
 const ADMIN_BODY_LIMIT: usize = 256 * 1024;
 const RPC_BODY_LIMIT: usize = 64 * 1024;
 const MAX_CONCURRENT_MINT_EXECUTORS: usize = 4;
+
+fn merge_network_detail(original: Option<&str>, network: &ClientNetworkInfo) -> Option<String> {
+    let mut network_object = serde_json::Map::new();
+    network_object.insert(
+        "peer_ip".to_owned(),
+        serde_json::Value::String(network.peer_ip.clone()),
+    );
+    network_object.insert(
+        "via_trusted_proxy".to_owned(),
+        serde_json::Value::Bool(network.via_trusted_proxy),
+    );
+    if let Some(forwarded_for) = &network.forwarded_for {
+        network_object.insert(
+            "forwarded_for".to_owned(),
+            serde_json::Value::String(forwarded_for.clone()),
+        );
+    }
+    let network_value = serde_json::Value::Object(network_object);
+    let mut object =
+        match original.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok()) {
+            Some(serde_json::Value::Object(map)) => map,
+            Some(other) => {
+                let mut map = serde_json::Map::new();
+                map.insert("detail".to_owned(), other);
+                map
+            }
+            None => {
+                let mut map = serde_json::Map::new();
+                if let Some(raw) = original {
+                    map.insert(
+                        "detail".to_owned(),
+                        serde_json::Value::String(raw.to_owned()),
+                    );
+                }
+                map
+            }
+        };
+    object.entry("network".to_owned()).or_insert(network_value);
+    serde_json::to_string(&serde_json::Value::Object(object)).ok()
+}
+
+/// `SecurityRepo` decorator that appends request-scoped network forensics to
+/// every audit entry written inside an HTTP/WebSocket request task.
+struct NetworkEnrichingSecurityRepo {
+    inner: Arc<dyn SecurityRepo>,
+}
+
+impl NetworkEnrichingSecurityRepo {
+    fn new(inner: Arc<dyn SecurityRepo>) -> Self {
+        Self { inner }
+    }
+}
+
+#[async_trait]
+impl SecurityRepo for NetworkEnrichingSecurityRepo {
+    async fn add_blacklist_entry(&self, new: &NewBlacklistEntry) -> DomainResult<BlacklistEntry> {
+        self.inner.add_blacklist_entry(new).await
+    }
+
+    async fn remove_blacklist_entry(
+        &self,
+        workspace_id: uuid::Uuid,
+        entry_id: uuid::Uuid,
+    ) -> DomainResult<bool> {
+        self.inner
+            .remove_blacklist_entry(workspace_id, entry_id)
+            .await
+    }
+
+    async fn find_blacklist_match(
+        &self,
+        workspace_id: uuid::Uuid,
+        app_id: Option<uuid::Uuid>,
+        target_type: BlacklistTargetType,
+        target_value: &str,
+        now_ms: i64,
+    ) -> DomainResult<Option<BlacklistEntry>> {
+        self.inner
+            .find_blacklist_match(workspace_id, app_id, target_type, target_value, now_ms)
+            .await
+    }
+
+    async fn list_blacklist_entries(
+        &self,
+        workspace_id: uuid::Uuid,
+        app_id: Option<uuid::Uuid>,
+        include_global: bool,
+    ) -> DomainResult<Vec<BlacklistEntry>> {
+        self.inner
+            .list_blacklist_entries(workspace_id, app_id, include_global)
+            .await
+    }
+
+    async fn append_audit_log(&self, entry: &AuditLog) -> DomainResult<AuditLog> {
+        let Some(network) = current_request_network() else {
+            return self.inner.append_audit_log(entry).await;
+        };
+        let mut enriched = entry.clone();
+        enriched.detail_json = merge_network_detail(entry.detail_json.as_deref(), &network);
+        self.inner.append_audit_log(&enriched).await
+    }
+
+    async fn list_audit_logs(
+        &self,
+        workspace_id: uuid::Uuid,
+        query: &AuditLogQuery,
+    ) -> DomainResult<Vec<AuditLog>> {
+        self.inner.list_audit_logs(workspace_id, query).await
+    }
+}
 
 /// Shared runtime state for every route handler. Cheap to clone via `Arc`.
 #[derive(Clone)]
@@ -72,6 +188,8 @@ impl AppState {
         cookie_secret: Option<&str>,
         hasher: PasswordHasher,
     ) -> lizen_domain::DomainResult<Self> {
+        validate_trust_proxy_config(config.trust_proxy, &config.trusted_proxies)
+            .map_err(lizen_domain::DomainError::InvalidInput)?;
         for origin in &config.cors_origins {
             crate::config::normalize_origin(origin)
                 .map_err(lizen_domain::DomainError::InvalidInput)?;
@@ -81,7 +199,9 @@ impl AppState {
         let applications: Arc<dyn ApplicationRepo> = store.clone();
         let licensing_repo: Arc<dyn LicensingRepo> = store.clone();
         let sessions_repo: Arc<dyn SessionRepo> = store.clone();
-        let security: Arc<dyn SecurityRepo> = store.clone();
+        let base_security: Arc<dyn SecurityRepo> = store.clone();
+        let security: Arc<dyn SecurityRepo> =
+            Arc::new(NetworkEnrichingSecurityRepo::new(base_security));
 
         let licensing = Arc::new(LicensingService::with_hasher(
             Arc::clone(&applications),
@@ -260,6 +380,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(RPC_BODY_LIMIT));
 
     let cors = build_cors(&state.config);
+    let attach_state = Arc::clone(&state);
     Router::new()
         .merge(admin_routes)
         .merge(rpc_routes)
@@ -272,6 +393,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             security_headers,
+        ))
+        .layer(middleware::from_fn_with_state(
+            attach_state,
+            attach_request_network,
         ))
         .with_state(state)
 }
@@ -327,6 +452,23 @@ async fn security_headers(
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+async fn attach_request_network(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or_else(
+            || SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+            |ConnectInfo(peer)| *peer,
+        );
+    let info = extract_client_network(&state.config, request.headers(), peer);
+    request.extensions_mut().insert(info.clone());
+    scope_request_network(info, next.run(request)).await
 }
 
 fn is_reserved_path(path: &str) -> bool {
@@ -406,5 +548,73 @@ impl AppState {
             .await
             .map_err(|error| ApiError::from_domain(&error))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_network_detail;
+    use crate::extract::ClientNetworkInfo;
+    use serde_json::Value;
+
+    fn network() -> ClientNetworkInfo {
+        ClientNetworkInfo {
+            client_ip: "198.51.100.56".to_owned(),
+            peer_ip: "127.0.0.1".to_owned(),
+            via_trusted_proxy: true,
+            forwarded_for: Some("203.0.113.78, 198.51.100.56".to_owned()),
+        }
+    }
+
+    #[test]
+    fn network_detail_is_added_to_empty_and_object_details() {
+        let merged = merge_network_detail(None, &network()).expect("merged");
+        let value: Value = serde_json::from_str(&merged).expect("JSON");
+        assert_eq!(value["network"]["peer_ip"], "127.0.0.1");
+        assert_eq!(value["network"]["via_trusted_proxy"], true);
+        assert_eq!(
+            value["network"]["forwarded_for"],
+            "203.0.113.78, 198.51.100.56"
+        );
+
+        let merged = merge_network_detail(Some("{\"username\":\"alice\",\"count\":2}"), &network())
+            .expect("merged object");
+        let value: Value = serde_json::from_str(&merged).expect("JSON");
+        assert_eq!(value["username"], "alice");
+        assert_eq!(value["count"], 2);
+        assert_eq!(value["network"]["peer_ip"], "127.0.0.1");
+    }
+
+    #[test]
+    fn existing_network_key_and_non_object_details_are_preserved() {
+        let merged = merge_network_detail(
+            Some("{\"network\":{\"keep\":true},\"other\":1}"),
+            &network(),
+        )
+        .expect("merged existing network");
+        let value: Value = serde_json::from_str(&merged).expect("JSON");
+        assert_eq!(value["network"]["keep"], true);
+        assert!(value["network"]["peer_ip"].is_null());
+        assert_eq!(value["other"], 1);
+
+        let merged = merge_network_detail(Some("[1,2,3]"), &network()).expect("wrapped array");
+        let value: Value = serde_json::from_str(&merged).expect("JSON");
+        assert_eq!(value["detail"], serde_json::json!([1, 2, 3]));
+        assert_eq!(value["network"]["peer_ip"], "127.0.0.1");
+
+        let merged = merge_network_detail(Some("plain-non-json"), &network()).expect("wrapped raw");
+        let value: Value = serde_json::from_str(&merged).expect("JSON");
+        assert_eq!(value["detail"], "plain-non-json");
+        assert_eq!(value["network"]["peer_ip"], "127.0.0.1");
+    }
+
+    #[test]
+    fn omitted_forwarded_for_is_absent_from_network_object() {
+        let mut info = network();
+        info.forwarded_for = None;
+        let merged = merge_network_detail(None, &info).expect("merged");
+        let value: Value = serde_json::from_str(&merged).expect("JSON");
+        assert!(value["network"].get("forwarded_for").is_none());
+        assert_eq!(value["network"]["peer_ip"], "127.0.0.1");
     }
 }

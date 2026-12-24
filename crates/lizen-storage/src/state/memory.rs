@@ -129,6 +129,20 @@ fn duration_to_ms_ceil(duration: Duration) -> u64 {
     u64::try_from(nanos / 1_000_000).unwrap_or(u64::MAX)
 }
 
+fn validate_rate_limit(max_requests: u64, window: Duration) -> DomainResult<()> {
+    if max_requests == 0 {
+        return Err(DomainError::InvalidInput(
+            "rate limit max_requests must be greater than zero".to_owned(),
+        ));
+    }
+    if window.is_zero() {
+        return Err(DomainError::InvalidInput(
+            "rate limit window must be greater than zero".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn deadline_after(ttl: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(ttl)
@@ -177,6 +191,7 @@ impl StateStore for InMemoryStateStore {
         max_requests: u64,
         window: Duration,
     ) -> DomainResult<RateLimitDecision> {
+        validate_rate_limit(max_requests, window)?;
         let now = Instant::now();
         let tick = self.rate_limit_ops.fetch_add(1, Ordering::Relaxed);
         if tick.is_multiple_of(RATE_LIMIT_SWEEP_INTERVAL) {
@@ -213,6 +228,51 @@ impl StateStore for InMemoryStateStore {
         entry.count = entry.count.saturating_add(1);
         let remaining = max_requests.saturating_sub(entry.count);
         Ok(RateLimitDecision::allow(remaining, reset_after_ms))
+    }
+
+    async fn peek_rate_limit(
+        &self,
+        bucket_key: &str,
+        max_requests: u64,
+        window: Duration,
+    ) -> DomainResult<RateLimitDecision> {
+        validate_rate_limit(max_requests, window)?;
+        let now = Instant::now();
+        let window_ms = duration_to_ms_ceil(window);
+        let Some(entry) = self.rate_limits.get(bucket_key) else {
+            return Ok(RateLimitDecision::allow(max_requests, window_ms));
+        };
+        let elapsed = now.saturating_duration_since(entry.window_started);
+        if elapsed >= entry.window || entry.window != window {
+            return Ok(RateLimitDecision::allow(max_requests, window_ms));
+        }
+        let reset_after_ms = duration_to_ms_ceil(entry.window.saturating_sub(elapsed));
+        let remaining = max_requests.saturating_sub(entry.count);
+        if entry.count < max_requests {
+            Ok(RateLimitDecision::allow(remaining, reset_after_ms))
+        } else {
+            Ok(RateLimitDecision::deny(reset_after_ms))
+        }
+    }
+
+    async fn reset_rate_limit(&self, bucket_key: &str) -> DomainResult<()> {
+        self.rate_limits.remove(bucket_key);
+        Ok(())
+    }
+
+    async fn release_rate_limit(&self, bucket_key: &str) -> DomainResult<()> {
+        let now = Instant::now();
+        if let Entry::Occupied(mut occupied) = self.rate_limits.entry(bucket_key.to_owned()) {
+            let bucket = occupied.get();
+            let expired = now.saturating_duration_since(bucket.window_started) >= bucket.window;
+            if expired || bucket.count <= 1 {
+                occupied.remove();
+            } else {
+                let next_count = occupied.get().count.saturating_sub(1);
+                occupied.get_mut().count = next_count;
+            }
+        }
+        Ok(())
     }
 
     async fn upsert_online_session(

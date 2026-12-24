@@ -30,6 +30,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+
 sys.dont_write_bytecode = True
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 
@@ -155,11 +159,11 @@ def log_tail(path: Path) -> None:
 
 
 def select_msvc_link_library(target_debug: Path) -> Path:
-    for name in ("lizen_sdk_core.lib", "lizen_sdk_core.dll.lib", "liblizen_sdk_core.a"):
+    for name in ("lizen_sdk_core.dll.lib", "lizen_sdk_core.lib", "liblizen_sdk_core.a"):
         candidate = target_debug / name
         if candidate.is_file():
             return candidate
-    return target_debug / "lizen_sdk_core.lib"
+    return target_debug / "lizen_sdk_core.dll.lib"
 
 
 def compile_c11_example(output: Path, env: Dict[str, str], target_debug: Path) -> None:
@@ -182,6 +186,8 @@ def compile_c11_example(output: Path, env: Dict[str, str], target_debug: Path) -
             "/std:c11",
             "/W4",
             "/WX",
+            "/D_CRT_SECURE_NO_WARNINGS",
+            "/Fo:" + str(output.with_suffix(".obj")),
             "/I",
             str(include_dir),
             str(source),
@@ -236,6 +242,8 @@ def compile_cpp_example(output: Path, source: Path, env: Dict[str, str], target_
             "/EHsc",
             "/W4",
             "/WX",
+            "/D_CRT_SECURE_NO_WARNINGS",
+            "/Fo:" + str(output.with_suffix(".obj")),
             "/I",
             str(cpp_include),
             "/I",
@@ -296,7 +304,10 @@ def main() -> int:
     db_path = temp_dir / "lizen.sqlite"
     env_path = temp_dir / "lizen.env"
     server_log = temp_dir / "server.log"
-    db_url = "sqlite://{}?mode=rwc".format(db_path)
+    if os.name == "nt":
+        db_url = "sqlite:{}?mode=rwc".format(db_path.as_posix())
+    else:
+        db_url = "sqlite://{}?mode=rwc".format(db_path)
     server: Optional[subprocess.Popen] = None
     server_log_handle = None
     exit_code = 0
@@ -322,6 +333,8 @@ def main() -> int:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if init.returncode != 0:
             log(init.stdout or "")
@@ -572,6 +585,11 @@ def main() -> int:
         if server_log_handle is not None:
             server_log_handle.close()
         shutil.rmtree(str(temp_dir), ignore_errors=True)
+        for _ in range(5):
+            if not temp_dir.exists():
+                break
+            time.sleep(0.2)
+            shutil.rmtree(str(temp_dir), ignore_errors=True)
         if temp_dir.exists():
             log("[teardown] WARNING: temp dir still exists: {}".format(temp_dir))
             exit_code = 1

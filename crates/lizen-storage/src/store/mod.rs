@@ -90,10 +90,11 @@ impl SeaOrmStore {
 
     /// Connects and applies `SQLite` pragmas without running migrations.
     pub async fn connect(db_url: &str, key_ring: Arc<MasterKeyRing>) -> DomainResult<Self> {
+        let db_url = normalize_sqlite_url(db_url);
         let is_sqlite = db_url.starts_with("sqlite:");
         let is_memory = is_sqlite && db_url.contains(":memory:");
 
-        let mut options = ConnectOptions::new(db_url.to_owned());
+        let mut options = ConnectOptions::new(db_url);
         options
             .max_connections(if is_memory { 1 } else { 16 })
             .min_connections(1)
@@ -138,6 +139,45 @@ impl SeaOrmStore {
     /// Closes the underlying connection pool.
     pub async fn close(&self) -> DomainResult<()> {
         self.ctx.db.clone().close().await.map_err(storage_err)
+    }
+}
+
+fn starts_with_windows_drive(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some(drive) if drive.is_ascii_alphabetic())
+        && matches!(chars.next(), Some(':'))
+}
+
+/// Normalizes Windows drive-letter `SQLite` URLs to the single format accepted
+/// by both `sea-orm`'s `url::Url::parse` and `sqlx-sqlite`: `sqlite:C:/...`.
+///
+/// Query parameters are never modified. Non-Windows, relative, in-memory, and
+/// non-SQLite URLs are returned verbatim.
+pub(crate) fn normalize_sqlite_url(db_url: &str) -> String {
+    if !db_url.starts_with("sqlite:") {
+        return db_url.to_owned();
+    }
+    let (path, query) = match db_url.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (db_url, None),
+    };
+    let rest = path.strip_prefix("sqlite:").unwrap_or(path);
+    let windows_path = if let Some(candidate) = rest.strip_prefix("///") {
+        starts_with_windows_drive(candidate).then_some(candidate)
+    } else if let Some(candidate) = rest.strip_prefix("//") {
+        starts_with_windows_drive(candidate).then_some(candidate)
+    } else if starts_with_windows_drive(rest) {
+        Some(rest)
+    } else {
+        None
+    };
+    let normalized_path = match windows_path {
+        Some(candidate) => format!("sqlite:{}", candidate.replace('\\', "/")),
+        None => path.to_owned(),
+    };
+    match query {
+        Some(query) => format!("{normalized_path}?{query}"),
+        None => normalized_path,
     }
 }
 
@@ -207,4 +247,80 @@ pub(crate) fn decode_enum<T>(
     column: &'static str,
 ) -> DomainResult<T> {
     parser(raw).ok_or_else(|| DomainError::Storage(format!("invalid value in {column}: {raw}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_sqlite_url;
+    use sea_orm::sqlx::sqlite::SqliteConnectOptions;
+    use std::str::FromStr as _;
+
+    #[test]
+    fn normalizes_windows_drive_sqlite_urls_without_touching_query() {
+        assert_eq!(
+            normalize_sqlite_url("sqlite://C:\\data\\lizen.db?mode=rwc"),
+            "sqlite:C:/data/lizen.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_sqlite_url("sqlite://C:/data/lizen.db?mode=rwc"),
+            "sqlite:C:/data/lizen.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_sqlite_url("sqlite:///C:\\data\\lizen.db?mode=rwc"),
+            "sqlite:C:/data/lizen.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_sqlite_url("sqlite:///C:/data/lizen.db?mode=rwc&cache=shared"),
+            "sqlite:C:/data/lizen.db?mode=rwc&cache=shared"
+        );
+        assert_eq!(
+            normalize_sqlite_url("sqlite:C:\\Users\\foo\\lizen.db?mode=rwc"),
+            "sqlite:C:/Users/foo/lizen.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_sqlite_url("sqlite:C:/Users/foo/lizen.db?mode=rwc"),
+            "sqlite:C:/Users/foo/lizen.db?mode=rwc"
+        );
+    }
+
+    #[test]
+    fn leaves_non_windows_and_non_sqlite_urls_unchanged() {
+        for unchanged in [
+            "sqlite::memory:",
+            "sqlite://./lizen.db?mode=rwc",
+            "sqlite:///data/lizen.db?mode=rwc",
+            "postgres://user:pass@localhost:5432/lizen",
+            "mysql://user:pass@localhost:3306/lizen",
+            "postgresql://localhost/lizen",
+            "not-a-url",
+        ] {
+            assert_eq!(normalize_sqlite_url(unchanged), unchanged);
+        }
+    }
+
+    #[test]
+    fn normalized_windows_url_parses_in_sqlx_and_sea_orm_connect_options() {
+        let normalized = normalize_sqlite_url("sqlite://C:\\Users\\foo\\lizen.db?mode=rwc");
+        assert_eq!(normalized, "sqlite:C:/Users/foo/lizen.db?mode=rwc");
+        let parsed = SqliteConnectOptions::from_str(&normalized).expect("sqlx sqlite parse");
+        assert_eq!(
+            parsed.get_filename().to_string_lossy(),
+            "C:/Users/foo/lizen.db"
+        );
+        let options = sea_orm::ConnectOptions::new(normalized.clone());
+        assert_eq!(options.get_url(), normalized);
+    }
+
+    #[tokio::test]
+    async fn normalized_windows_url_passes_sea_orm_url_parse_gate() {
+        let normalized = normalize_sqlite_url("sqlite://C:/Users/foo/lizen.db?mode=rwc");
+        let error = sea_orm::Database::connect(sea_orm::ConnectOptions::new(normalized.clone()))
+            .await
+            .expect_err("nonexistent Windows path must fail after URL parsing");
+        let message = error.to_string();
+        assert!(
+            !message.contains("cannot be parsed"),
+            "SeaORM rejected normalized URL as unparsable: {message}"
+        );
+    }
 }

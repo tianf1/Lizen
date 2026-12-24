@@ -19,6 +19,7 @@ use crate::error::{DomainError, DomainResult};
 use crate::models::{NewAdminUser, Workspace};
 use crate::ports::{AdminRepo, SecurityRepo, StateStore, WorkspaceRepo};
 use crate::services::record_audit;
+use crate::state::RateLimitDecision;
 
 /// Name of the auto-created self-hosted workspace when `bootstrap_admin` runs
 /// without an explicit slug.
@@ -459,12 +460,45 @@ impl std::fmt::Debug for AdminLoginStep {
 }
 
 const ADMIN_LOGIN_IP_MAX: u64 = 30;
-const ADMIN_LOGIN_ACCOUNT_MAX: u64 = 10;
 const ADMIN_LOGIN_WINDOW: Duration = Duration::from_secs(60);
+const ADMIN_LOGIN_PAIR_FAIL_MAX: u64 = 5;
+const ADMIN_LOGIN_PAIR_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const ADMIN_LOGIN_ACCOUNT_FAIL_MAX: u64 = 30;
+const ADMIN_LOGIN_ACCOUNT_FAIL_WINDOW: Duration = Duration::from_secs(300);
+const ADMIN_LOGIN_ALERT_MAX: u64 = 1;
+const ADMIN_LOGIN_ALERT_WINDOW: Duration = Duration::from_secs(300);
+const TRUSTED_LOGIN_IP_CAPACITY: usize = 4_096;
+const TRUSTED_LOGIN_IP_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
 const ADMIN_TOTP_IP_MAX: u64 = 20;
 const ADMIN_TOTP_ACCOUNT_MAX: u64 = 10;
 const ADMIN_TOTP_WINDOW: Duration = Duration::from_secs(300);
 const PENDING_TTL_MS: i64 = 300_000;
+
+fn normalize_login_email(email: &str) -> String {
+    email.trim().to_ascii_lowercase()
+}
+
+fn remember_trusted_login_ip_in(
+    cache: &mut HashMap<(String, String), i64>,
+    email: &str,
+    client_ip: &str,
+    now_ms: i64,
+) {
+    cache.retain(|_, expires_at_ms| *expires_at_ms > now_ms);
+    if cache.len() >= TRUSTED_LOGIN_IP_CAPACITY {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, expires_at_ms)| **expires_at_ms)
+            .map(|(key, _)| key.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(
+        (normalize_login_email(email), client_ip.to_owned()),
+        now_ms.saturating_add(TRUSTED_LOGIN_IP_TTL_MS),
+    );
+}
 
 #[derive(Debug, Clone)]
 struct PendingEnrollment {
@@ -493,6 +527,7 @@ pub struct AdminAuthService {
     hasher: PasswordHasher,
     totp: TotpService,
     pending: Arc<Mutex<PendingChallenges>>,
+    trusted_login_ips: Arc<Mutex<HashMap<(String, String), i64>>>,
 }
 
 impl std::fmt::Debug for AdminAuthService {
@@ -536,6 +571,7 @@ impl AdminAuthService {
             hasher,
             totp: TotpService::new(),
             pending: Arc::new(Mutex::new(PendingChallenges::default())),
+            trusted_login_ips: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -543,6 +579,126 @@ impl AdminAuthService {
         self.pending.lock().map_err(|_| {
             DomainError::Storage("administrator pending-challenge lock poisoned".to_owned())
         })
+    }
+
+    fn is_trusted_login_ip(&self, email: &str, client_ip: &str) -> bool {
+        let key = (normalize_login_email(email), client_ip.to_owned());
+        let now_ms = crate::now_ms();
+        let Ok(mut cache) = self.trusted_login_ips.lock() else {
+            return false;
+        };
+        let active = cache
+            .get(&key)
+            .is_some_and(|expires_at_ms| *expires_at_ms > now_ms);
+        if !active {
+            cache.remove(&key);
+        }
+        active
+    }
+
+    fn remember_trusted_login_ip(
+        &self,
+        email: &str,
+        client_ip: &str,
+        now_ms: i64,
+    ) -> DomainResult<()> {
+        let mut cache = self.trusted_login_ips.lock().map_err(|_| {
+            DomainError::Storage("administrator trusted-IP cache lock poisoned".to_owned())
+        })?;
+        remember_trusted_login_ip_in(&mut cache, email, client_ip, now_ms);
+        Ok(())
+    }
+
+    async fn rollback_login_reservations(
+        &self,
+        pair_bucket: &str,
+        account_bucket: &str,
+        account_reserved: bool,
+    ) {
+        let _ = self.state.release_rate_limit(pair_bucket).await;
+        if account_reserved {
+            let _ = self.state.release_rate_limit(account_bucket).await;
+        }
+    }
+
+    async fn audit_login_failed(
+        &self,
+        admin: &crate::AdminUser,
+        client_ip: &str,
+        reason: &str,
+    ) -> DomainResult<()> {
+        record_audit(
+            &self.security,
+            admin.workspace_id.unwrap_or_default(),
+            None,
+            AuditActorType::Admin,
+            Some(admin.id.to_string()),
+            "admin.login_failed",
+            Some(client_ip),
+            Some(serde_json::json!({"reason": reason})),
+        )
+        .await
+    }
+
+    async fn maybe_audit_lockout_alert(
+        &self,
+        admin: &crate::AdminUser,
+        client_ip: &str,
+    ) -> DomainResult<()> {
+        let alert_bucket = format!("admin:login:lockout_alert:{}", admin.email);
+        let alert_decision = self
+            .state
+            .check_rate_limit(
+                &alert_bucket,
+                ADMIN_LOGIN_ALERT_MAX,
+                ADMIN_LOGIN_ALERT_WINDOW,
+            )
+            .await?;
+        if alert_decision.allowed {
+            record_audit(
+                &self.security,
+                admin.workspace_id.unwrap_or_default(),
+                None,
+                AuditActorType::System,
+                None,
+                "admin.login_lockout_alert",
+                Some(client_ip),
+                Some(serde_json::json!({
+                    "email": admin.email,
+                    "threshold": ADMIN_LOGIN_ACCOUNT_FAIL_MAX,
+                    "window_secs": ADMIN_LOGIN_ACCOUNT_FAIL_WINDOW.as_secs(),
+                })),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_existing_login_failure(
+        &self,
+        admin: &crate::AdminUser,
+        client_ip: &str,
+        reason: &str,
+        reserved_account_decision: Option<RateLimitDecision>,
+        account_bucket: &str,
+    ) -> DomainResult<()> {
+        let account_decision = match reserved_account_decision {
+            Some(decision) => decision,
+            None => {
+                self.state
+                    .check_rate_limit(
+                        account_bucket,
+                        ADMIN_LOGIN_ACCOUNT_FAIL_MAX,
+                        ADMIN_LOGIN_ACCOUNT_FAIL_WINDOW,
+                    )
+                    .await?
+            }
+        };
+        self.audit_login_failed(admin, client_ip, reason).await?;
+        if !account_decision.allowed || account_decision.remaining == 0 {
+            self.maybe_audit_lockout_alert(admin, client_ip).await?;
+        }
+        Ok(())
     }
 
     async fn enforce_totp_rate_limit(&self, admin_id: Uuid, client_ip: &str) -> DomainResult<()> {
@@ -657,12 +813,14 @@ impl AdminAuthService {
     /// Step 1 of administrator login: rate-limit, verify password with dummy
     /// hash for unknown accounts, check active status, then demand mandatory
     /// 2FA enrollment or verification.
+    #[allow(clippy::too_many_lines)]
     pub async fn start_admin_login(
         &self,
         email: &str,
         password: &str,
         client_ip: &str,
     ) -> DomainResult<AdminLoginStep> {
+        // L1: per-IP total request budget (before any Argon2 work).
         let ip_bucket = format!("admin:login:ip:{client_ip}");
         let ip_decision = self
             .state
@@ -673,32 +831,120 @@ impl AdminAuthService {
                 reset_after_ms: ip_decision.reset_after_ms,
             });
         }
-        let normalized_email = email.trim().to_ascii_lowercase();
-        let account_bucket = format!("admin:login:account:{normalized_email}");
-        let account_decision = self
+
+        let normalized_email = normalize_login_email(email);
+        // Reserve-before-Argon2: L2 consumes one slot atomically before any
+        // password hashing so concurrent requests cannot race past the cap.
+        let pair_bucket = format!("admin:login:pair_fail:{client_ip}:{normalized_email}");
+        let pair_decision = self
             .state
-            .check_rate_limit(&account_bucket, ADMIN_LOGIN_ACCOUNT_MAX, ADMIN_LOGIN_WINDOW)
+            .check_rate_limit(
+                &pair_bucket,
+                ADMIN_LOGIN_PAIR_FAIL_MAX,
+                ADMIN_LOGIN_PAIR_FAIL_WINDOW,
+            )
             .await?;
-        if !account_decision.allowed {
+        if !pair_decision.allowed {
             return Err(DomainError::RateLimited {
-                reset_after_ms: account_decision.reset_after_ms,
+                reset_after_ms: pair_decision.reset_after_ms,
             });
         }
 
-        let Some(admin) = self.admins.find_admin_by_email(&normalized_email).await? else {
-            // Equalize timing with a real Argon2 verification.
-            let _ = self.hasher.verify_dummy_async(password).await?;
-            return Err(DomainError::InvalidCredentials);
+        // L3: cross-IP failure budget, reserved atomically before Argon2 for
+        // every untrusted IP. 2FA-verified trusted IPs skip the L3 gate.
+        let trusted_ip = self.is_trusted_login_ip(&normalized_email, client_ip);
+        let account_bucket = format!("admin:login:account_fail:{normalized_email}");
+        let account_reserved = !trusted_ip;
+        let mut reserved_account_decision: Option<RateLimitDecision> = None;
+        if account_reserved {
+            let account_decision = match self
+                .state
+                .check_rate_limit(
+                    &account_bucket,
+                    ADMIN_LOGIN_ACCOUNT_FAIL_MAX,
+                    ADMIN_LOGIN_ACCOUNT_FAIL_WINDOW,
+                )
+                .await
+            {
+                Ok(decision) => decision,
+                Err(error) => {
+                    let _ = self.state.release_rate_limit(&pair_bucket).await;
+                    return Err(error);
+                }
+            };
+            if !account_decision.allowed {
+                let _ = self.state.release_rate_limit(&pair_bucket).await;
+                if let Ok(Some(admin)) = self.admins.find_admin_by_email(&normalized_email).await {
+                    self.maybe_audit_lockout_alert(&admin, client_ip).await?;
+                }
+                return Err(DomainError::RateLimited {
+                    reset_after_ms: account_decision.reset_after_ms,
+                });
+            }
+            reserved_account_decision = Some(account_decision);
+        }
+
+        let admin = match self.admins.find_admin_by_email(&normalized_email).await {
+            Ok(Some(admin)) => admin,
+            Ok(None) => {
+                // Unknown account: timing-equalized dummy hash; the reserved L2
+                // (and L3 for untrusted IP) slots stay consumed as failures.
+                if let Err(error) = self.hasher.verify_dummy_async(password).await {
+                    self.rollback_login_reservations(
+                        &pair_bucket,
+                        &account_bucket,
+                        account_reserved,
+                    )
+                    .await;
+                    return Err(error);
+                }
+                return Err(DomainError::InvalidCredentials);
+            }
+            Err(error) => {
+                self.rollback_login_reservations(&pair_bucket, &account_bucket, account_reserved)
+                    .await;
+                return Err(error);
+            }
         };
-        if !self
+        let password_valid = match self
             .hasher
             .verify_password_async(password, &admin.password_hash)
-            .await?
+            .await
         {
+            Ok(valid) => valid,
+            Err(error) => {
+                self.rollback_login_reservations(&pair_bucket, &account_bucket, account_reserved)
+                    .await;
+                return Err(error);
+            }
+        };
+        if !password_valid {
+            self.handle_existing_login_failure(
+                &admin,
+                client_ip,
+                "invalid_credentials",
+                reserved_account_decision,
+                &account_bucket,
+            )
+            .await?;
             return Err(DomainError::InvalidCredentials);
         }
         if admin.status != RecordStatus::Active {
+            self.handle_existing_login_failure(
+                &admin,
+                client_ip,
+                "inactive_account",
+                reserved_account_decision,
+                &account_bucket,
+            )
+            .await?;
             return Err(DomainError::InvalidCredentials);
+        }
+        self.state.reset_rate_limit(&pair_bucket).await?;
+        if account_reserved {
+            // Return only this request's reserved L3 slot; never reset the
+            // account bucket or erase concurrent distributed failure counts.
+            self.state.release_rate_limit(&account_bucket).await?;
         }
 
         let has_totp = admin.totp_secret_enc.is_some();
@@ -817,6 +1063,7 @@ impl AdminAuthService {
             None,
         )
         .await?;
+        self.remember_trusted_login_ip(&admin.email, client_ip, crate::now_ms())?;
         self.admins
             .find_admin_by_id(admin_id)
             .await?
@@ -882,13 +1129,18 @@ impl AdminAuthService {
             None,
         )
         .await?;
+        self.remember_trusted_login_ip(&admin.email, client_ip, crate::now_ms())?;
         Ok(admin)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PasswordHasher, TotpService};
+    use super::{
+        remember_trusted_login_ip_in, PasswordHasher, TotpService, TRUSTED_LOGIN_IP_CAPACITY,
+        TRUSTED_LOGIN_IP_TTL_MS,
+    };
+    use std::collections::HashMap;
 
     #[test]
     fn argon2id_hash_and_verify_round_trip() {
@@ -988,5 +1240,37 @@ mod tests {
             totp.code_for_step(&rfc_secret, 1).expect("rfc vector"),
             "287082"
         );
+    }
+
+    #[test]
+    fn trusted_login_ip_cache_prunes_expired_and_evicts_oldest() {
+        let mut cache = HashMap::new();
+        let base = 1_700_000_000_000_i64;
+        remember_trusted_login_ip_in(&mut cache, "Root@Example.com", "203.0.113.10", base);
+        assert_eq!(cache.len(), 1);
+
+        // Expired entries are removed before insertion.
+        remember_trusted_login_ip_in(
+            &mut cache,
+            "other@example.com",
+            "203.0.113.11",
+            base + TRUSTED_LOGIN_IP_TTL_MS + 1,
+        );
+        assert_eq!(cache.len(), 1);
+        assert!(cache.contains_key(&("other@example.com".to_owned(), "203.0.113.11".to_owned())));
+
+        let mut bounded = HashMap::new();
+        for index in 0..(TRUSTED_LOGIN_IP_CAPACITY + 64) {
+            let ip = format!("198.51.{}.{}", index / 256, index % 256);
+            remember_trusted_login_ip_in(
+                &mut bounded,
+                "bulk@example.com",
+                &ip,
+                base + i64::try_from(index).expect("index fits i64"),
+            );
+        }
+        assert_eq!(bounded.len(), TRUSTED_LOGIN_IP_CAPACITY);
+        assert!(bounded.contains_key(&("bulk@example.com".to_owned(), "198.51.0.64".to_owned())));
+        assert!(!bounded.contains_key(&("bulk@example.com".to_owned(), "198.51.0.0".to_owned())));
     }
 }

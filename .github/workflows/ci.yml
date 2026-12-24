@@ -16,6 +16,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
 
 jobs:
   rust-core:
@@ -166,7 +168,10 @@ jobs:
         shell: pwsh
         run: |
           $pyDir = Split-Path (Get-Command python).Source
-          Copy-Item (Join-Path $pyDir "python.exe") (Join-Path $pyDir "python3.exe") -Force
+          $py3 = Join-Path $pyDir "python3.exe"
+          if (-not (Test-Path $py3)) {
+            Copy-Item (Join-Path $pyDir "python.exe") $py3 -Force
+          }
       - uses: Swatinem/rust-cache@v2
       - name: Build server and SDK core
         run: cargo build -p lizen-server -p lizen-sdk-core

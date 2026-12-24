@@ -35,7 +35,7 @@ unset LIZEN_INIT_PASSWORD
 docker compose -f docker-compose.yml up -d
 ```
 
-打开 `http://127.0.0.1:8080/` 登录，首次登录会强制绑定 TOTP 二次验证。生产环境请在前面加 Nginx / Caddy / 宝塔终止 HTTPS，并在 `.env` 中设置 `LIZEN_TRUST_PROXY=true`、`LIZEN_COOKIE_SECURE=true`。
+打开 `http://127.0.0.1:8080/` 登录，首次登录会强制绑定 TOTP 二次验证。生产环境请在前面加 Nginx / Caddy / 宝塔终止 HTTPS，并在 `.env` 中设置 `LIZEN_TRUST_PROXY=true`、`LIZEN_TRUSTED_PROXIES=127.0.0.0/8,::1/128`（仅列明真实反代地址；Docker 跨容器反代填写具体反代容器 IP），以及 `LIZEN_COOKIE_SECURE=true`。
 
 ### PostgreSQL 16 overlay
 
@@ -70,15 +70,18 @@ docker compose -f docker-compose.yml -f docker-compose.mysql.yml up -d
 1. 在宝塔面板创建站点并申请/部署 SSL 证书（默认证书路径 `/www/server/panel/vhost/cert/YOUR_DOMAIN/`）。
 2. 按第 3 节或第 1 节在宿主机部署 Lizen，默认监听 `127.0.0.1:8080`。
 3. 将 `deploy/nginx-baota.conf` 粘贴到站点 Nginx 配置，替换 `YOUR_DOMAIN` 与证书路径。模板已配置：
-   - `/`、`/api/`、`/v1/rpc` 反代与 `Host` / `X-Real-IP` / `X-Forwarded-For` / `X-Forwarded-Proto` 头；
+   - `/`、`/api/`、`/v1/rpc` 反代与 `Host` / `X-Real-IP` / `X-Forwarded-For` / `X-Forwarded-Proto` 头；其中 `X-Forwarded-For` 使用 `$remote_addr` **覆盖**客户端输入，绝不追加；
    - `/v1/ws` 的 WebSocket 升级头与 3600s 长连接超时；
    - `client_max_body_size 1m`、`/api/` 禁止缓存、`/assets/` 长缓存。
 4. 在 `/etc/lizen/lizen.env` 中确认：
 
 ```ini
 LIZEN_TRUST_PROXY=true
+LIZEN_TRUSTED_PROXIES=127.0.0.0/8,::1/128
 LIZEN_COOKIE_SECURE=true
 ```
+
+> **可信代理 CIDR 安全说明**：`LIZEN_TRUSTED_PROXIES` 只允许填写实际反代地址。本机 Nginx 使用默认环回 `127.0.0.0/8,::1/128`；Docker 跨容器反代时填写具体反代容器 IP（如 `172.18.0.2/32`），切勿填写覆盖不可信客户端的宽泛网段。服务端仅当直接 TCP peer 命中该白名单时才解析转发头，并从右往左剥离受信代理跳，任何畸形/冲突头一律回退 TCP peer。若前置还有 CDN / 云 LB，请在 Nginx 配置 `set_real_ip_from` + `real_ip_header` 恢复真实客户端地址，或把 CDN CIDR 加入 `LIZEN_TRUSTED_PROXIES`；模板中 `proxy_set_header X-Forwarded-For $remote_addr;` 会覆盖而非追加客户端自带的 XFF。
 
 5. 重载 Nginx 并重启 Lizen：`systemctl restart lizen`。防火墙只放行 80/443，不要对公网开放 8080。
 
