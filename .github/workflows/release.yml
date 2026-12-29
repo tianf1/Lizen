@@ -1,9 +1,12 @@
 name: Release
 
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish (for example v0.2.0)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -93,7 +96,9 @@ jobs:
           mkdir -p dist
           cp target/i686-pc-windows-msvc/release/lizen_sdk_core.dll dist/lizen_sdk_core-i686-pc-windows-msvc.dll
           cd dist
-          sha256sum lizen_sdk_core-i686-pc-windows-msvc.dll > SHA256SUMS-i686-32bit.txt
+          powershell -NoProfile -Command "Compress-Archive -Path lizen_sdk_core-i686-pc-windows-msvc.dll -DestinationPath lizen-sdk-epl-i686-pc-windows-msvc.zip -Force"
+          sha256sum lizen-sdk-epl-i686-pc-windows-msvc.zip > SHA256SUMS-i686-32bit.txt
+          rm -f lizen_sdk_core-i686-pc-windows-msvc.dll
       - name: Upload target artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -122,21 +127,20 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
           files: |
             artifacts/**/*.tar.gz
-            artifacts/**/*.dll
+            artifacts/**/*.zip
             artifacts/SHA256SUMS.txt
 
   docker:
-    name: Publish multi-arch image to GHCR
+    name: Publish linux/amd64 image to GHCR
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Log in to GHCR
@@ -154,12 +158,12 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest
-      - name: Build and push linux/amd64 + linux/arm64
+      - name: Build and push linux/amd64
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

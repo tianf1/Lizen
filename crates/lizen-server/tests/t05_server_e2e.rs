@@ -1887,6 +1887,19 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
         .update_admin_totp_secret(admin.id, Some(&totp_secret))
         .await
         .expect("set totp");
+    store
+        .upsert_remote_var(&UpsertRemoteVar {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            var_key: "CLI_SECRET".to_owned(),
+            value: "cli-secret-value".to_owned(),
+            is_secret: true,
+            require_auth: true,
+            server_only: true,
+            description: None,
+        })
+        .await
+        .expect("seed encrypted remote var");
     drop(store);
 
     let status = run_lizen(&[
@@ -1950,6 +1963,8 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
     assert_eq!(report.applications_reencrypted, 1);
     assert_eq!(report.admin_users_scanned, 1);
     assert_eq!(report.admin_users_reencrypted, 1);
+    assert_eq!(report.remote_vars_scanned, 1);
+    assert_eq!(report.remote_vars_reencrypted, 1);
 
     let idempotent = run_lizen(&[
         "--database-url",
@@ -1964,6 +1979,8 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
         serde_json::from_slice(&idempotent.stdout).expect("second report");
     assert_eq!(second_report.applications_reencrypted, 0);
     assert_eq!(second_report.admin_users_reencrypted, 0);
+    assert_eq!(second_report.remote_vars_scanned, 1);
+    assert_eq!(second_report.remote_vars_reencrypted, 0);
 
     // Only k2 remains: both app private keys and the admin TOTP secret must open.
     let store_k2 = SeaOrmStore::connect(&db_url, Arc::new(MasterKeyRing::new(k2)))
@@ -1983,6 +2000,12 @@ async fn test_cli_init_migrate_keygen_reencrypt_and_doctor() {
             .as_deref(),
         Some(totp_secret.as_str())
     );
+    let rotated_var = store_k2
+        .get_remote_var(workspace.id, app.id, "CLI_SECRET")
+        .await
+        .expect("decrypt remote var with k2")
+        .expect("remote var exists");
+    assert_eq!(rotated_var.value, "cli-secret-value");
     drop(store_k2);
 
     let ui_dir = temp.path.join("ui-dist");
@@ -2734,4 +2757,1035 @@ async fn client_post_json(
     let text = response.text().await.expect("post JSON body");
     let value = serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
     (status, value)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_t11_cloudfn_admin_wire_vars_eval_fn_and_key_rotation_e2e() {
+    let server = start_server("t11-cloudfn", |_| {}).await;
+    let client = http_client();
+    let token = login_and_enroll(&client, &server.base).await;
+
+    let app = create_app(
+        &client,
+        &server.base,
+        &token,
+        json!({"name": "CloudFn App", "slug": "cloudfn-app", "auth_mode": "hybrid"}),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("app uuid");
+    let kex_pub = app["kex_pub_key"].as_str().expect("kex").to_owned();
+    let sign_pub = app["sign_pub_key"].as_str().expect("sign").to_owned();
+
+    // --- Admin remote vars: public, encrypted client var, server-only secret.
+    let (public_upsert, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/admin/apps/{app_id}/vars/PUBLIC_FLAG"),
+        Some(json!({
+            "value": "public-ok",
+            "is_secret": false,
+            "require_auth": false,
+            "server_only": false,
+            "description": "public flag",
+        })),
+    )
+    .await;
+    assert_eq!(public_upsert["var"]["value"], "public-ok");
+    assert_eq!(public_upsert["var"]["has_value"], true);
+
+    let secret_response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/admin/apps/{app_id}/vars/CLIENT_SECRET"),
+        Some(json!({
+            "value": "client-secret-plain",
+            "is_secret": true,
+            "require_auth": true,
+            "server_only": false,
+        })),
+    )
+    .await;
+    assert_eq!(secret_response.status(), StatusCode::OK);
+    let secret_text = secret_response.text().await.expect("secret response text");
+    assert!(!secret_text.contains("client-secret-plain"));
+    let secret_body: Value = serde_json::from_str(&secret_text).expect("secret JSON");
+    assert!(secret_body["var"]["value"].is_null());
+    assert_eq!(secret_body["var"]["has_value"], true);
+
+    let server_only_response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/admin/apps/{app_id}/vars/SERVER_ONLY_KEY"),
+        Some(json!({
+            "value": "server-only-secret",
+            "is_secret": true,
+            "require_auth": true,
+            "server_only": true,
+            "description": "server-only env",
+        })),
+    )
+    .await;
+    assert_eq!(server_only_response.status(), StatusCode::OK);
+    let server_only_text = server_only_response
+        .text()
+        .await
+        .expect("server-only response text");
+    assert!(!server_only_text.contains("server-only-secret"));
+    let server_only_body: Value = serde_json::from_str(&server_only_text).expect("JSON");
+    assert!(server_only_body["var"]["value"].is_null());
+    assert_eq!(server_only_body["var"]["has_value"], true);
+
+    // Secret variables must require auth; invalid keys are rejected.
+    let bad_secret = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/admin/apps/{app_id}/vars/BAD_SECRET"),
+        Some(json!({
+            "value": "x",
+            "is_secret": true,
+            "require_auth": false,
+        })),
+    )
+    .await;
+    let (bad_body, _) = expect_json(bad_secret, StatusCode::BAD_REQUEST).await;
+    assert_eq!(bad_body["error"]["code"], "INVALID_INPUT");
+    let bad_key = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::PUT,
+        &format!("/api/v1/admin/apps/{app_id}/vars/1bad-key"),
+        Some(json!({"value": "x", "require_auth": false})),
+    )
+    .await;
+    let (bad_key_body, _) = expect_json(bad_key, StatusCode::BAD_REQUEST).await;
+    assert_eq!(bad_key_body["error"]["code"], "INVALID_INPUT");
+
+    let vars_response = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/vars"),
+        None,
+    )
+    .await;
+    assert_eq!(vars_response.status(), StatusCode::OK);
+    let vars_text = vars_response.text().await.expect("vars list text");
+    assert!(!vars_text.contains("client-secret-plain"));
+    assert!(!vars_text.contains("server-only-secret"));
+    let vars_body: Value = serde_json::from_str(&vars_text).expect("vars list JSON");
+    let listed_vars = vars_body["vars"].as_array().expect("vars array");
+    assert_eq!(listed_vars.len(), 3);
+    let client_secret = listed_vars
+        .iter()
+        .find(|row| row["var_key"] == "CLIENT_SECRET")
+        .expect("CLIENT_SECRET present");
+    assert!(client_secret["value"].is_null());
+    assert_eq!(client_secret["has_value"], true);
+    assert_eq!(client_secret["is_secret"], true);
+    let public_var = listed_vars
+        .iter()
+        .find(|row| row["var_key"] == "PUBLIC_FLAG")
+        .expect("PUBLIC_FLAG present");
+    assert_eq!(public_var["value"], "public-ok");
+
+    // --- Admin cloud functions: create, metadata list, update/versioning,
+    // revisions, rollback, and online test with dry-run KV isolation.
+    let code_v1 = r#"function main(args) {
+        const current = lizen.kv.get("count");
+        const count = (current === null ? 0 : current) + 1;
+        lizen.kv.set("count", count);
+        console.log("count", count, lizen.env.SERVER_ONLY_KEY, lizen.ctx.plan_code, lizen.ctx.username);
+        return {
+            total: (args.a || 0) + (args.b || 0),
+            count: count,
+            env: lizen.env.SERVER_ONLY_KEY,
+            plan: lizen.ctx.plan_code,
+            username: lizen.ctx.username,
+            isAdminTest: lizen.ctx.is_admin_test
+        };
+    }"#;
+    let (created, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/functions"),
+        Some(json!({
+            "name": "compute",
+            "description": "calc",
+            "code_js": code_v1,
+            "memory_limit_mb": 8,
+            "timeout_ms": 100,
+        })),
+    )
+    .await;
+    let function = created["function"].clone();
+    let function_id = function["id"].as_str().expect("function id").to_owned();
+    assert_eq!(function["version"], 1);
+    assert_eq!(function["code_js"], code_v1);
+
+    let (function_list, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/functions"),
+        None,
+    )
+    .await;
+    let functions = function_list["functions"]
+        .as_array()
+        .expect("functions array");
+    assert_eq!(functions.len(), 1);
+    assert_eq!(functions[0]["name"], "compute");
+    assert!(functions[0].get("code_js").is_none());
+
+    let (function_detail, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(function_detail["function"]["code_js"], code_v1);
+
+    // Invalid definitions fail validation.
+    let bad_function = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/functions"),
+        Some(json!({"name": "1bad", "code_js": "function main(){}"})),
+    )
+    .await;
+    let (bad_function_body, _) = expect_json(bad_function, StatusCode::BAD_REQUEST).await;
+    assert_eq!(bad_function_body["error"]["code"], "INVALID_INPUT");
+
+    let code_v2 = "function main(args) { return { v: 2, total: (args.a || 0) + (args.b || 0) }; }";
+    let (updated, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}"),
+        Some(json!({"code_js": code_v2})),
+    )
+    .await;
+    assert_eq!(updated["function"]["version"], 2);
+    assert_eq!(updated["function"]["code_js"], code_v2);
+
+    // Metadata-only change must not bump the version.
+    let (disabled, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    assert_eq!(disabled["function"]["version"], 2);
+    assert_eq!(disabled["function"]["enabled"], false);
+
+    let (revisions, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}/revisions"),
+        None,
+    )
+    .await;
+    let revision_rows = revisions["revisions"].as_array().expect("revisions array");
+    assert_eq!(
+        revision_rows
+            .iter()
+            .map(|row| row["version"].as_i64().expect("version"))
+            .collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert_eq!(revision_rows[1]["code_js"], code_v1);
+
+    let (rolled, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}/rollback"),
+        Some(json!({"version": 1})),
+    )
+    .await;
+    assert_eq!(rolled["function"]["version"], 3);
+    assert_eq!(rolled["function"]["code_js"], code_v1);
+    assert_eq!(rolled["function"]["enabled"], false);
+
+    // Re-enable metadata only (version stays 3).
+    let (enabled, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}"),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(enabled["function"]["version"], 3);
+
+    // Online admin test defaults to dry_run_kv=true: logs returned, real KV
+    // untouched, server-only env and admin_test context visible.
+    let (tested, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}/test"),
+        Some(json!({"args": {"a": 1, "b": 2}})),
+    )
+    .await;
+    assert_eq!(tested["result"]["total"], 3);
+    assert_eq!(tested["result"]["count"], 1);
+    assert_eq!(tested["result"]["env"], "server-only-secret");
+    assert_eq!(tested["result"]["plan"], "admin_test");
+    assert_eq!(tested["result"]["username"], ADMIN_EMAIL);
+    assert_eq!(tested["result"]["isAdminTest"], true);
+    assert_eq!(tested["kv_ops"], 2);
+    assert!(tested["duration_ms"].as_u64().is_some());
+    let logs = tested["logs"].as_array().expect("test logs");
+    assert!(!logs.is_empty());
+    assert!(logs[0]
+        .as_str()
+        .expect("log line")
+        .contains("server-only-secret"));
+
+    let (kv_after_dry_run, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/kv"),
+        None,
+    )
+    .await;
+    assert_eq!(kv_after_dry_run["count"], 0);
+    assert_eq!(kv_after_dry_run["max_keys"], 500);
+    assert!(kv_after_dry_run["entries"]
+        .as_array()
+        .expect("kv entries")
+        .is_empty());
+
+    let (override_test, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}/test"),
+        Some(json!({
+            "code_override": "function main(args) { return args.x * 2; }",
+            "args": {"x": 21},
+        })),
+    )
+    .await;
+    assert_eq!(override_test["result"], 42);
+    assert_eq!(override_test["kv_ops"], 0);
+
+    // --- Wire v1 get_vars visibility matrix.
+    let anonymous = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(
+        anonymous.ok,
+        "anonymous get_vars failed: {:?}",
+        anonymous.message
+    );
+    let anonymous_data = anonymous.data.expect("anonymous vars data");
+    assert_eq!(anonymous_data["authenticated"], false);
+    assert_eq!(anonymous_data["vars"]["PUBLIC_FLAG"], "public-ok");
+    assert!(anonymous_data["vars"].get("CLIENT_SECRET").is_none());
+    assert!(anonymous_data["vars"].get("SERVER_ONLY_KEY").is_none());
+
+    let partial = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({"session_id": Uuid::now_v7()}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!partial.ok);
+    assert_eq!(partial.code.as_deref(), Some("INVALID_INPUT"));
+
+    // Register a real account, grant an entitlement, and login to obtain a
+    // live authenticated session with a non-null username.
+    let registered = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "register",
+        json!({
+            "username": "cloud-user",
+            "email": "cloud-user@example.invalid",
+            "password": "CloudPass!234",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(registered.ok, "register failed: {:?}", registered.message);
+    let subject_id = Uuid::parse_str(
+        registered.data.expect("register data")["id"]
+            .as_str()
+            .expect("subject id"),
+    )
+    .expect("subject uuid");
+    let mut entitlement = NewEntitlement::new(
+        server.workspace_id,
+        app_uuid,
+        subject_id,
+        "pro",
+        EntitlementKind::Duration,
+    );
+    entitlement.expires_at_ms = Some(lizen_domain::now_ms() + 3_600_000);
+    server
+        .store
+        .create_entitlement(&entitlement)
+        .await
+        .expect("grant account entitlement");
+
+    let login = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "login",
+        json!({
+            "username": "cloud-user",
+            "password": "CloudPass!234",
+            "plan_code": "pro",
+            "hwid_factors": factors_with(app_uuid, "cloud-user"),
+            "client_version": "1.2.3",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(login.ok, "login failed: {:?}", login.message);
+    let login_data = login.data.expect("login data");
+    let session_id = login_data["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+    let session_token = login_data["session_token"]
+        .as_str()
+        .expect("session token")
+        .to_owned();
+    let session_uuid = Uuid::parse_str(&session_id).expect("session uuid");
+
+    let authed_vars = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({"session_id": session_id, "session_token": session_token}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(
+        authed_vars.ok,
+        "authed get_vars failed: {:?}",
+        authed_vars.message
+    );
+    let authed_data = authed_vars.data.expect("authed vars");
+    assert_eq!(authed_data["authenticated"], true);
+    assert_eq!(authed_data["vars"]["PUBLIC_FLAG"], "public-ok");
+    assert_eq!(authed_data["vars"]["CLIENT_SECRET"], "client-secret-plain");
+    assert!(authed_data["vars"].get("SERVER_ONLY_KEY").is_none());
+
+    let filtered_vars = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({
+            "session_id": session_id,
+            "session_token": session_token,
+            "keys": ["CLIENT_SECRET", "SERVER_ONLY_KEY"],
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(filtered_vars.ok);
+    let filtered_data = filtered_vars.data.expect("filtered vars");
+    assert_eq!(
+        filtered_data["vars"]
+            .as_object()
+            .expect("vars object")
+            .len(),
+        1
+    );
+    assert_eq!(
+        filtered_data["vars"]["CLIENT_SECRET"],
+        "client-secret-plain"
+    );
+    assert!(filtered_data["vars"].get("SERVER_ONLY_KEY").is_none());
+
+    // Wrong/fake credentials must never degrade into anonymous public vars.
+    let wrong_token = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({"session_id": session_id, "session_token": "wrong-token"}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!wrong_token.ok);
+    assert_eq!(wrong_token.code.as_deref(), Some("TOKEN_ROTATION_CONFLICT"));
+    assert!(wrong_token.data.is_none());
+
+    let fake_session = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({"session_id": Uuid::now_v7(), "session_token": session_token}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!fake_session.ok);
+    assert_eq!(fake_session.code.as_deref(), Some("NOT_FOUND"));
+
+    // --- Wire v1 eval_fn: authenticated execution reads server-only env,
+    // ctx plan/username, and persists KV counter; response omits logs.
+    let eval_one = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({
+            "session_id": session_id,
+            "session_token": session_token,
+            "name": "compute",
+            "args": {"a": 4, "b": 5},
+            "client_version": "1.2.3",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(eval_one.ok, "eval_fn failed: {:?}", eval_one.message);
+    let eval_data = eval_one.data.expect("eval data");
+    let result = &eval_data["result"];
+    assert_eq!(result["total"], 9);
+    assert_eq!(result["count"], 1);
+    assert_eq!(result["env"], "server-only-secret");
+    assert_eq!(result["plan"], "pro");
+    assert_eq!(result["username"], "cloud-user");
+    assert_eq!(result["isAdminTest"], false);
+    assert!(eval_data["duration_ms"].as_u64().is_some());
+    assert!(eval_data.get("logs").is_none());
+    assert!(eval_data.get("env").is_none());
+    assert_eq!(eval_data.as_object().expect("eval data object").len(), 2);
+
+    let (kv_after_eval, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/kv"),
+        None,
+    )
+    .await;
+    assert_eq!(kv_after_eval["count"], 1);
+    let entries = kv_after_eval["entries"].as_array().expect("kv entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["kv_key"], "count");
+    assert_eq!(entries[0]["kv_value_json"], "1");
+
+    let eval_two = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({
+            "session_id": session_id,
+            "session_token": session_token,
+            "name": "compute",
+            "args": {"a": 1, "b": 1},
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(eval_two.ok, "second eval_fn failed: {:?}", eval_two.message);
+    assert_eq!(
+        eval_two.data.expect("second eval data")["result"]["count"],
+        2
+    );
+
+    // Unauthenticated / bad-token eval_fn calls fail.
+    let eval_no_auth = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({"name": "compute"}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!eval_no_auth.ok);
+    assert_eq!(eval_no_auth.code.as_deref(), Some("INVALID_INPUT"));
+
+    let eval_bad_token = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({
+            "session_id": session_id,
+            "session_token": "not-the-token",
+            "name": "compute",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!eval_bad_token.ok);
+    assert_eq!(
+        eval_bad_token.code.as_deref(),
+        Some("TOKEN_ROTATION_CONFLICT")
+    );
+
+    let eval_missing_fn = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({
+            "session_id": session_id,
+            "session_token": session_token,
+            "name": "does_not_exist",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!eval_missing_fn.ok);
+    assert_eq!(eval_missing_fn.code.as_deref(), Some("NOT_FOUND"));
+
+    // Disabled function returns CLOUDFN_DISABLED.
+    admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}"),
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    let eval_disabled = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({
+            "session_id": session_id,
+            "session_token": session_token,
+            "name": "compute",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!eval_disabled.ok);
+    assert_eq!(eval_disabled.code.as_deref(), Some("CLOUDFN_DISABLED"));
+    admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::PATCH,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}"),
+        Some(json!({"enabled": true})),
+    )
+    .await;
+
+    // Kicked session is rejected for both get_vars and eval_fn.
+    admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/sessions/{session_uuid}/kick"),
+        None,
+    )
+    .await;
+    let kicked_vars = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({"session_id": session_id, "session_token": session_token}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!kicked_vars.ok);
+    assert_eq!(kicked_vars.code.as_deref(), Some("TOKEN_ROTATION_CONFLICT"));
+    let kicked_eval = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({
+            "session_id": session_id,
+            "session_token": session_token,
+            "name": "compute",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!kicked_eval.ok);
+
+    // Fresh login, then expire the session row: both ops reject without
+    // degrading to anonymous variables.
+    let relogin = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "login",
+        json!({
+            "username": "cloud-user",
+            "password": "CloudPass!234",
+            "plan_code": "pro",
+            "hwid_factors": factors_with(app_uuid, "cloud-user"),
+            "client_version": "1.2.3",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(relogin.ok, "relogin failed: {:?}", relogin.message);
+    let relogin_data = relogin.data.expect("relogin data");
+    let session_two = relogin_data["session_id"]
+        .as_str()
+        .expect("session two id")
+        .to_owned();
+    let token_two = relogin_data["session_token"]
+        .as_str()
+        .expect("session two token")
+        .to_owned();
+    let session_two_uuid = Uuid::parse_str(&session_two).expect("session two uuid");
+    let ok_vars = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({"session_id": session_two, "session_token": token_two}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(ok_vars.ok);
+
+    server
+        .store
+        .database()
+        .execute_unprepared(&format!(
+            "UPDATE active_sessions SET expires_at_ms = 1 WHERE id = '{session_two_uuid}'"
+        ))
+        .await
+        .expect("expire session row");
+    let expired_vars = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({"session_id": session_two, "session_token": token_two}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!expired_vars.ok);
+    assert_eq!(
+        expired_vars.code.as_deref(),
+        Some("TOKEN_ROTATION_CONFLICT")
+    );
+    let expired_eval = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({
+            "session_id": session_two,
+            "session_token": token_two,
+            "name": "compute",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!expired_eval.ok);
+
+    // --- Audit trail: lifecycle events present and no secret values leaked.
+    let (audit, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/audit-logs?app_id={app_id}&limit=200"),
+        None,
+    )
+    .await;
+    let audit_text = serde_json::to_string(&audit["audit_logs"]).expect("audit text");
+    assert!(!audit_text.contains("client-secret-plain"));
+    assert!(!audit_text.contains("server-only-secret"));
+    for event in [
+        "remote_var.upserted",
+        "cloud_function.created",
+        "cloud_function.updated",
+        "cloud_function.rolled_back",
+        "cloud_function.tested",
+    ] {
+        assert!(
+            audit_text.contains(event),
+            "audit trail missing event {event}"
+        );
+    }
+
+    // --- Admin KV delete + var delete + function delete endpoints.
+    let deleted_kv = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::DELETE,
+        &format!("/api/v1/admin/apps/{app_id}/kv/count"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted_kv.0["deleted"], true);
+    let (kv_empty, _) = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/kv"),
+        None,
+    )
+    .await;
+    assert_eq!(kv_empty["count"], 0);
+
+    let deleted_var = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::DELETE,
+        &format!("/api/v1/admin/apps/{app_id}/vars/PUBLIC_FLAG"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted_var.0["deleted"], true);
+
+    let deleted_fn = admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::DELETE,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(deleted_fn.0["deleted"], true);
+    let missing_fn = admin_http(
+        &client,
+        &server.base,
+        &token,
+        Method::GET,
+        &format!("/api/v1/admin/apps/{app_id}/functions/{function_id}"),
+        None,
+    )
+    .await;
+    expect_json(missing_fn, StatusCode::NOT_FOUND).await;
+
+    // --- IP blacklist is enforced before get_vars visibility decisions.
+    admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        "/api/v1/admin/blacklist",
+        Some(json!({
+            "app_id": app_id,
+            "target_type": "ip",
+            "target_value": "127.0.0.1",
+            "reason": "cloudfn e2e blacklist",
+        })),
+    )
+    .await;
+    let blocked = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "get_vars",
+        json!({}),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!blocked.ok);
+    assert_eq!(blocked.code.as_deref(), Some("BLACKLISTED"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_t11_eval_fn_session_rate_limit_returns_rate_limited() {
+    let server = start_server("t11-ratelimit", |_| {}).await;
+    let client = http_client();
+    let token = login_and_enroll(&client, &server.base).await;
+
+    let app = create_app(
+        &client,
+        &server.base,
+        &token,
+        json!({"name": "Rate Limit App", "slug": "rate-limit-app"}),
+    )
+    .await;
+    let app_id = app["id"].as_str().expect("app id").to_owned();
+    let app_uuid = Uuid::parse_str(&app_id).expect("app uuid");
+    let kex_pub = app["kex_pub_key"].as_str().expect("kex").to_owned();
+    let sign_pub = app["sign_pub_key"].as_str().expect("sign").to_owned();
+    let keys = mint_keys(
+        &client,
+        &server.base,
+        &token,
+        &app_id,
+        json!({
+            "prefix": "RL",
+            "quantity": 1,
+            "kind": "duration",
+            "grant_duration_sec": 3_600,
+        }),
+    )
+    .await;
+    let license_key = keys["plaintext_keys"][0].as_str().expect("key").to_owned();
+    let activation = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "activate_key",
+        json!({
+            "license_key": license_key,
+            "hwid_factors": factors_with(app_uuid, "rate-limit"),
+            "client_version": "1.0.0",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(activation.ok, "activation failed: {:?}", activation.message);
+    let activation_data = activation.data.expect("activation data");
+    let session_id = activation_data["session_id"].as_str().expect("session id");
+    let session_token = activation_data["session_token"]
+        .as_str()
+        .expect("session token");
+
+    admin_ok(
+        &client,
+        &server.base,
+        &token,
+        Method::POST,
+        &format!("/api/v1/admin/apps/{app_id}/functions"),
+        Some(json!({
+            "name": "noop",
+            "code_js": "function main() { return 1; }",
+        })),
+    )
+    .await;
+
+    for attempt in 0..60 {
+        let response = rpc_call(
+            &client,
+            &server.base,
+            app_uuid,
+            &kex_pub,
+            &sign_pub,
+            "eval_fn",
+            json!({
+                "session_id": session_id,
+                "session_token": session_token,
+                "name": "noop",
+            }),
+            lizen_server::unix_secs(),
+        )
+        .await;
+        assert!(
+            response.ok,
+            "eval_fn #{attempt} failed: {:?}",
+            response.message
+        );
+    }
+    let limited = rpc_call(
+        &client,
+        &server.base,
+        app_uuid,
+        &kex_pub,
+        &sign_pub,
+        "eval_fn",
+        json!({
+            "session_id": session_id,
+            "session_token": session_token,
+            "name": "noop",
+        }),
+        lizen_server::unix_secs(),
+    )
+    .await;
+    assert!(!limited.ok);
+    assert_eq!(limited.code.as_deref(), Some("RATE_LIMITED"));
 }

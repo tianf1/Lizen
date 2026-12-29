@@ -9,18 +9,19 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use lizen_domain::{
     AdminAuthService, AdminRepo, ApplicationRepo, AuditActorType, AuditLog, AuditLogQuery,
-    BlacklistEntry, BlacklistTargetType, DomainResult, LicensingRepo, LicensingService,
-    NewBlacklistEntry, PasswordHasher, SecurityRepo, SessionRepo, SessionService, StateStore,
-    WireGateway, WorkspaceRepo,
+    BlacklistEntry, BlacklistTargetType, CloudFnPort, CloudFnRepo, DomainResult, LicensingRepo,
+    LicensingService, NewBlacklistEntry, PasswordHasher, SecurityRepo, SessionRepo, SessionService,
+    StateStore, WireGateway, WorkspaceRepo,
 };
 use lizen_proto::MasterKeyRing;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::admin;
+use crate::admin_cloudfn;
 use crate::auth::{self, AdminSessionStore, ChallengeStore, ServerCrypto};
 use crate::config::{validate_trust_proxy_config, ServerConfig};
 use crate::error::ApiError;
@@ -155,6 +156,8 @@ pub struct AppState {
     pub(crate) licensing_repo: Arc<dyn LicensingRepo>,
     pub(crate) sessions_repo: Arc<dyn SessionRepo>,
     pub(crate) security: Arc<dyn SecurityRepo>,
+    pub(crate) cloud_repo: Arc<dyn CloudFnRepo>,
+    pub(crate) cloudfn: Arc<dyn CloudFnPort>,
     pub(crate) admin_auth: Arc<AdminAuthService>,
     pub(crate) licensing: Arc<LicensingService>,
     pub(crate) sessions: Arc<SessionService>,
@@ -202,6 +205,11 @@ impl AppState {
         let base_security: Arc<dyn SecurityRepo> = store.clone();
         let security: Arc<dyn SecurityRepo> =
             Arc::new(NetworkEnrichingSecurityRepo::new(base_security));
+        let cloud_repo: Arc<dyn CloudFnRepo> = store.clone();
+        let cloudfn: Arc<dyn CloudFnPort> = Arc::new(lizen_cloudfn::QuickJsCloudFnEngine::new(
+            &cloud_repo,
+            lizen_cloudfn::CloudFnEngineConfig::default(),
+        )?);
 
         let licensing = Arc::new(LicensingService::with_hasher(
             Arc::clone(&applications),
@@ -231,7 +239,8 @@ impl AppState {
                 Arc::clone(&licensing),
                 Arc::clone(&sessions),
             )
-            .with_ws_ticket_port(ws_ticket_port),
+            .with_ws_ticket_port(ws_ticket_port)
+            .with_cloudfn(Arc::clone(&cloud_repo), Arc::clone(&cloudfn)),
         );
         let admin_auth = Arc::new(AdminAuthService::with_hasher(
             workspaces.clone(),
@@ -252,6 +261,8 @@ impl AppState {
             licensing_repo,
             sessions_repo,
             security,
+            cloud_repo,
+            cloudfn,
             admin_auth,
             licensing,
             sessions,
@@ -310,6 +321,7 @@ impl AppState {
 }
 
 /// Builds the complete Axum router from shared [`AppState`].
+#[allow(clippy::too_many_lines)]
 pub fn build_router(state: Arc<AppState>) -> Router {
     let admin_routes = Router::new()
         .route("/api/v1/admin/auth/login", post(auth::login))
@@ -371,6 +383,44 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/admin/blacklist/{entry_id}",
             delete(admin::remove_blacklist),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/vars",
+            get(admin_cloudfn::list_vars),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/vars/{var_key}",
+            put(admin_cloudfn::upsert_var).delete(admin_cloudfn::delete_var),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/functions",
+            get(admin_cloudfn::list_functions).post(admin_cloudfn::create_function),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/functions/{function_id}",
+            get(admin_cloudfn::get_function)
+                .patch(admin_cloudfn::update_function)
+                .delete(admin_cloudfn::delete_function),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/functions/{function_id}/revisions",
+            get(admin_cloudfn::list_revisions),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/functions/{function_id}/rollback",
+            post(admin_cloudfn::rollback_function),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/functions/{function_id}/test",
+            post(admin_cloudfn::test_function),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/kv",
+            get(admin_cloudfn::list_kv),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/kv/{kv_key}",
+            delete(admin_cloudfn::delete_kv),
         )
         .route("/api/v1/admin/audit-logs", get(admin::list_audit_logs))
         .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));

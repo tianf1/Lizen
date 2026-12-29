@@ -74,6 +74,19 @@ impl std::fmt::Debug for ClientAuthOutput {
     }
 }
 
+/// Result of verifying an active session together with its entitlement and
+/// subject. Shared by `WireGateway`'s `get_vars` and `eval_fn` operations so
+/// both enforce identical authentication semantics.
+#[derive(Debug, Clone)]
+pub struct VerifiedSessionContext {
+    /// Online, unexpired session with a constant-time-matched token hash.
+    pub session: ActiveSession,
+    /// Active, unexpired entitlement with remaining usage quota (if metered).
+    pub entitlement: Entitlement,
+    /// Active subject owning the entitlement.
+    pub subject: Subject,
+}
+
 /// Parameters shared by the key-activation and account-login pipelines.
 #[derive(Debug, Clone)]
 pub(crate) struct SessionIssueParams {
@@ -360,6 +373,98 @@ impl SessionService {
             entitlement_locks: Arc::new(EntitlementLockRegistry::default()),
             consumed_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Verifies an active session credential and returns the session,
+    /// entitlement, and subject snapshots.
+    ///
+    /// Enforces: active application, IP blacklist, online/unexpired session,
+    /// constant-time `token_hash` match, active/unexpired entitlement with
+    /// remaining usage quota for metered cards, and active subject.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn verify_active_session_context(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        session_id: Uuid,
+        session_token: &str,
+        client_ip: &str,
+        now_ms: i64,
+    ) -> DomainResult<VerifiedSessionContext> {
+        let app = self
+            .applications
+            .find_application(workspace_id, app_id)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "application",
+            })?;
+        if app.status != RecordStatus::Active {
+            return Err(DomainError::InvalidInput(
+                "application is not active".to_owned(),
+            ));
+        }
+        check_ip_and_hwid_blacklist(
+            &self.security,
+            workspace_id,
+            app.id,
+            client_ip,
+            None,
+            now_ms,
+        )
+        .await?;
+        let session = self
+            .sessions
+            .get_active_session(workspace_id, app.id, session_id)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "active_session",
+            })?;
+        if session.state != SessionState::Online || session.expires_at_ms <= now_ms {
+            return Err(DomainError::SessionRotationConflict);
+        }
+        let presented_hash = hash_token(session_token);
+        if !ct_eq_str(&presented_hash, &session.token_hash) {
+            return Err(DomainError::SessionRotationConflict);
+        }
+        let entitlement = self
+            .licensing
+            .get_entitlement(workspace_id, app.id, session.entitlement_id)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "entitlement",
+            })?;
+        if entitlement.status != crate::EntitlementStatus::Active {
+            return Err(DomainError::EntitlementInactive {
+                status: entitlement.status,
+            });
+        }
+        if let Some(expires_at_ms) = entitlement.expires_at_ms {
+            if expires_at_ms <= now_ms {
+                return Err(DomainError::EntitlementExpired);
+            }
+        }
+        if entitlement.kind == crate::EntitlementKind::UsageCount && entitlement.remaining_uses <= 0
+        {
+            return Err(DomainError::InsufficientUsageQuota {
+                remaining: entitlement.remaining_uses,
+                requested: 1,
+            });
+        }
+        let subject = self
+            .licensing
+            .get_subject(workspace_id, app.id, entitlement.subject_id)
+            .await?
+            .ok_or(DomainError::NotFound { entity: "subject" })?;
+        if subject.status != SubjectStatus::Active {
+            return Err(DomainError::SubjectSuspended {
+                status: subject.status,
+            });
+        }
+        Ok(VerifiedSessionContext {
+            session,
+            entitlement,
+            subject,
+        })
     }
 
     /// Unified HWID bind/rebind + concurrency control + session issuance

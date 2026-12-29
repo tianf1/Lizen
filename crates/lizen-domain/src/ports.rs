@@ -12,6 +12,10 @@ use lizen_proto::{AppKexKeypair, AppSignKeypair};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::cloudfn::{
+    CloudFnExecOutput, CloudFnExecRequest, CloudFunction, CloudFunctionRevision, CloudKvEntry,
+    CreateCloudFunction, RemoteVar, UpdateCloudFunction, UpsertRemoteVar,
+};
 use crate::enums::{
     BlacklistTargetType, DeviceStatus, EntitlementStatus, LicenseKeyStatus, SessionState,
     SubjectStatus,
@@ -490,4 +494,157 @@ pub trait SecurityRepo: Send + Sync {
         workspace_id: Uuid,
         query: &AuditLogQuery,
     ) -> DomainResult<Vec<AuditLog>>;
+}
+
+/// Cloud function persistence: encrypted remote variables, versioned cloud
+/// functions with immutable revision history, and application-scoped `KV`.
+///
+/// Every method is mandatory tenant-scoped by `(workspace_id, app_id)`.
+#[async_trait]
+pub trait CloudFnRepo: Send + Sync {
+    /// Creates or updates a remote variable, sealing the value when `is_secret`.
+    async fn upsert_remote_var(&self, input: &UpsertRemoteVar) -> DomainResult<RemoteVar>;
+
+    /// Lists all remote variables of an application with decrypted values.
+    async fn list_remote_vars(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+    ) -> DomainResult<Vec<RemoteVar>>;
+
+    /// Looks up one remote variable with a decrypted value.
+    async fn get_remote_var(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        var_key: &str,
+    ) -> DomainResult<Option<RemoteVar>>;
+
+    /// Deletes a remote variable; returns whether a row was removed.
+    async fn delete_remote_var(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        var_key: &str,
+    ) -> DomainResult<bool>;
+
+    /// Creates a cloud function at version `1` and records revision `1` in one
+    /// transaction.
+    async fn create_cloud_function(
+        &self,
+        input: &CreateCloudFunction,
+    ) -> DomainResult<CloudFunction>;
+
+    /// Looks up a cloud function scoped to `(workspace_id, app_id)`.
+    async fn get_cloud_function(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        function_id: Uuid,
+    ) -> DomainResult<Option<CloudFunction>>;
+
+    /// Looks up a cloud function by unique `(app_id, name)`.
+    async fn find_cloud_function_by_name(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        name: &str,
+    ) -> DomainResult<Option<CloudFunction>>;
+
+    /// Lists cloud functions of an application ordered by name.
+    async fn list_cloud_functions(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+    ) -> DomainResult<Vec<CloudFunction>>;
+
+    /// Partially updates a cloud function. Code or limit changes increment
+    /// `version` and append a revision in the same transaction.
+    async fn update_cloud_function(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        function_id: Uuid,
+        update: &UpdateCloudFunction,
+    ) -> DomainResult<CloudFunction>;
+
+    /// Deletes a cloud function and its revision history; returns whether a
+    /// row was removed.
+    async fn delete_cloud_function(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        function_id: Uuid,
+    ) -> DomainResult<bool>;
+
+    /// Lists immutable revisions newest-version-first.
+    async fn list_cloud_function_revisions(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        function_id: Uuid,
+    ) -> DomainResult<Vec<CloudFunctionRevision>>;
+
+    /// Restores a historical revision as a new monotonically increasing
+    /// version while preserving the complete immutable history.
+    async fn rollback_cloud_function(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        function_id: Uuid,
+        version: i32,
+        admin_id: Option<Uuid>,
+    ) -> DomainResult<CloudFunction>;
+
+    /// Reads one non-expired `KV` entry (`expires_at_ms <= now_ms` is `None`).
+    async fn get_cloud_kv(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        kv_key: &str,
+        now_ms: i64,
+    ) -> DomainResult<Option<CloudKvEntry>>;
+
+    /// Writes or overwrites a `KV` entry after purging expired rows and
+    /// enforcing `max_keys` for the application.
+    async fn set_cloud_kv(
+        &self,
+        entry: &CloudKvEntry,
+        max_keys: u64,
+        now_ms: i64,
+    ) -> DomainResult<CloudKvEntry>;
+
+    /// Deletes one `KV` entry; returns whether a row was removed.
+    async fn delete_cloud_kv(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        kv_key: &str,
+    ) -> DomainResult<bool>;
+
+    /// Lists non-expired `KV` entries ordered by `kv_key` ascending with
+    /// limit/offset pagination.
+    async fn list_cloud_kv(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        now_ms: i64,
+        limit: u64,
+        offset: u64,
+    ) -> DomainResult<Vec<CloudKvEntry>>;
+
+    /// Counts non-expired `KV` entries of an application.
+    async fn count_active_cloud_kv(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        now_ms: i64,
+    ) -> DomainResult<u64>;
+}
+
+/// Isolated cloud function execution port implemented by `lizen-cloudfn`.
+#[async_trait]
+pub trait CloudFnPort: Send + Sync {
+    /// Executes a cloud function inside a bounded, isolated sandbox.
+    async fn execute(&self, request: CloudFnExecRequest) -> DomainResult<CloudFnExecOutput>;
 }

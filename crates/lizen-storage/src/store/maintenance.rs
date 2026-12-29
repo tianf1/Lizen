@@ -11,6 +11,7 @@ use sea_orm::{
 
 use crate::entities::admin_users::{Column as AdminColumn, Entity as AdminUsers};
 use crate::entities::applications::{Column as ApplicationColumn, Entity as Applications};
+use crate::entities::remote_vars::{Column as RemoteVarColumn, Entity as RemoteVars};
 
 use super::{storage_err, SeaOrmStore};
 
@@ -27,6 +28,12 @@ pub struct ReencryptReport {
     pub admin_users_scanned: u64,
     /// Administrator rows whose TOTP secret was re-encrypted under the active key.
     pub admin_users_reencrypted: u64,
+    /// Secret remote variable rows inspected.
+    #[serde(default)]
+    pub remote_vars_scanned: u64,
+    /// Secret remote variable rows whose value was re-encrypted under the active key.
+    #[serde(default)]
+    pub remote_vars_reencrypted: u64,
 }
 
 fn sign_context(app_id: &str) -> VaultContext<'_> {
@@ -196,6 +203,38 @@ impl SeaOrmStore {
             admin_users_reencrypted = admin_users_reencrypted.saturating_add(1);
         }
 
+        let mut remote_vars_scanned = 0_u64;
+        let mut remote_vars_reencrypted = 0_u64;
+        let remote_var_rows = RemoteVars::find()
+            .filter(RemoteVarColumn::IsSecret.eq(true))
+            .order_by_asc(RemoteVarColumn::Id)
+            .all(&txn)
+            .await
+            .map_err(storage_err)?;
+        for row in remote_var_rows {
+            remote_vars_scanned = remote_vars_scanned.saturating_add(1);
+            let key_id = inspect_key_id(&row.value_plain_or_enc).map_err(DomainError::Crypto)?;
+            if key_id == active_key_id {
+                continue;
+            }
+            let context = VaultContext::new("remote_vars", &row.id, "value_plain_or_enc");
+            let replacement = vault_reencrypt(self.key_ring(), &context, &row.value_plain_or_enc)
+                .map_err(DomainError::Crypto)?;
+            let updated = RemoteVars::update_many()
+                .col_expr(RemoteVarColumn::ValuePlainOrEnc, Expr::value(replacement))
+                .filter(RemoteVarColumn::Id.eq(row.id.clone()))
+                .filter(RemoteVarColumn::ValuePlainOrEnc.eq(row.value_plain_or_enc.clone()))
+                .exec(&txn)
+                .await
+                .map_err(storage_err)?;
+            if updated.rows_affected != 1 {
+                return Err(DomainError::ConcurrentModification {
+                    entity: "remote_var",
+                });
+            }
+            remote_vars_reencrypted = remote_vars_reencrypted.saturating_add(1);
+        }
+
         txn.commit().await.map_err(storage_err)?;
         Ok(ReencryptReport {
             active_key_id,
@@ -203,6 +242,8 @@ impl SeaOrmStore {
             applications_reencrypted,
             admin_users_scanned,
             admin_users_reencrypted,
+            remote_vars_scanned,
+            remote_vars_reencrypted,
         })
     }
 }

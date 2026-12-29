@@ -1,5 +1,6 @@
 //! Pure Wire Protocol v1 encrypted RPC dispatcher (no HTTP coupling).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,10 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::cloudfn::{CloudFnAuthContext, CloudFnExecRequest};
 use crate::enums::{AuditActorType, RecordStatus};
 use crate::error::{DomainError, DomainResult};
 use crate::models::Entitlement;
-use crate::ports::{ApplicationRepo, SecurityRepo, StateStore};
+use crate::ports::{ApplicationRepo, CloudFnPort, CloudFnRepo, SecurityRepo, StateStore};
 use crate::services::licensing::{
     ActivateKeyInput, LicensingService, LoginAccountInput, RechargeKeyInput, RegisterAccountInput,
 };
@@ -27,6 +29,10 @@ use crate::HwidFactors;
 const WIRE_RATE_LIMIT_MAX: u64 = 600;
 const WIRE_RATE_LIMIT_WINDOW_SECS: u64 = 60;
 const NONCE_TTL: Duration = Duration::from_secs(180);
+const GET_VARS_MAX_KEYS: usize = 64;
+const CLOUDFN_SESSION_RATE_MAX: u64 = 60;
+const CLOUDFN_IP_RATE_MAX: u64 = 120;
+const CLOUDFN_RATE_WINDOW_SECS: u64 = 60;
 
 /// Payload for the Wire `ws_ticket` operation.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +100,46 @@ struct LogoutPayload {
     session_token: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct GetVarsPayload {
+    #[serde(default)]
+    session_id: Option<Uuid>,
+    #[serde(default)]
+    session_token: Option<String>,
+    #[serde(default)]
+    keys: Option<Vec<String>>,
+}
+
+/// Response payload for the Wire `get_vars` operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetVarsOutput {
+    /// Visible remote variables keyed by `var_key`.
+    pub vars: BTreeMap<String, String>,
+    /// Whether the caller presented a valid active session.
+    pub authenticated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct EvalFnPayload {
+    session_id: Uuid,
+    session_token: String,
+    name: String,
+    #[serde(default)]
+    args: Option<Value>,
+    #[serde(default)]
+    client_version: Option<String>,
+}
+
+/// Response payload for the Wire `eval_fn` operation. Deliberately excludes
+/// `logs` and environment details.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalFnOutput {
+    /// Synchronous JSON return value of `main(args)`.
+    pub result: Value,
+    /// Sandbox wall-clock execution duration in milliseconds.
+    pub duration_ms: u64,
+}
+
 fn sanitized_subject(subject: &crate::Subject) -> Value {
     serde_json::json!({
         "id": subject.id,
@@ -140,6 +186,12 @@ pub fn error_code(error: &DomainError) -> &'static str {
         DomainError::InvalidStatusTransition { .. } => "INVALID_STATUS_TRANSITION",
         DomainError::NotFound { .. } => "NOT_FOUND",
         DomainError::AlreadyExists { .. } => "ALREADY_EXISTS",
+        DomainError::CloudFnDisabled => "CLOUDFN_DISABLED",
+        DomainError::CloudFnTimeout { .. } => "CLOUDFN_TIMEOUT",
+        DomainError::CloudFnMemoryLimitExceeded => "CLOUDFN_MEMORY_LIMIT",
+        DomainError::CloudFnRuntimeError(_) => "CLOUDFN_RUNTIME_ERROR",
+        DomainError::CloudFnPoolBusy => "CLOUDFN_POOL_BUSY",
+        DomainError::CloudKvQuotaExceeded { .. } => "CLOUD_KV_QUOTA_EXCEEDED",
         DomainError::InvalidInput(_) => "INVALID_INPUT",
         DomainError::WorkspaceIsolationViolation => "FORBIDDEN",
         DomainError::Crypto(_) | DomainError::Storage(_) => "INTERNAL_ERROR",
@@ -157,6 +209,8 @@ pub struct WireGateway {
     licensing: Arc<LicensingService>,
     sessions: Arc<SessionService>,
     ws_ticket_port: Arc<dyn WsTicketPort>,
+    cloud_repo: Option<Arc<dyn CloudFnRepo>>,
+    cloudfn: Option<Arc<dyn CloudFnPort>>,
 }
 
 impl std::fmt::Debug for WireGateway {
@@ -185,6 +239,8 @@ impl WireGateway {
             licensing,
             sessions,
             ws_ticket_port: Arc::new(DisabledWsTicketPort),
+            cloud_repo: None,
+            cloudfn: None,
         }
     }
 
@@ -194,6 +250,205 @@ impl WireGateway {
     pub fn with_ws_ticket_port(mut self, port: Arc<dyn WsTicketPort>) -> Self {
         self.ws_ticket_port = port;
         self
+    }
+
+    /// Enables the `get_vars` and `eval_fn` operations using the supplied cloud
+    /// repository and sandbox execution port.
+    #[must_use]
+    pub fn with_cloudfn(
+        mut self,
+        cloud_repo: Arc<dyn CloudFnRepo>,
+        cloudfn: Arc<dyn CloudFnPort>,
+    ) -> Self {
+        self.cloud_repo = Some(cloud_repo);
+        self.cloudfn = Some(cloudfn);
+        self
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_get_vars(
+        &self,
+        payload: Value,
+        app: &crate::models::Application,
+        client_ip: &str,
+        now_ms: i64,
+    ) -> DomainResult<Value> {
+        let repo = self.cloud_repo.as_ref().ok_or_else(|| {
+            DomainError::InvalidInput("cloud functions are not enabled on this gateway".to_owned())
+        })?;
+        let payload: GetVarsPayload = serde_json::from_value(payload)
+            .map_err(|error| DomainError::InvalidInput(format!("invalid payload: {error}")))?;
+        if let Some(keys) = &payload.keys {
+            if keys.len() > GET_VARS_MAX_KEYS {
+                return Err(DomainError::InvalidInput(format!(
+                    "keys must contain at most {GET_VARS_MAX_KEYS} entries"
+                )));
+            }
+        }
+        // IP blacklist is always enforced before any visibility decision.
+        crate::services::check_ip_and_hwid_blacklist(
+            &self.security,
+            app.workspace_id,
+            app.id,
+            client_ip,
+            None,
+            now_ms,
+        )
+        .await?;
+
+        let authenticated = match (&payload.session_id, &payload.session_token) {
+            (None, None) => false,
+            (Some(session_id), Some(session_token)) => {
+                self.sessions
+                    .verify_active_session_context(
+                        app.workspace_id,
+                        app.id,
+                        *session_id,
+                        session_token,
+                        client_ip,
+                        now_ms,
+                    )
+                    .await?;
+                true
+            }
+            _ => {
+                return Err(DomainError::InvalidInput(
+                    "session_id and session_token must be provided together".to_owned(),
+                ));
+            }
+        };
+
+        let vars = repo.list_remote_vars(app.workspace_id, app.id).await?;
+        let mut visible = BTreeMap::new();
+        for var in vars {
+            if var.server_only {
+                continue;
+            }
+            if !authenticated && var.require_auth {
+                continue;
+            }
+            if let Some(keys) = &payload.keys {
+                if !keys.iter().any(|key| key == &var.var_key) {
+                    continue;
+                }
+            }
+            visible.insert(var.var_key, var.value);
+        }
+        to_json_value(GetVarsOutput {
+            vars: visible,
+            authenticated,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn handle_eval_fn(
+        &self,
+        payload: Value,
+        app: &crate::models::Application,
+        client_ip: &str,
+        now_ms: i64,
+    ) -> DomainResult<Value> {
+        let repo = self.cloud_repo.as_ref().ok_or_else(|| {
+            DomainError::InvalidInput("cloud functions are not enabled on this gateway".to_owned())
+        })?;
+        let engine = self.cloudfn.as_ref().ok_or_else(|| {
+            DomainError::InvalidInput("cloud functions are not enabled on this gateway".to_owned())
+        })?;
+        let payload: EvalFnPayload = serde_json::from_value(payload)
+            .map_err(|error| DomainError::InvalidInput(format!("invalid payload: {error}")))?;
+
+        // Mandatory active-session authentication (never degrades silently).
+        let verified = self
+            .sessions
+            .verify_active_session_context(
+                app.workspace_id,
+                app.id,
+                payload.session_id,
+                &payload.session_token,
+                client_ip,
+                now_ms,
+            )
+            .await?;
+
+        // Dual CPU-abuse rate limits: per session (60/min) and per IP (120/min).
+        let window = Duration::from_secs(CLOUDFN_RATE_WINDOW_SECS);
+        let session_bucket = format!("cloudfn:session:{}:{}", app.id, payload.session_id);
+        let session_decision = self
+            .state
+            .check_rate_limit(&session_bucket, CLOUDFN_SESSION_RATE_MAX, window)
+            .await?;
+        if !session_decision.allowed {
+            return Err(DomainError::RateLimited {
+                reset_after_ms: session_decision.reset_after_ms,
+            });
+        }
+        let ip_bucket = format!("cloudfn:ip:{}:{client_ip}", app.id);
+        let ip_decision = self
+            .state
+            .check_rate_limit(&ip_bucket, CLOUDFN_IP_RATE_MAX, window)
+            .await?;
+        if !ip_decision.allowed {
+            return Err(DomainError::RateLimited {
+                reset_after_ms: ip_decision.reset_after_ms,
+            });
+        }
+
+        let function = repo
+            .find_cloud_function_by_name(app.workspace_id, app.id, &payload.name)
+            .await?
+            .ok_or(DomainError::NotFound {
+                entity: "cloud_function",
+            })?;
+        if !function.enabled {
+            return Err(DomainError::CloudFnDisabled);
+        }
+
+        // Server-side env includes `server_only` confidential variables.
+        let vars = repo.list_remote_vars(app.workspace_id, app.id).await?;
+        let env: BTreeMap<String, String> = vars
+            .into_iter()
+            .map(|var| (var.var_key, var.value))
+            .collect();
+        let ctx = CloudFnAuthContext {
+            workspace_id: app.workspace_id,
+            app_id: app.id,
+            subject_id: verified.subject.id,
+            subject_type: verified.subject.subject_type,
+            username: verified.subject.username.clone(),
+            entitlement_id: verified.entitlement.id,
+            plan_code: verified.entitlement.plan_code.clone(),
+            entitlement_kind: verified.entitlement.kind,
+            expires_at_ms: verified.entitlement.expires_at_ms,
+            remaining_uses: verified.entitlement.remaining_uses,
+            device_id: verified.session.device_id,
+            session_id: verified.session.id,
+            client_ip: client_ip.to_owned(),
+            client_version: payload
+                .client_version
+                .clone()
+                .or_else(|| verified.session.client_version.clone())
+                .unwrap_or_default(),
+            server_ts_ms: now_ms,
+            is_admin_test: false,
+        };
+        let output = engine
+            .execute(CloudFnExecRequest {
+                workspace_id: app.workspace_id,
+                app_id: app.id,
+                function_name: function.name,
+                code_js: function.code_js,
+                memory_limit_mb: function.memory_limit_mb,
+                timeout_ms: function.timeout_ms,
+                args: payload.args.unwrap_or(Value::Null),
+                env,
+                ctx,
+                dry_run_kv: false,
+            })
+            .await?;
+        to_json_value(EvalFnOutput {
+            result: output.result,
+            duration_ms: output.duration_ms,
+        })
     }
 
     #[allow(clippy::unused_self, clippy::too_many_arguments)]
@@ -357,6 +612,8 @@ impl WireGateway {
                     .await?;
                 Ok(to_json_value(output)?)
             }
+            "get_vars" => self.handle_get_vars(payload, app, client_ip, now_ms).await,
+            "eval_fn" => self.handle_eval_fn(payload, app, client_ip, now_ms).await,
             _ => Err(DomainError::InvalidInput(format!("unknown op: {op}"))),
         }
     }

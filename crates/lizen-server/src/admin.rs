@@ -167,7 +167,7 @@ fn validate_blacklist_target(
     Ok(())
 }
 
-async fn ensure_app(
+pub(crate) async fn ensure_app(
     state: &Arc<AppState>,
     workspace_id: Uuid,
     app_id: Uuid,

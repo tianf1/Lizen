@@ -2,6 +2,7 @@
 //! Admin REST API, Wire v1 HTTP/WS gateway, and CLI.
 
 pub mod admin;
+pub mod admin_cloudfn;
 pub mod auth;
 pub mod cli;
 pub mod config;

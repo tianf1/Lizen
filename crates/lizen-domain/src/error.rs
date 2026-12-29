@@ -169,4 +169,34 @@ pub enum DomainError {
         /// Requested status string.
         to: &'static str,
     },
+
+    /// The cloud function is administratively disabled.
+    #[error("cloud function is disabled")]
+    CloudFnDisabled,
+
+    /// The cloud function exceeded its CPU execution deadline.
+    #[error("cloud function timed out after {timeout_ms} ms")]
+    CloudFnTimeout {
+        /// Effective timeout in milliseconds.
+        timeout_ms: u32,
+    },
+
+    /// The cloud function exceeded its byte-level `QuickJS` memory hard limit.
+    #[error("cloud function exceeded its memory limit")]
+    CloudFnMemoryLimitExceeded,
+
+    /// The cloud function threw or failed with a sandbox runtime error.
+    #[error("cloud function runtime error: {0}")]
+    CloudFnRuntimeError(String),
+
+    /// Every bounded cloud function worker slot is currently occupied.
+    #[error("cloud function worker pool is busy")]
+    CloudFnPoolBusy,
+
+    /// Setting a `KV` entry would exceed the per-application key quota.
+    #[error("cloud key-value quota exceeded: max_keys={max_keys}")]
+    CloudKvQuotaExceeded {
+        /// Configured maximum active keys per application.
+        max_keys: u64,
+    },
 }

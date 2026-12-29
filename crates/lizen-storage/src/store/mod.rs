@@ -2,6 +2,7 @@
 
 mod admin;
 mod application;
+mod cloudfn;
 mod convert;
 mod licensing;
 mod maintenance;

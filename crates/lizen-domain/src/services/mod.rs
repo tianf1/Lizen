@@ -30,9 +30,12 @@ pub use licensing::{
 };
 pub use session::{
     compare_semver, ClientAuthOutput, ConsumeUsageInput, HeartbeatInput, HeartbeatOutput,
-    IssueOfflineLeaseInput, SessionService,
+    IssueOfflineLeaseInput, SessionService, VerifiedSessionContext,
 };
-pub use wire_gateway::{error_code, WireGateway, WsTicketOutput, WsTicketPort, WsTicketRequest};
+pub use wire_gateway::{
+    error_code, EvalFnOutput, GetVarsOutput, WireGateway, WsTicketOutput, WsTicketPort,
+    WsTicketRequest,
+};
 
 /// Appends an audit entry (no-op detail becomes `null` JSON).
 #[allow(clippy::too_many_arguments)]
