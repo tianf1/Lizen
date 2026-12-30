@@ -387,6 +387,33 @@ check_regex(
     "Release workflow never publishes bare DLL artifacts",
     expect=False,
 )
+check_contains(
+    ".github/workflows/release.yml",
+    release,
+    [
+        "required: true",
+        "validate-tag:",
+        "RELEASE_TAG: ${{ inputs.release_tag }}",
+        r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+        'tag_no_v="${RELEASE_TAG#v}"',
+        "ghcr.io/${{ github.repository_owner }}/lizen:${tag_no_v}",
+    ],
+    "Release workflow manual tag validation",
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r"type=semver",
+    "Release workflow docker tags never rely on ref-based type=semver",
+    expect=False,
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r"inputs\.release_tag\s*\|\|\s*github\.ref_name",
+    "Release workflow never falls back to github.ref_name for release tags",
+    expect=False,
+)
 check_regex(
     ".github/workflows/release.yml",
     release,

@@ -1,6 +1,7 @@
 //! Isolated `QuickJS` cloud function execution engine with byte-level memory,
 //! stack, CPU timeout, and bounded worker-pool limits.
 
+mod allocator;
 pub mod config;
 mod engine;
 mod sandbox;

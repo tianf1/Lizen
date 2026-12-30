@@ -8,6 +8,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lizen_domain::{
@@ -17,6 +19,7 @@ use lizen_domain::{
 use rquickjs::function::Rest;
 use rquickjs::{Context, Ctx, Exception, Function, Object, Runtime, Value};
 
+use crate::allocator::TrackingAllocator;
 use crate::config::CloudFnEngineConfig;
 use crate::HostContext;
 
@@ -36,17 +39,33 @@ pub(crate) fn execute_sandbox(
     let timeout_ms = u32::try_from(request.timeout_ms.clamp(10, 2_000)).unwrap_or(100);
     let deadline = started + Duration::from_millis(u64::from(timeout_ms));
 
-    let runtime = Runtime::new().map_err(|error| {
+    let memory_exhausted = Arc::new(AtomicBool::new(false));
+    let runtime = Runtime::new_with_alloc(TrackingAllocator::new(
+        memory_limit_bytes,
+        Arc::clone(&memory_exhausted),
+    ))
+    .map_err(|error| {
         if matches!(error, rquickjs::Error::Allocation) {
             DomainError::CloudFnMemoryLimitExceeded
         } else {
             DomainError::CloudFnRuntimeError(format!("failed to create QuickJS runtime: {error}"))
         }
     })?;
-    runtime.set_memory_limit(memory_limit_bytes);
+    // The byte limit is enforced by `TrackingAllocator` (a custom `QuickJS`
+    // allocator makes the built-in `set_memory_limit` a no-op and lets us
+    // record allocation failures reliably).
     runtime.set_max_stack_size(config.max_stack_bytes);
     let interrupt_deadline = deadline;
-    runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= interrupt_deadline)));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let interrupt_flag = Arc::clone(&interrupted);
+    runtime.set_interrupt_handler(Some(Box::new(move || {
+        if Instant::now() >= interrupt_deadline {
+            interrupt_flag.store(true, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    })));
 
     let context = Context::full(&runtime).map_err(|error| {
         if matches!(error, rquickjs::Error::Allocation) {
@@ -59,6 +78,8 @@ pub(crate) fn execute_sandbox(
     let sandbox_host = HostContext {
         repo: std::sync::Arc::clone(repo),
         runtime: runtime_handle.clone(),
+        interrupted,
+        memory_exhausted,
         workspace_id: request.workspace_id,
         app_id: request.app_id,
         dry_run_kv: request.dry_run_kv,
@@ -146,10 +167,13 @@ fn execute_in_context(
         return Err(async_error());
     }
     if let Some(object) = returned.as_object() {
-        if let Ok(then) = object.get::<_, Value>("then") {
-            if then.is_function() {
-                return Err(async_error());
+        match object.get::<_, Value>("then") {
+            Ok(then) => {
+                if then.is_function() {
+                    return Err(async_error());
+                }
             }
+            Err(error) => return Err(map_rquickjs_error(ctx, &error, host, &state)),
         }
     }
 
@@ -262,8 +286,7 @@ fn inject_host_apis<'js>(
     let log_fn = Function::new(
         ctx.clone(),
         move |ctx: Ctx<'js>, args: Rest<Value<'js>>| -> rquickjs::Result<()> {
-            console_log(&ctx, &args, &log_state, &log_host);
-            Ok(())
+            console_log(&ctx, &args, &log_state, &log_host)
         },
     )?;
     console.set("log", log_fn)?;
@@ -358,7 +381,7 @@ fn kv_get<'js>(
         Ok(Some(entry)) => ctx.json_parse(entry.kv_value_json),
         Ok(None) => Ok(Value::new_null(ctx.clone())),
         Err(error) => {
-            state.borrow_mut().fatal = Some(error);
+            state.borrow_mut().fatal.get_or_insert(error);
             Err(Exception::throw_message(ctx, "lizen.kv.get failed"))
         }
     }
@@ -450,7 +473,7 @@ fn kv_set<'js>(
     ) {
         Ok(_) => Ok(Value::new_undefined(ctx.clone())),
         Err(error) => {
-            state.borrow_mut().fatal = Some(error);
+            state.borrow_mut().fatal.get_or_insert(error);
             Err(Exception::throw_message(ctx, "lizen.kv.set failed"))
         }
     }
@@ -503,7 +526,7 @@ fn kv_del<'js>(
             }
             Ok(None) => Ok(Value::new_bool(ctx.clone(), false)),
             Err(error) => {
-                state.borrow_mut().fatal = Some(error);
+                state.borrow_mut().fatal.get_or_insert(error);
                 Err(Exception::throw_message(ctx, "lizen.kv.del failed"))
             }
         };
@@ -516,7 +539,7 @@ fn kv_del<'js>(
     ) {
         Ok(deleted) => Ok(Value::new_bool(ctx.clone(), deleted)),
         Err(error) => {
-            state.borrow_mut().fatal = Some(error);
+            state.borrow_mut().fatal.get_or_insert(error);
             Err(Exception::throw_message(ctx, "lizen.kv.del failed"))
         }
     }
@@ -527,45 +550,74 @@ fn console_log<'js>(
     args: &Rest<Value<'js>>,
     state: &Rc<RefCell<HostState>>,
     host: &HostContext,
-) {
+) -> rquickjs::Result<()> {
+    if state.borrow().logs.len() >= host.max_log_lines {
+        return Ok(());
+    }
     let mut line = String::new();
     for (index, value) in args.0.iter().enumerate() {
         if index > 0 {
             line.push(' ');
         }
-        line.push_str(&format_js_value(ctx, value));
+        line.push_str(&format_js_value(ctx, value, host)?);
     }
     let line = truncate_utf8(&line, host.max_log_line_bytes);
     let mut guard = state.borrow_mut();
     if guard.logs.len() < host.max_log_lines {
         guard.logs.push(line);
     }
+    Ok(())
 }
 
-fn format_js_value<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> String {
+fn format_js_value<'js>(
+    ctx: &Ctx<'js>,
+    value: &Value<'js>,
+    host: &HostContext,
+) -> rquickjs::Result<String> {
     if value.is_undefined() {
-        "undefined".to_owned()
+        Ok("undefined".to_owned())
     } else if value.is_null() {
-        "null".to_owned()
+        Ok("null".to_owned())
     } else if value.is_string() {
-        value
+        Ok(value
             .as_string()
             .and_then(|text| text.to_string_lossy().ok())
-            .unwrap_or_else(|| "[string]".to_owned())
+            .unwrap_or_else(|| "[string]".to_owned()))
     } else if value.is_bool() {
-        value
+        Ok(value
             .as_bool()
-            .map_or_else(|| "false".to_owned(), |flag| flag.to_string())
+            .map_or_else(|| "false".to_owned(), |flag| flag.to_string()))
     } else if value.is_number() {
-        value
+        Ok(value
             .as_number()
-            .map_or_else(|| "NaN".to_owned(), format_number)
-    } else if let Ok(Some(serialized)) = ctx.json_stringify(value.clone()) {
-        serialized
-            .to_string()
-            .unwrap_or_else(|_| "[unserializable]".to_owned())
+            .map_or_else(|| "NaN".to_owned(), format_number))
     } else {
-        "[unserializable]".to_owned()
+        match ctx.json_stringify(value.clone()) {
+            Ok(Some(serialized)) => Ok(serialized
+                .to_string()
+                .unwrap_or_else(|_| "[unserializable]".to_owned())),
+            Ok(None) => Ok("[unserializable]".to_owned()),
+            Err(error) => {
+                // Hard interrupts and allocation failures must abort the call
+                // (and leave the pending exception intact for the outer
+                // mapper), never silently fall back to a placeholder.
+                if host.interrupted.load(Ordering::Acquire)
+                    || host.memory_exhausted.load(Ordering::Acquire)
+                    || matches!(error, rquickjs::Error::Allocation)
+                {
+                    return Err(error);
+                }
+                // Ordinary JS exceptions (e.g. circular structures, throwing
+                // getters) are cleared and downgraded to a placeholder — unless
+                // the pending exception is uncatchable (OOM), in which case it
+                // is re-raised as an allocation failure.
+                let pending = ctx.catch();
+                if pending.is_uncatchable_error() {
+                    return Err(rquickjs::Error::Allocation);
+                }
+                Ok("[unserializable]".to_owned())
+            }
+        }
     }
 }
 
@@ -606,28 +658,33 @@ fn map_rquickjs_error(
 ) -> DomainError {
     let caught = ctx.catch();
     let fatal = state.borrow_mut().fatal.take();
-    let message = caught_message(ctx, &caught);
-    let lower = message.to_ascii_lowercase();
-    let timed_out = Instant::now() >= host.deadline
-        || lower.contains("interrupted")
-        || caught.is_uncatchable_error();
-    // QuickJS raises an uncatchable OOM error; under severe memory pressure
-    // constructing the InternalError object itself can fail, leaving the
-    // pending exception as `null`/`undefined` with no message. Treat that
-    // null-exception case as the byte-level memory hard limit.
-    let oom_null_exception = matches!(error, rquickjs::Error::Exception)
-        && (caught.is_null() || caught.is_undefined())
-        && !timed_out;
-    if matches!(error, rquickjs::Error::Allocation)
-        || lower.contains("out of memory")
-        || oom_null_exception
-    {
-        return DomainError::CloudFnMemoryLimitExceeded;
-    }
-    if timed_out {
+    let did_interrupt = host.interrupted.load(Ordering::Acquire);
+    if did_interrupt || matches!(&fatal, Some(DomainError::CloudFnTimeout { .. })) {
         return DomainError::CloudFnTimeout {
             timeout_ms: host.timeout_ms,
         };
+    }
+    let message = caught_message(ctx, &caught);
+    if host.interrupted.load(Ordering::Acquire) {
+        return DomainError::CloudFnTimeout {
+            timeout_ms: host.timeout_ms,
+        };
+    }
+    let lower = message.to_ascii_lowercase();
+    // QuickJS raises an uncatchable OOM error; an uncatchable exception that
+    // did not come from our interrupt handler is therefore OOM. Under severe
+    // memory pressure QuickJS cannot even allocate the InternalError object
+    // and throws the `JS_NULL` sentinel instead. The bounded allocator records
+    // that failure, so OOM detection never relies on a null/undefined
+    // exception value: `throw null;` and `throw undefined;` are ordinary
+    // script errors.
+    let memory_exhausted = host.memory_exhausted.load(Ordering::Acquire);
+    if matches!(error, rquickjs::Error::Allocation)
+        || lower.contains("out of memory")
+        || (caught.is_uncatchable_error() && !did_interrupt)
+        || memory_exhausted
+    {
+        return DomainError::CloudFnMemoryLimitExceeded;
     }
     if let Some(fatal) = fatal {
         return fatal;

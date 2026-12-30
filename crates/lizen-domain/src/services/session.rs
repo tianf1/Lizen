@@ -450,6 +450,18 @@ impl SessionService {
                 requested: 1,
             });
         }
+        // Defense in depth: a session whose device was unbound must never keep
+        // invoking privileged cloud-function APIs, even if state drifted.
+        let active_devices = self
+            .sessions
+            .list_active_devices(workspace_id, app.id, entitlement.id)
+            .await?;
+        if !active_devices
+            .iter()
+            .any(|device| device.id == session.device_id)
+        {
+            return Err(DomainError::SessionRotationConflict);
+        }
         let subject = self
             .licensing
             .get_subject(workspace_id, app.id, entitlement.subject_id)

@@ -193,7 +193,7 @@ impl CloudFunctionDto {
 }
 
 /// Request body for `PUT /api/v1/admin/apps/{app_id}/vars/{var_key}`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct UpsertVarRequest {
     /// Plaintext value.
     pub value: String,
@@ -209,6 +209,18 @@ pub struct UpsertVarRequest {
     /// Optional description.
     #[serde(default)]
     pub description: Option<String>,
+}
+
+impl std::fmt::Debug for UpsertVarRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpsertVarRequest")
+            .field("value", &"[REDACTED]")
+            .field("is_secret", &self.is_secret)
+            .field("require_auth", &self.require_auth)
+            .field("server_only", &self.server_only)
+            .field("description", &self.description)
+            .finish()
+    }
 }
 
 /// Request body for `POST /api/v1/admin/apps/{app_id}/functions`.

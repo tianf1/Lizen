@@ -819,6 +819,156 @@ async fn test_async_main_and_thenable_are_rejected() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_aborted_request_holds_slot_until_worker_finishes() {
+    let repo = FakeRepo::new();
+    let engine = make_engine(
+        &repo,
+        CloudFnEngineConfig {
+            worker_threads: 1,
+            max_in_flight: 1,
+            ..CloudFnEngineConfig::default()
+        },
+    );
+    let workspace_id = Uuid::from_u128(19);
+    let app_id = Uuid::from_u128(29);
+    let first_engine = Arc::clone(&engine);
+    let handle = tokio::spawn(async move {
+        first_engine
+            .execute(request(
+                workspace_id,
+                app_id,
+                "function main() { while (true) {} }",
+                Value::Null,
+                8,
+                300,
+                false,
+            ))
+            .await
+    });
+    // Let the job reach the OS worker thread, then simulate the HTTP client
+    // disconnecting by aborting the Tokio task that owns the oneshot receiver.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    handle.abort();
+    let _ = handle.await;
+
+    // The worker is still burning CPU for roughly another 250 ms; the slot must
+    // stay occupied rather than being released when the caller future dropped.
+    let probe_started = Instant::now();
+    let busy = engine
+        .execute(request(
+            workspace_id,
+            app_id,
+            "function main() { return 1; }",
+            Value::Null,
+            8,
+            300,
+            false,
+        ))
+        .await
+        .expect_err("aborted in-flight job must keep the slot occupied");
+    assert!(
+        matches!(busy, DomainError::CloudFnPoolBusy),
+        "unexpected error: {busy:?}"
+    );
+    assert!(
+        probe_started.elapsed() < Duration::from_millis(100),
+        "backpressure rejection must be immediate, took {:?}",
+        probe_started.elapsed()
+    );
+
+    // Once the worker hits its 300 ms CPU deadline and drops the job, the slot
+    // recovers automatically.
+    let mut recovered = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        match engine
+            .execute(request(
+                workspace_id,
+                app_id,
+                "function main() { return 'recovered'; }",
+                Value::Null,
+                8,
+                300,
+                false,
+            ))
+            .await
+        {
+            Ok(output) => {
+                recovered = Some(output);
+                break;
+            }
+            Err(DomainError::CloudFnPoolBusy) => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(other) => panic!("unexpected recovery error: {other:?}"),
+        }
+    }
+    let output = recovered.expect("slot must recover after the worker exits");
+    assert_eq!(output.result, json!("recovered"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_exception_classification_regressions() {
+    let repo = FakeRepo::new();
+    let engine = make_engine(&repo, CloudFnEngineConfig::default());
+    let workspace_id = Uuid::from_u128(21);
+    let app_id = Uuid::from_u128(31);
+    for (label, code) in [
+        ("throw null", "function main() { throw null; }"),
+        ("throw undefined", "function main() { throw undefined; }"),
+        (
+            "error mentioning interrupted",
+            "function main() { throw new Error(\"connection interrupted\"); }",
+        ),
+    ] {
+        let error = engine
+            .execute(request(
+                workspace_id,
+                app_id,
+                code,
+                Value::Null,
+                8,
+                500,
+                false,
+            ))
+            .await
+            .expect_err("script exception must surface as an error");
+        assert!(
+            matches!(error, DomainError::CloudFnRuntimeError(_)),
+            "{label}: expected CloudFnRuntimeError, got {error:?}"
+        );
+    }
+
+    for (label, code) in [
+        (
+            "then getter loop",
+            "function main() { return { get then() { while (true) {} } }; }",
+        ),
+        (
+            "console.log toJSON loop",
+            "function main() { console.log({ toJSON() { while (true) {} } }); return 1; }",
+        ),
+    ] {
+        let error = engine
+            .execute(request(
+                workspace_id,
+                app_id,
+                code,
+                Value::Null,
+                8,
+                50,
+                false,
+            ))
+            .await
+            .expect_err("host callback interrupt must surface as a timeout");
+        assert!(
+            matches!(error, DomainError::CloudFnTimeout { timeout_ms: 50 }),
+            "{label}: expected CloudFnTimeout(50), got {error:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "performance probe: run explicitly with --ignored --nocapture"]
 async fn perf_probe_quickjs_single_execution_latency() {
     let repo = FakeRepo::new();

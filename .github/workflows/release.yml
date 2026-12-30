@@ -5,7 +5,7 @@ on:
     inputs:
       release_tag:
         description: "Release tag to publish (for example v0.2.0)"
-        required: false
+        required: true
         type: string
 
 permissions:
@@ -24,8 +24,28 @@ env:
   PYTHONIOENCODING: "utf-8"
 
 jobs:
+  validate-tag:
+    name: Validate release tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check release_tag format
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "$RELEASE_TAG" ]; then
+            echo "::error::release_tag is required (for example v0.2.0)"
+            exit 1
+          fi
+          if ! printf '%s' "$RELEASE_TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::release_tag '$RELEASE_TAG' does not match ^v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$"
+            exit 1
+          fi
+          echo "release_tag '$RELEASE_TAG' is valid"
+
   build-release:
     name: Package ${{ matrix.target }}
+    needs: [validate-tag]
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -108,7 +128,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [build-release]
+    needs: [validate-tag, build-release]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -127,7 +147,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          tag_name: ${{ inputs.release_tag }}
           files: |
             artifacts/**/*.tar.gz
             artifacts/**/*.zip
@@ -135,6 +155,7 @@ jobs:
 
   docker:
     name: Publish linux/amd64 image to GHCR
+    needs: [validate-tag]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -149,15 +170,26 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Compute image tags
+        id: image_tags
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag_no_v="${RELEASE_TAG#v}"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${{ github.repository_owner }}/lizen:${tag_no_v}"
+            echo "ghcr.io/${{ github.repository_owner }}/lizen:latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
       - name: Extract image metadata
         id: meta
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/${{ github.repository_owner }}/lizen
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.version=${{ inputs.release_tag }}
       - name: Build and push linux/amd64
         uses: docker/build-push-action@v6
         with:
@@ -165,7 +197,7 @@ jobs:
           file: deploy/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ steps.image_tags.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

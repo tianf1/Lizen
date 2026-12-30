@@ -1,5 +1,6 @@
 //! Bounded dedicated OS-thread worker pool for synchronous `QuickJS` execution.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -9,7 +10,7 @@ use async_trait::async_trait;
 use lizen_domain::{
     CloudFnExecOutput, CloudFnExecRequest, CloudFnPort, CloudFnRepo, DomainError, DomainResult,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 use crate::config::CloudFnEngineConfig;
@@ -20,6 +21,10 @@ use crate::sandbox::execute_sandbox;
 pub(crate) struct HostContext {
     pub(crate) repo: Arc<dyn CloudFnRepo>,
     pub(crate) runtime: tokio::runtime::Handle,
+    /// Set by the `QuickJS` interrupt handler once the CPU deadline has passed.
+    pub(crate) interrupted: Arc<AtomicBool>,
+    /// Set by the bounded allocator when the per-invocation byte limit is hit.
+    pub(crate) memory_exhausted: Arc<AtomicBool>,
     pub(crate) workspace_id: Uuid,
     pub(crate) app_id: Uuid,
     pub(crate) dry_run_kv: bool,
@@ -37,6 +42,10 @@ struct WorkerJob {
     request: CloudFnExecRequest,
     runtime: tokio::runtime::Handle,
     respond_to: tokio::sync::oneshot::Sender<DomainResult<CloudFnExecOutput>>,
+    /// Held until the worker finishes (or skips) this job, so a caller that
+    /// disconnects early can never release the backpressure slot while the job
+    /// is still queued or burning CPU on an OS worker thread.
+    _permit: OwnedSemaphorePermit,
 }
 
 /// Isolated `QuickJS` cloud function execution engine.
@@ -115,6 +124,11 @@ fn worker_loop(
         let Ok(job) = next else {
             break;
         };
+        // Caller already gave up while this job was queued: skip QuickJS
+        // entirely and release the permit by dropping the job.
+        if job.respond_to.is_closed() {
+            continue;
+        }
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             execute_sandbox(&job.request, repo, &job.runtime, config)
         }))
@@ -131,7 +145,7 @@ fn worker_loop(
 impl CloudFnPort for QuickJsCloudFnEngine {
     async fn execute(&self, request: CloudFnExecRequest) -> DomainResult<CloudFnExecOutput> {
         // O(1) backpressure: reject immediately when all slots are occupied.
-        let _permit = self
+        let permit = self
             .slots
             .clone()
             .try_acquire_owned()
@@ -148,6 +162,7 @@ impl CloudFnPort for QuickJsCloudFnEngine {
                 request,
                 runtime,
                 respond_to,
+                _permit: permit,
             })
             .map_err(|_| DomainError::CloudFnPoolBusy)?;
         response.await.map_err(|_| {

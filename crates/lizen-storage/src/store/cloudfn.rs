@@ -124,11 +124,12 @@ impl CloudFnRepo for SeaOrmStore {
         let timestamp = now_ms();
         let workspace_id = input.workspace_id.to_string();
         let app_id = input.app_id.to_string();
+        let txn = self.database().begin().await.map_err(storage_err)?;
         let existing = RemoteVars::find()
             .filter(RemoteVarColumn::WorkspaceId.eq(workspace_id.clone()))
             .filter(RemoteVarColumn::AppId.eq(app_id.clone()))
             .filter(RemoteVarColumn::VarKey.eq(input.var_key.clone()))
-            .one(self.database())
+            .one(&txn)
             .await
             .map_err(storage_err)?;
 
@@ -163,7 +164,7 @@ impl CloudFnRepo for SeaOrmStore {
                 .filter(RemoteVarColumn::Id.eq(id_str.clone()))
                 .filter(RemoteVarColumn::WorkspaceId.eq(workspace_id))
                 .filter(RemoteVarColumn::AppId.eq(app_id))
-                .exec(self.database())
+                .exec(&txn)
                 .await
                 .map_err(storage_err)?;
             if updated.rows_affected == 0 {
@@ -186,10 +187,11 @@ impl CloudFnRepo for SeaOrmStore {
                 updated_at_ms: Set(timestamp),
             };
             RemoteVars::insert(active)
-                .exec(self.database())
+                .exec(&txn)
                 .await
                 .map_err(|error| map_unique_violation(&error, "remote_var", "var_key"))?;
         }
+        txn.commit().await.map_err(storage_err)?;
 
         Ok(RemoteVar {
             id: parse_uuid(&id_str, "remote_vars.id")?,
@@ -431,7 +433,7 @@ impl CloudFnRepo for SeaOrmStore {
         let new_enabled = update.enabled.unwrap_or(existing.enabled);
         let timestamp = now_ms();
 
-        Functions::update_many()
+        let updated = Functions::update_many()
             .col_expr(FunctionColumn::CodeJs, Expr::value(new_code.clone()))
             .col_expr(
                 FunctionColumn::Description,
@@ -445,9 +447,15 @@ impl CloudFnRepo for SeaOrmStore {
             .filter(FunctionColumn::Id.eq(function_id.to_string()))
             .filter(FunctionColumn::WorkspaceId.eq(workspace_id.to_string()))
             .filter(FunctionColumn::AppId.eq(app_id.to_string()))
+            .filter(FunctionColumn::Version.eq(existing.version))
             .exec(&txn)
             .await
             .map_err(storage_err)?;
+        if updated.rows_affected != 1 {
+            return Err(DomainError::ConcurrentModification {
+                entity: "cloud_function",
+            });
+        }
 
         if content_changed {
             let revision = RevisionActive {
@@ -564,7 +572,7 @@ impl CloudFnRepo for SeaOrmStore {
 
         let timestamp = now_ms();
         let new_version = existing.version.saturating_add(1);
-        Functions::update_many()
+        let updated = Functions::update_many()
             .col_expr(FunctionColumn::CodeJs, Expr::value(target.code_js.clone()))
             .col_expr(
                 FunctionColumn::MemoryLimitMb,
@@ -576,9 +584,15 @@ impl CloudFnRepo for SeaOrmStore {
             .filter(FunctionColumn::Id.eq(function_id.to_string()))
             .filter(FunctionColumn::WorkspaceId.eq(workspace_id.to_string()))
             .filter(FunctionColumn::AppId.eq(app_id.to_string()))
+            .filter(FunctionColumn::Version.eq(existing.version))
             .exec(&txn)
             .await
             .map_err(storage_err)?;
+        if updated.rows_affected != 1 {
+            return Err(DomainError::ConcurrentModification {
+                entity: "cloud_function",
+            });
+        }
 
         let revision = RevisionActive {
             id: Set(Uuid::now_v7().to_string()),
