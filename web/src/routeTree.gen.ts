@@ -22,6 +22,7 @@ import { Route as AuthenticatedSettingsRouteRouteImport } from './routes/_authen
 import { Route as AuthenticatedAppsIndexRouteImport } from './routes/_authenticated/apps/index'
 import { Route as AuthenticatedAuditIndexRouteImport } from './routes/_authenticated/audit/index'
 import { Route as AuthenticatedBlacklistIndexRouteImport } from './routes/_authenticated/blacklist/index'
+import { Route as AuthenticatedCloudIndexRouteImport } from './routes/_authenticated/cloud/index'
 import { Route as AuthenticatedKeysIndexRouteImport } from './routes/_authenticated/keys/index'
 import { Route as AuthenticatedSessionsIndexRouteImport } from './routes/_authenticated/sessions/index'
 import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
@@ -94,6 +95,11 @@ const AuthenticatedBlacklistIndexRoute =
     path: '/blacklist/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedCloudIndexRoute = AuthenticatedCloudIndexRouteImport.update({
+  id: '/cloud/',
+  path: '/cloud/',
+  getParentRoute: () => AuthenticatedRouteRoute,
+} as any)
 const AuthenticatedKeysIndexRoute = AuthenticatedKeysIndexRouteImport.update({
   id: '/keys/',
   path: '/keys/',
@@ -137,6 +143,7 @@ export interface FileRoutesByFullPath {
   '/apps/': typeof AuthenticatedAppsIndexRoute
   '/audit/': typeof AuthenticatedAuditIndexRoute
   '/blacklist/': typeof AuthenticatedBlacklistIndexRoute
+  '/cloud/': typeof AuthenticatedCloudIndexRoute
   '/keys/': typeof AuthenticatedKeysIndexRoute
   '/sessions/': typeof AuthenticatedSessionsIndexRoute
   '/settings/': typeof AuthenticatedSettingsIndexRoute
@@ -155,6 +162,7 @@ export interface FileRoutesByTo {
   '/apps': typeof AuthenticatedAppsIndexRoute
   '/audit': typeof AuthenticatedAuditIndexRoute
   '/blacklist': typeof AuthenticatedBlacklistIndexRoute
+  '/cloud': typeof AuthenticatedCloudIndexRoute
   '/keys': typeof AuthenticatedKeysIndexRoute
   '/sessions': typeof AuthenticatedSessionsIndexRoute
   '/settings': typeof AuthenticatedSettingsIndexRoute
@@ -176,6 +184,7 @@ export interface FileRoutesById {
   '/_authenticated/apps/': typeof AuthenticatedAppsIndexRoute
   '/_authenticated/audit/': typeof AuthenticatedAuditIndexRoute
   '/_authenticated/blacklist/': typeof AuthenticatedBlacklistIndexRoute
+  '/_authenticated/cloud/': typeof AuthenticatedCloudIndexRoute
   '/_authenticated/keys/': typeof AuthenticatedKeysIndexRoute
   '/_authenticated/sessions/': typeof AuthenticatedSessionsIndexRoute
   '/_authenticated/settings/': typeof AuthenticatedSettingsIndexRoute
@@ -197,6 +206,7 @@ export interface FileRouteTypes {
     | '/apps/'
     | '/audit/'
     | '/blacklist/'
+    | '/cloud/'
     | '/keys/'
     | '/sessions/'
     | '/settings/'
@@ -215,6 +225,7 @@ export interface FileRouteTypes {
     | '/apps'
     | '/audit'
     | '/blacklist'
+    | '/cloud'
     | '/keys'
     | '/sessions'
     | '/settings'
@@ -235,6 +246,7 @@ export interface FileRouteTypes {
     | '/_authenticated/apps/'
     | '/_authenticated/audit/'
     | '/_authenticated/blacklist/'
+    | '/_authenticated/cloud/'
     | '/_authenticated/keys/'
     | '/_authenticated/sessions/'
     | '/_authenticated/settings/'
@@ -345,6 +357,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedBlacklistIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/cloud/': {
+      id: '/_authenticated/cloud/'
+      path: '/cloud'
+      fullPath: '/cloud/'
+      preLoaderRoute: typeof AuthenticatedCloudIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/keys/': {
       id: '/_authenticated/keys/'
       path: '/keys'
@@ -405,6 +424,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedAppsIndexRoute: typeof AuthenticatedAppsIndexRoute
   AuthenticatedAuditIndexRoute: typeof AuthenticatedAuditIndexRoute
   AuthenticatedBlacklistIndexRoute: typeof AuthenticatedBlacklistIndexRoute
+  AuthenticatedCloudIndexRoute: typeof AuthenticatedCloudIndexRoute
   AuthenticatedKeysIndexRoute: typeof AuthenticatedKeysIndexRoute
   AuthenticatedSessionsIndexRoute: typeof AuthenticatedSessionsIndexRoute
   AuthenticatedUsersIndexRoute: typeof AuthenticatedUsersIndexRoute
@@ -416,6 +436,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedAppsIndexRoute: AuthenticatedAppsIndexRoute,
   AuthenticatedAuditIndexRoute: AuthenticatedAuditIndexRoute,
   AuthenticatedBlacklistIndexRoute: AuthenticatedBlacklistIndexRoute,
+  AuthenticatedCloudIndexRoute: AuthenticatedCloudIndexRoute,
   AuthenticatedKeysIndexRoute: AuthenticatedKeysIndexRoute,
   AuthenticatedSessionsIndexRoute: AuthenticatedSessionsIndexRoute,
   AuthenticatedUsersIndexRoute: AuthenticatedUsersIndexRoute,

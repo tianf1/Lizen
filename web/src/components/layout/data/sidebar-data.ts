@@ -1,5 +1,6 @@
 import {
   Activity,
+  Cloud,
   FileClock,
   KeyRound,
   LayoutDashboard,
@@ -40,6 +41,11 @@ export function getNavGroups(t: (key: MessageKey) => string): NavGroup[] {
           title: t('nav.sessions'),
           url: '/sessions',
           icon: Activity,
+        },
+        {
+          title: t('nav.cloud'),
+          url: '/cloud',
+          icon: Cloud,
         },
       ],
     },

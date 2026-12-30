@@ -314,6 +314,114 @@ export interface BlacklistEntryDto {
   created_at_ms: number
 }
 
+export interface RemoteVarDto {
+  id: string
+  workspace_id: string
+  app_id: string
+  var_key: string
+  is_secret: boolean
+  value: string | null
+  has_value: boolean
+  require_auth: boolean
+  server_only: boolean
+  description: string | null
+  created_at_ms: number
+  updated_at_ms: number
+}
+
+export interface UpsertRemoteVarPayload {
+  value: string
+  is_secret: boolean
+  require_auth: boolean
+  server_only: boolean
+  description: string | null
+}
+
+export interface CloudFunctionSummaryDto {
+  id: string
+  app_id: string
+  name: string
+  description: string | null
+  memory_limit_mb: number
+  timeout_ms: number
+  enabled: boolean
+  version: number
+  updated_at_ms: number
+}
+
+export interface CloudFunctionDto {
+  id: string
+  workspace_id: string
+  app_id: string
+  name: string
+  description: string | null
+  code_js: string
+  memory_limit_mb: number
+  timeout_ms: number
+  enabled: boolean
+  version: number
+  created_at_ms: number
+  updated_at_ms: number
+}
+
+export interface CreateCloudFunctionPayload {
+  name: string
+  description: string | null
+  code_js: string
+  memory_limit_mb: number
+  timeout_ms: number
+  enabled: boolean
+}
+
+export interface UpdateCloudFunctionPayload {
+  code_js?: string
+  description?: string
+  memory_limit_mb?: number
+  timeout_ms?: number
+  enabled?: boolean
+}
+
+export interface CloudFunctionRevisionDto {
+  id: string
+  workspace_id: string
+  app_id: string
+  function_id: string
+  version: number
+  code_js: string
+  memory_limit_mb: number
+  timeout_ms: number
+  created_by_admin_id: string | null
+  created_at_ms: number
+}
+
+export interface TestCloudFunctionPayload {
+  args?: unknown
+  code_override?: string
+  dry_run_kv?: boolean
+}
+
+export interface TestCloudFunctionResult {
+  result: unknown
+  logs: string[]
+  duration_ms: number
+  kv_ops: number
+}
+
+export interface CloudKvEntryDto {
+  workspace_id: string
+  app_id: string
+  kv_key: string
+  kv_value_json: string
+  expires_at_ms: number | null
+  updated_at_ms: number
+}
+
+export interface CloudKvListResponse {
+  entries: CloudKvEntryDto[]
+  count: number
+  max_keys: number
+}
+
 // ---------------------------------------------------------------------------
 // API Methods
 // ---------------------------------------------------------------------------
@@ -548,6 +656,123 @@ export const adminApi = {
       limit: number
       offset: number
     }>('/api/v1/admin/audit-logs', { params })
+    return data
+  },
+  async listRemoteVars(appId: string): Promise<RemoteVarDto[]> {
+    const { data } = await api.get<{ vars: RemoteVarDto[] }>(
+      `/api/v1/admin/apps/${appId}/vars`
+    )
+    return data.vars
+  },
+  async upsertRemoteVar(
+    appId: string,
+    varKey: string,
+    payload: UpsertRemoteVarPayload
+  ): Promise<RemoteVarDto> {
+    const { data } = await api.put<{ var: RemoteVarDto }>(
+      `/api/v1/admin/apps/${appId}/vars/${encodeURIComponent(varKey)}`,
+      payload
+    )
+    return data.var
+  },
+  async deleteRemoteVar(
+    appId: string,
+    varKey: string
+  ): Promise<{ deleted: boolean }> {
+    const { data } = await api.delete<{ deleted: boolean }>(
+      `/api/v1/admin/apps/${appId}/vars/${encodeURIComponent(varKey)}`
+    )
+    return data
+  },
+  async listCloudFunctions(appId: string): Promise<CloudFunctionSummaryDto[]> {
+    const { data } = await api.get<{ functions: CloudFunctionSummaryDto[] }>(
+      `/api/v1/admin/apps/${appId}/functions`
+    )
+    return data.functions
+  },
+  async getCloudFunction(
+    appId: string,
+    functionId: string
+  ): Promise<CloudFunctionDto> {
+    const { data } = await api.get<{ function: CloudFunctionDto }>(
+      `/api/v1/admin/apps/${appId}/functions/${functionId}`
+    )
+    return data.function
+  },
+  async createCloudFunction(
+    appId: string,
+    payload: CreateCloudFunctionPayload
+  ): Promise<CloudFunctionDto> {
+    const { data } = await api.post<{ function: CloudFunctionDto }>(
+      `/api/v1/admin/apps/${appId}/functions`,
+      payload
+    )
+    return data.function
+  },
+  async updateCloudFunction(
+    appId: string,
+    functionId: string,
+    payload: UpdateCloudFunctionPayload
+  ): Promise<CloudFunctionDto> {
+    const { data } = await api.patch<{ function: CloudFunctionDto }>(
+      `/api/v1/admin/apps/${appId}/functions/${functionId}`,
+      payload
+    )
+    return data.function
+  },
+  async deleteCloudFunction(
+    appId: string,
+    functionId: string
+  ): Promise<{ deleted: boolean }> {
+    const { data } = await api.delete<{ deleted: boolean }>(
+      `/api/v1/admin/apps/${appId}/functions/${functionId}`
+    )
+    return data
+  },
+  async listCloudFunctionRevisions(
+    appId: string,
+    functionId: string
+  ): Promise<CloudFunctionRevisionDto[]> {
+    const { data } = await api.get<{ revisions: CloudFunctionRevisionDto[] }>(
+      `/api/v1/admin/apps/${appId}/functions/${functionId}/revisions`
+    )
+    return data.revisions
+  },
+  async rollbackCloudFunction(
+    appId: string,
+    functionId: string,
+    version: number
+  ): Promise<CloudFunctionDto> {
+    const { data } = await api.post<{ function: CloudFunctionDto }>(
+      `/api/v1/admin/apps/${appId}/functions/${functionId}/rollback`,
+      { version }
+    )
+    return data.function
+  },
+  async testCloudFunction(
+    appId: string,
+    functionId: string,
+    payload: TestCloudFunctionPayload
+  ): Promise<TestCloudFunctionResult> {
+    const { data } = await api.post<TestCloudFunctionResult>(
+      `/api/v1/admin/apps/${appId}/functions/${functionId}/test`,
+      payload
+    )
+    return data
+  },
+  async listCloudKv(appId: string): Promise<CloudKvListResponse> {
+    const { data } = await api.get<CloudKvListResponse>(
+      `/api/v1/admin/apps/${appId}/kv`
+    )
+    return data
+  },
+  async deleteCloudKv(
+    appId: string,
+    kvKey: string
+  ): Promise<{ deleted: boolean }> {
+    const { data } = await api.delete<{ deleted: boolean }>(
+      `/api/v1/admin/apps/${appId}/kv/${encodeURIComponent(kvKey)}`
+    )
     return data
   },
 }
