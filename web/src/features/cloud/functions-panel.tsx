@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   History,
@@ -89,10 +89,13 @@ export function FunctionsPanel({
   const toggleMutation = useMutation({
     mutationFn: ({ id, enabled }: { id: string; enabled: boolean }) =>
       adminApi.updateCloudFunction(appId, id, { enabled }),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       toast.success(t('cloud.fn.updated'))
       queryClient.invalidateQueries({
         queryKey: ['admin', 'cloud', 'functions', appId],
+      })
+      queryClient.invalidateQueries({
+        queryKey: ['admin', 'cloud', 'function', appId, variables.id],
       })
     },
   })
@@ -100,11 +103,14 @@ export function FunctionsPanel({
   const deleteMutation = useMutation({
     mutationFn: (functionId: string) =>
       adminApi.deleteCloudFunction(appId, functionId),
-    onSuccess: () => {
+    onSuccess: (_data, functionId) => {
       toast.success(t('cloud.fn.deleted'))
       setDeleteTarget(null)
       queryClient.invalidateQueries({
         queryKey: ['admin', 'cloud', 'functions', appId],
+      })
+      queryClient.removeQueries({
+        queryKey: ['admin', 'cloud', 'function', appId, functionId],
       })
     },
   })
@@ -556,6 +562,38 @@ function TestFunctionDialog({
   fn: CloudFunctionSummaryDto | null
   onOpenChange: (open: boolean) => void
 }) {
+  const { t } = useI18n()
+  return (
+    <Dialog open={Boolean(fn)} onOpenChange={onOpenChange}>
+      <DialogContent className='sm:max-w-xl' aria-describedby={undefined}>
+        <DialogHeader>
+          <DialogTitle>
+            {t('cloud.fn.test')}
+            {fn ? ` · ${fn.name} (v${fn.version})` : ''}
+          </DialogTitle>
+        </DialogHeader>
+        {fn ? (
+          <TestFunctionForm
+            key={fn.id}
+            appId={appId}
+            fn={fn}
+            onClose={() => onOpenChange(false)}
+          />
+        ) : null}
+      </DialogContent>
+    </Dialog>
+  )
+}
+
+function TestFunctionForm({
+  appId,
+  fn,
+  onClose,
+}: {
+  appId: string
+  fn: CloudFunctionSummaryDto
+  onClose: () => void
+}) {
   const { t, locale } = useI18n()
   const queryClient = useQueryClient()
   const [argsText, setArgsText] = useState('{}')
@@ -563,38 +601,50 @@ function TestFunctionDialog({
   const [jsonError, setJsonError] = useState<string | null>(null)
   const [runError, setRunError] = useState<string | null>(null)
   const [output, setOutput] = useState<TestCloudFunctionResult | null>(null)
+  const runIdRef = useRef(0)
+  const mountedRef = useRef(true)
 
-  const handleClose = (open: boolean) => {
-    if (!open) {
-      setJsonError(null)
-      setRunError(null)
-      setOutput(null)
+  useEffect(() => {
+    mountedRef.current = true
+    const currentRunRef = runIdRef
+    return () => {
+      mountedRef.current = false
+      currentRunRef.current += 1
     }
-    onOpenChange(open)
-  }
+  }, [])
 
   const mutation = useMutation({
-    mutationFn: async () => {
-      let parsedArgs: unknown = null
-      const trimmed = argsText.trim()
-      if (trimmed.length > 0) {
-        parsedArgs = JSON.parse(trimmed)
-      }
-      return adminApi.testCloudFunction(appId, fn!.id, {
+    mutationFn: async ({
+      runId,
+      parsedArgs,
+      dryRun,
+    }: {
+      runId: number
+      parsedArgs: unknown
+      dryRun: boolean
+    }) => {
+      const data = await adminApi.testCloudFunction(appId, fn.id, {
         args: parsedArgs,
-        dry_run_kv: dryRunKv,
+        dry_run_kv: dryRun,
       })
+      return { runId, dryRun, data }
     },
-    onSuccess: (data) => {
-      setRunError(null)
-      setOutput(data)
-      if (!dryRunKv) {
+    onSuccess: ({ runId, dryRun, data }) => {
+      if (!dryRun) {
         queryClient.invalidateQueries({
           queryKey: ['admin', 'cloud', 'kv', appId],
         })
       }
+      if (!mountedRef.current || runIdRef.current !== runId) {
+        return
+      }
+      setRunError(null)
+      setOutput(data)
     },
-    onError: (error) => {
+    onError: (error, variables) => {
+      if (!mountedRef.current || runIdRef.current !== variables.runId) {
+        return
+      }
       const { code, message } = extractApiError(error)
       setOutput(null)
       setRunError(translateErrorCode(code, message, locale))
@@ -603,10 +653,11 @@ function TestFunctionDialog({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
+    let parsedArgs: unknown = null
     const trimmed = argsText.trim()
     if (trimmed.length > 0) {
       try {
-        JSON.parse(trimmed)
+        parsedArgs = JSON.parse(trimmed)
       } catch {
         setJsonError(t('cloud.fn.invalidJson'))
         return
@@ -614,116 +665,107 @@ function TestFunctionDialog({
     }
     setJsonError(null)
     setRunError(null)
-    mutation.mutate()
+    runIdRef.current += 1
+    mutation.mutate({
+      runId: runIdRef.current,
+      parsedArgs,
+      dryRun: dryRunKv,
+    })
   }
 
   return (
-    <Dialog open={Boolean(fn)} onOpenChange={handleClose}>
-      <DialogContent className='sm:max-w-xl' aria-describedby={undefined}>
-        <DialogHeader>
-          <DialogTitle>
-            {t('cloud.fn.test')}
-            {fn ? ` · ${fn.name} (v${fn.version})` : ''}
-          </DialogTitle>
-        </DialogHeader>
-        <form className='grid gap-4' onSubmit={handleSubmit}>
-          <div className='grid gap-1.5'>
-            <Label htmlFor='test-fn-args'>{t('cloud.fn.args')}</Label>
-            <Textarea
-              id='test-fn-args'
-              rows={4}
-              spellCheck={false}
-              className='font-mono text-xs'
-              aria-invalid={Boolean(jsonError)}
-              aria-describedby={jsonError ? 'test-fn-args-err' : undefined}
-              value={argsText}
-              onChange={(e) => {
-                setArgsText(e.target.value)
-                if (jsonError) setJsonError(null)
-              }}
-            />
-            {jsonError ? (
-              <p
-                id='test-fn-args-err'
-                role='alert'
-                className='text-xs text-destructive'
-              >
-                {jsonError}
-              </p>
-            ) : null}
+    <form className='grid gap-4' onSubmit={handleSubmit}>
+      <div className='grid gap-1.5'>
+        <Label htmlFor='test-fn-args'>{t('cloud.fn.args')}</Label>
+        <Textarea
+          id='test-fn-args'
+          rows={4}
+          spellCheck={false}
+          className='font-mono text-xs'
+          aria-invalid={Boolean(jsonError)}
+          aria-describedby={jsonError ? 'test-fn-args-err' : undefined}
+          value={argsText}
+          onChange={(e) => {
+            setArgsText(e.target.value)
+            if (jsonError) setJsonError(null)
+          }}
+        />
+        {jsonError ? (
+          <p
+            id='test-fn-args-err'
+            role='alert'
+            className='text-xs text-destructive'
+          >
+            {jsonError}
+          </p>
+        ) : null}
+      </div>
+
+      <div className='flex items-center justify-between rounded-md border px-3 py-2'>
+        <Label htmlFor='test-fn-dry-run' className='cursor-pointer'>
+          {t('cloud.fn.dryRunKv')}
+        </Label>
+        <Switch
+          id='test-fn-dry-run'
+          checked={dryRunKv}
+          onCheckedChange={setDryRunKv}
+        />
+      </div>
+
+      <div aria-live='polite' className='grid gap-3'>
+        {runError ? (
+          <div
+            role='alert'
+            className='rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 font-mono text-xs text-destructive'
+          >
+            {runError}
           </div>
+        ) : null}
 
-          <div className='flex items-center justify-between rounded-md border px-3 py-2'>
-            <Label htmlFor='test-fn-dry-run' className='cursor-pointer'>
-              {t('cloud.fn.dryRunKv')}
-            </Label>
-            <Switch
-              id='test-fn-dry-run'
-              checked={dryRunKv}
-              onCheckedChange={setDryRunKv}
-            />
-          </div>
+        {output ? (
+          <>
+            <div className='flex flex-wrap items-center gap-2'>
+              <Badge variant='outline' className='font-mono'>
+                {t('cloud.fn.duration')}: {output.duration_ms} ms
+              </Badge>
+              <Badge variant='outline' className='font-mono'>
+                {t('cloud.fn.kvOps')}: {output.kv_ops}
+              </Badge>
+            </div>
 
-          <div aria-live='polite' className='grid gap-3'>
-            {runError ? (
-              <div
-                role='alert'
-                className='rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 font-mono text-xs text-destructive'
-              >
-                {runError}
-              </div>
-            ) : null}
+            <div className='grid gap-1.5'>
+              <span className='text-xs font-medium text-muted-foreground'>
+                {t('cloud.fn.result')}
+              </span>
+              <pre className='max-h-48 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs'>
+                {JSON.stringify(output.result, null, 2)}
+              </pre>
+            </div>
 
-            {output ? (
-              <>
-                <div className='flex flex-wrap items-center gap-2'>
-                  <Badge variant='outline' className='font-mono'>
-                    {t('cloud.fn.duration')}: {output.duration_ms} ms
-                  </Badge>
-                  <Badge variant='outline' className='font-mono'>
-                    {t('cloud.fn.kvOps')}: {output.kv_ops}
-                  </Badge>
-                </div>
+            <div className='grid gap-1.5'>
+              <span className='text-xs font-medium text-muted-foreground'>
+                {t('cloud.fn.logs')} ({output.logs.length})
+              </span>
+              <pre className='max-h-36 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs text-muted-foreground'>
+                {output.logs.length > 0
+                  ? output.logs.join('\n')
+                  : t('cloud.fn.noLogs')}
+              </pre>
+            </div>
+          </>
+        ) : null}
+      </div>
 
-                <div className='grid gap-1.5'>
-                  <span className='text-xs font-medium text-muted-foreground'>
-                    {t('cloud.fn.result')}
-                  </span>
-                  <pre className='max-h-48 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs'>
-                    {JSON.stringify(output.result, null, 2)}
-                  </pre>
-                </div>
-
-                <div className='grid gap-1.5'>
-                  <span className='text-xs font-medium text-muted-foreground'>
-                    {t('cloud.fn.logs')} ({output.logs.length})
-                  </span>
-                  <pre className='max-h-36 overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs text-muted-foreground'>
-                    {output.logs.length > 0
-                      ? output.logs.join('\n')
-                      : t('cloud.fn.noLogs')}
-                  </pre>
-                </div>
-              </>
-            ) : null}
-          </div>
-
-          <DialogFooter>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => handleClose(false)}
-            >
-              {t('action.close')}
-            </Button>
-            <Button type='submit' disabled={mutation.isPending}>
-              <Play aria-hidden='true' />
-              {mutation.isPending ? t('cloud.fn.running') : t('cloud.fn.run')}
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+      <DialogFooter>
+        <Button type='button' variant='outline' onClick={onClose}>
+          {t('action.close')}
+        </Button>
+        <Button type='submit' disabled={mutation.isPending}>
+          <Play aria-hidden='true' />
+          {mutation.isPending ? t('cloud.fn.running') : t('cloud.fn.run')}
+        </Button>
+      </DialogFooter>
+    </form>
   )
 }
 
