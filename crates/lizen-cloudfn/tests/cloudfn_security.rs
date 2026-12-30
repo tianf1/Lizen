@@ -442,6 +442,48 @@ async fn test_cpu_infinite_loop_is_killed_before_300ms() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_console_log_shared_large_string_args_are_bounded() {
+    let repo = FakeRepo::new();
+    let engine = make_engine(
+        &repo,
+        CloudFnEngineConfig {
+            max_log_line_bytes: 512,
+            ..CloudFnEngineConfig::default()
+        },
+    );
+    let code = r#"
+        function main() {
+            const big = "a".repeat(1024 * 1024);
+            const args = new Array(1000).fill(big);
+            console.log(...args);
+            return "ok";
+        }
+    "#;
+    let started = Instant::now();
+    let output = engine
+        .execute(request(
+            Uuid::from_u128(31),
+            Uuid::from_u128(32),
+            code,
+            Value::Null,
+            8,
+            500,
+            false,
+        ))
+        .await
+        .expect("shared large string log must succeed");
+    let elapsed = started.elapsed();
+    assert_eq!(output.result, json!("ok"));
+    assert_eq!(output.logs.len(), 1);
+    assert_eq!(output.logs[0].len(), 512);
+    assert_eq!(output.logs[0], "a".repeat(512));
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "bounded console.log took {elapsed:?}; shared large strings must not be copied to host heap"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_memory_bomb_is_contained_and_process_survives() {
     let repo = FakeRepo::new();
     let engine = make_engine(&repo, CloudFnEngineConfig::default());

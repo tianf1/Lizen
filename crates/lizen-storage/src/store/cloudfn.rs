@@ -11,11 +11,12 @@ use lizen_domain::{
 use lizen_proto::{vault_open, vault_seal, VaultContext};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
-    ActiveValue::Set, ColumnTrait, Condition, EntityTrait, PaginatorTrait as _, QueryFilter,
-    QueryOrder, QuerySelect, TransactionTrait,
+    ActiveValue::Set, ColumnTrait, Condition, ConnectionTrait, DbBackend, EntityTrait,
+    PaginatorTrait as _, QueryFilter, QueryOrder, QuerySelect, TransactionTrait,
 };
 use uuid::Uuid;
 
+use crate::entities::applications::{Column as ApplicationColumn, Entity as Applications};
 use crate::entities::cloud_function_revisions::{
     ActiveModel as RevisionActive, Column as RevisionColumn, Entity as Revisions,
     Model as RevisionModel,
@@ -669,6 +670,22 @@ impl CloudFnRepo for SeaOrmStore {
         let workspace_id = entry.workspace_id.to_string();
         let app_id = entry.app_id.to_string();
         let txn = self.database().begin().await.map_err(storage_err)?;
+
+        // Lock the parent application row on PostgreSQL/MySQL so concurrent
+        // KV quota checks for the same app serialize instead of both reading a
+        // stale count under READ COMMITTED. SQLite ignores FOR UPDATE; its
+        // single-writer transaction provides the equivalent serialization.
+        let mut select = Applications::find_by_id(app_id.clone())
+            .filter(ApplicationColumn::WorkspaceId.eq(workspace_id.clone()));
+        if txn.get_database_backend() != DbBackend::Sqlite {
+            select = select.lock_exclusive();
+        }
+        let application = select.one(&txn).await.map_err(storage_err)?;
+        if application.is_none() {
+            return Err(DomainError::NotFound {
+                entity: "application",
+            });
+        }
 
         // Purge expired entries of this application first so they never count
         // toward the quota.

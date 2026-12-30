@@ -2593,6 +2593,68 @@ async fn run_external_backend_contract(label: &str, url: &str) {
         2
     );
 
+    // Concurrent KV quota stress: with max_keys = 2 and one existing key, six
+    // contenders writing distinct new keys must serialize on the locked parent
+    // application row so exactly one insert wins and the quota is never
+    // oversold on PostgreSQL/MySQL READ COMMITTED.
+    let quota_app = seed_app(&store, &workspace, &format!("ext-kv-quota-{suffix}")).await;
+    let quota_now = lizen_domain::now_ms();
+    let quota_entry = |key: &str| CloudKvEntry {
+        workspace_id: workspace.id,
+        app_id: quota_app.id,
+        kv_key: key.to_owned(),
+        kv_value_json: "\"seed\"".to_owned(),
+        expires_at_ms: None,
+        updated_at_ms: quota_now,
+    };
+    store
+        .set_cloud_kv(&quota_entry("seed"), 2, quota_now)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: seed kv quota key failed: {error}"));
+    let kv_contenders = 6_usize;
+    let kv_barrier = Arc::new(Barrier::new(kv_contenders));
+    let mut kv_handles = Vec::with_capacity(kv_contenders);
+    for index in 0..kv_contenders {
+        let store = Arc::clone(&store);
+        let kv_barrier = Arc::clone(&kv_barrier);
+        let entry = quota_entry(&format!("race-{index}"));
+        kv_handles.push(tokio::spawn(async move {
+            kv_barrier.wait().await;
+            store.set_cloud_kv(&entry, 2, quota_now).await
+        }));
+    }
+    let mut kv_successes = 0_usize;
+    let mut kv_failures = Vec::new();
+    for handle in kv_handles {
+        match handle.await.expect("join kv contender") {
+            Ok(_) => kv_successes += 1,
+            Err(error) => kv_failures.push(error),
+        }
+    }
+    assert_eq!(
+        kv_successes, 1,
+        "{label}: exactly one concurrent KV write may succeed, failures: {kv_failures:?}"
+    );
+    assert_eq!(
+        kv_failures.len(),
+        kv_contenders - 1,
+        "{label}: all losing contenders must report quota errors"
+    );
+    for error in &kv_failures {
+        assert!(
+            matches!(error, DomainError::CloudKvQuotaExceeded { max_keys: 2 }),
+            "{label}: expected CloudKvQuotaExceeded {{ max_keys: 2 }}, got {error:?}"
+        );
+    }
+    assert_eq!(
+        store
+            .count_active_cloud_kv(workspace.id, quota_app.id, quota_now)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: count raced kv failed: {error}")),
+        2,
+        "{label}: final active KV count must respect max_keys = 2"
+    );
+
     store
         .close()
         .await

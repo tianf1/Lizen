@@ -177,35 +177,7 @@ fn execute_in_context(
         }
     }
 
-    let result = if returned.is_undefined() {
-        serde_json::Value::Null
-    } else {
-        let stringified = match ctx.json_stringify(returned.clone()) {
-            Ok(Some(text)) => match text.to_string() {
-                Ok(text) => text,
-                Err(error) => {
-                    return Err(DomainError::CloudFnRuntimeError(format!(
-                        "failed to encode result: {error}"
-                    )));
-                }
-            },
-            Ok(None) => {
-                return Err(DomainError::CloudFnRuntimeError(
-                    "cloud function result is not JSON-serializable".to_owned(),
-                ));
-            }
-            Err(error) => return Err(map_rquickjs_error(ctx, &error, host, &state)),
-        };
-        if stringified.len() > host.max_result_bytes {
-            return Err(DomainError::CloudFnRuntimeError(format!(
-                "cloud function result exceeds {} bytes",
-                host.max_result_bytes
-            )));
-        }
-        serde_json::from_str::<serde_json::Value>(&stringified).map_err(|error| {
-            DomainError::CloudFnRuntimeError(format!("invalid JSON result: {error}"))
-        })?
-    };
+    let result = serialize_result(ctx, &returned, host, &state)?;
 
     let (logs, kv_ops, fatal) = {
         let mut guard = state.borrow_mut();
@@ -220,6 +192,52 @@ fn execute_in_context(
         duration_ms: 0,
         kv_ops,
     })
+}
+
+fn serialize_result<'js>(
+    ctx: &Ctx<'js>,
+    returned: &Value<'js>,
+    host: &HostContext,
+    state: &Rc<RefCell<HostState>>,
+) -> DomainResult<serde_json::Value> {
+    if returned.is_undefined() {
+        return Ok(serde_json::Value::Null);
+    }
+    let stringified = match ctx.json_stringify(returned.clone()) {
+        Ok(Some(text)) => {
+            // Measure the serialized result in the QuickJS heap before any
+            // host allocation: `to_string()` would copy the full string to the
+            // Rust heap, so an oversize result is rejected with zero host
+            // `String` allocation.
+            let cstr = match text.clone().to_cstring() {
+                Ok(cstr) => cstr,
+                Err(error) => return Err(map_rquickjs_error(ctx, &error, host, state)),
+            };
+            if cstr.len() > host.max_result_bytes {
+                return Err(DomainError::CloudFnRuntimeError(format!(
+                    "cloud function result exceeds {} bytes",
+                    host.max_result_bytes
+                )));
+            }
+            drop(cstr);
+            match text.to_string() {
+                Ok(text) => text,
+                Err(error) => {
+                    return Err(DomainError::CloudFnRuntimeError(format!(
+                        "failed to encode result: {error}"
+                    )));
+                }
+            }
+        }
+        Ok(None) => {
+            return Err(DomainError::CloudFnRuntimeError(
+                "cloud function result is not JSON-serializable".to_owned(),
+            ));
+        }
+        Err(error) => return Err(map_rquickjs_error(ctx, &error, host, state)),
+    };
+    serde_json::from_str::<serde_json::Value>(&stringified)
+        .map_err(|error| DomainError::CloudFnRuntimeError(format!("invalid JSON result: {error}")))
 }
 
 fn inject_host_apis<'js>(
@@ -412,13 +430,17 @@ fn kv_set<'js>(
             "kv value is not JSON-serializable",
         ));
     };
-    let value_json = serialized.to_string()?;
-    if value_json.len() > host.max_kv_value_bytes {
+    // Check the byte length in the QuickJS heap first so oversize values are
+    // rejected without copying them onto the Rust heap.
+    let cstr = serialized.clone().to_cstring()?;
+    if cstr.len() > host.max_kv_value_bytes {
         return Err(Exception::throw_range(
             ctx,
             &format!("kv value exceeds {} bytes", host.max_kv_value_bytes),
         ));
     }
+    drop(cstr);
+    let value_json = serialized.to_string()?;
 
     let ttl_secs = match args.0.get(2) {
         None => None,
@@ -556,15 +578,30 @@ fn console_log<'js>(
     }
     let mut line = String::new();
     for (index, value) in args.0.iter().enumerate() {
-        if index > 0 {
+        // Bound both wall-clock time and host heap growth on every iteration:
+        // a huge argument list of shared JS strings must neither bypass the
+        // deadline nor force gigabytes of Rust-side copies.
+        if Instant::now() >= host.deadline {
+            host.interrupted.store(true, Ordering::Release);
+            return Err(rquickjs::Error::Exception);
+        }
+        if line.len() >= host.max_log_line_bytes {
+            break;
+        }
+        if index > 0 && line.len() < host.max_log_line_bytes {
             line.push(' ');
         }
-        line.push_str(&format_js_value(ctx, value, host)?);
+        let remaining = host.max_log_line_bytes.saturating_sub(line.len());
+        if remaining == 0 {
+            break;
+        }
+        line.push_str(&format_js_value(ctx, value, host, remaining)?);
     }
-    let line = truncate_utf8(&line, host.max_log_line_bytes);
     let mut guard = state.borrow_mut();
     if guard.logs.len() < host.max_log_lines {
-        guard.logs.push(line);
+        guard
+            .logs
+            .push(truncate_utf8(&line, host.max_log_line_bytes));
     }
     Ok(())
 }
@@ -573,16 +610,20 @@ fn format_js_value<'js>(
     ctx: &Ctx<'js>,
     value: &Value<'js>,
     host: &HostContext,
+    remaining: usize,
 ) -> rquickjs::Result<String> {
     if value.is_undefined() {
         Ok("undefined".to_owned())
     } else if value.is_null() {
         Ok("null".to_owned())
     } else if value.is_string() {
-        Ok(value
-            .as_string()
-            .and_then(|text| text.to_string_lossy().ok())
-            .unwrap_or_else(|| "[string]".to_owned()))
+        let Some(text) = value.as_string() else {
+            return Ok("[string]".to_owned());
+        };
+        // `to_cstring()` keeps the buffer inside the QuickJS allocator quota;
+        // only a bounded prefix is ever copied onto the Rust heap.
+        let cstr = text.clone().to_cstring()?;
+        Ok(bounded_string_prefix(cstr.as_bytes(), remaining))
     } else if value.is_bool() {
         Ok(value
             .as_bool()
@@ -593,9 +634,10 @@ fn format_js_value<'js>(
             .map_or_else(|| "NaN".to_owned(), format_number))
     } else {
         match ctx.json_stringify(value.clone()) {
-            Ok(Some(serialized)) => Ok(serialized
-                .to_string()
-                .unwrap_or_else(|_| "[unserializable]".to_owned())),
+            Ok(Some(serialized)) => {
+                let cstr = serialized.to_cstring()?;
+                Ok(bounded_string_prefix(cstr.as_bytes(), remaining))
+            }
             Ok(None) => Ok("[unserializable]".to_owned()),
             Err(error) => {
                 // Hard interrupts and allocation failures must abort the call
@@ -619,6 +661,15 @@ fn format_js_value<'js>(
             }
         }
     }
+}
+
+fn bounded_string_prefix(bytes: &[u8], remaining: usize) -> String {
+    // Include up to 3 extra bytes so a multi-byte UTF-8 scalar cut at the
+    // boundary becomes a replacement character instead of losing the prefix,
+    // then enforce the exact byte budget.
+    let limit = remaining.saturating_add(3).min(bytes.len());
+    let lossy = String::from_utf8_lossy(&bytes[..limit]);
+    truncate_utf8(&lossy, remaining)
 }
 
 fn format_number(number: f64) -> String {
