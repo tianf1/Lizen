@@ -31,11 +31,11 @@
 ## 给 DeepSeek Harness 的标准派发口令模板
 
 ```text
-请严格阅读并遵守 `AGENTS.md` 与 `docs/tasks/T11-lizen-cloudfn.md` 的全部要求：
-1. 从 `main` 切出新分支 `feat/t11-cloudfn`（不要在 `main` 直接修改）。
-2. 只允许修改任务书 `Allowed Paths` 列出的路径（`Cargo.toml` 仅允许新增 `rquickjs = "0.15.0"` 且严禁开启 `rust-alloc` 或 `bindgen`），严禁修改 `web/**`、`crates/lizen-proto/**`、`crates/lizen-sdk-core/**`、`sdks/**` 及任何未授权文件。
-3. 完成 QuickJS 沙箱引擎、v0.2 三库迁移、Wire v1 `get_vars`/`eval_fn`、Admin REST API、密钥轮换联动、CI/Release 降风控以及全部安全/并发回归测试后，运行任务书中列出的每一条验收命令，确认零错误、零警告。
-4. 将改动清单、沙箱安全边界说明与完整命令验收输出写入 `docs/tasks/T11-report.md`，提交至分支 `feat/t11-cloudfn` 后汇报完成。
+请严格阅读并遵守 `AGENTS.md` 与 `docs/tasks/T12-risk-engine-geoip.md` 的全部要求：
+1. 从 `main` 切出新分支 `feat/t12-risk-engine`（不要在 `main` 直接修改）。
+2. 只允许修改任务书 `Allowed Paths` 列出的路径（`Cargo.toml` 仅允许新增 `maxminddb = "0.35.0"` 且严禁开启 `mmap` 或 `unsafe-str-decode`；`crates/lizen-sdk-core/tests/t07_sdk_e2e.rs` 仅允许补 `geoip_db: None` 一行），严禁修改 `web/**`、`crates/lizen-proto/**`、`crates/lizen-sdk-core/src/**`、`crates/lizen-cloudfn/**`、`sdks/**` 及任何未授权文件，严禁向仓库提交真实 MaxMind `.mmdb` 二进制文件。
+3. 完成 v0.2 风控三库迁移（`risk_rules` / `risk_events`）、`GeoIpPort` 与 `MmdbGeoIp` 离线解析、4 类风控规则引擎（`rapid_unbind` / `geo_impossible_travel` / `shared_account` / `brute_force`）与安全挂载、`active_sessions.region_code` 与 `audit_logs.region` 自动填充、`lizen doctor` `geoip_db` 诊断、Admin REST API 以及全部单测/三库契约/E2E 回归测试后，运行任务书 §5 列出的每一条验收命令，确认零错误、零警告。
+4. 将改动清单、安全边界与防定向锁死设计摘要、以及 §5 全部命令的完整原始输出写入 `docs/tasks/T12-report.md`，提交至分支 `feat/t12-risk-engine` 后汇报完成。
 ```
 
 ## 任务索引
@@ -59,8 +59,8 @@
 | 任务单 | 模块 | 分支 | 状态 | 后台接入点 |
 |---|---|---|---|---|
 | [T10](./T10-security-hardening-and-ci.md) | 受信代理 CIDR & 从右往左 XFF + 防管理员锁死 DoS + 审计网络取证 + Windows/CI 全绿修复 | `main` (`f3840a7`, PR #1) | ✅ 已验收合并 | 零 UI 变更；PR #1 CI 8/8 全绿 |
-| [T11](./T11-lizen-cloudfn.md) | `lizen-cloudfn` QuickJS 隔离沙箱（`rquickjs 0.15`）+ 加密远程变量 + 应用级 KV + Wire `eval_fn`/`get_vars` + CI/Release 降风控 | `main` (`4c6b412`, PR #2) | ✅ 已验收合并 | PR #2 CI 8/8 全绿；待确认启动 `T11b` 后台 UI 接入 |
-| `T11b` | `web/` 远程变量与云函数管理 / 在线试运行 / 历史回滚 / KV 查看器接入（严格沿用 `satnaing/shadcn-admin`） | `feat/t11b-cloudfn-ui` | ✅ 实机单二进制验收通过，待开 PR 合并 | 单二进制 `embed-ui` 实机浏览器全链路验收通过 |
-| `T12`（规划） | 规则风控引擎（高频换绑 / 异地登录 / 爆破自动处置）+ 离线 IP 地理库 | `feat/t12-risk-engine` | ⏳ 规划中 | 需触发后台风控规则页面接入 |
+| [T11](./T11-lizen-cloudfn.md) | `lizen-cloudfn` QuickJS 隔离沙箱（`rquickjs 0.15`）+ 加密远程变量 + 应用级 KV + Wire `eval_fn`/`get_vars` + CI/Release 降风控 | `main` (`4c6b412`, PR #2) | ✅ 已验收合并 | PR #2 CI 8/8 全绿；已通过 `T11b` 完成后台 UI 接入 |
+| `T11b` | `web/` 远程变量与云函数管理 / 在线试运行 / 历史回滚 / KV 查看器接入（严格沿用 `satnaing/shadcn-admin`） | `main` (`14c37a4`, PR #3) | ✅ 已验收合并 | PR #3 CI 8/8 全绿；单二进制 `embed-ui` 实机浏览器全链路验收通过 |
+| [T12](./T12-risk-engine-geoip.md) | 规则风控引擎（高频换绑 / 异地瞬移 / 共享账号 / 防锁死爆破处置）+ 离线 MaxMind GeoIP（`maxminddb 0.35`） | `feat/t12-risk-engine` | 🚧 已派发待施工 | 验收合并后由架构师安排后台风控 UI 接入 |
 | `T13`（规划） | OpenAPI 3.1 (`utoipa`) + HMAC-SHA256 重试 Webhook 引擎 + Prometheus `/metrics` | `feat/t13-webhooks-openapi` | ⏳ 规划中 | 需触发后台 Webhook 投递日志页面接入 |
 | `T14`（规划） | 作用域化开发者 API Key + 多管理员 RBAC（`owner`/`developer`）+ `web/` v0.2 统一接入 | `feat/t14-rbac-api-keys` | ⏳ 规划中 | 架构师主导 `web/` 统一接入验收 |
