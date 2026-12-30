@@ -4,6 +4,7 @@
 //! the domain value objects, enums, error type, and dyn-safe async port traits
 //! that `lizen-storage` implements.
 
+pub mod cloudfn;
 pub mod codec;
 pub mod enums;
 pub mod error;
@@ -12,6 +13,18 @@ pub mod ports;
 pub mod services;
 pub mod state;
 
+pub use cloudfn::{
+    valid_cloud_function_name, valid_cloud_kv_key, valid_remote_var_key,
+    validate_cloud_function_code, validate_cloud_function_limits, CloudFnAuthContext,
+    CloudFnExecOutput, CloudFnExecRequest, CloudFunction, CloudFunctionRevision, CloudKvEntry,
+    CreateCloudFunction, RemoteVar, UpdateCloudFunction, UpsertRemoteVar, CLOUD_FN_MAX_LOG_LINES,
+    CLOUD_FN_MAX_LOG_LINE_BYTES, CLOUD_FN_MAX_RESULT_BYTES, CLOUD_FUNCTION_CODE_MAX_BYTES,
+    CLOUD_FUNCTION_MEMORY_DEFAULT_MB, CLOUD_FUNCTION_MEMORY_MAX_MB, CLOUD_FUNCTION_MEMORY_MIN_MB,
+    CLOUD_FUNCTION_TIMEOUT_DEFAULT_MS, CLOUD_FUNCTION_TIMEOUT_MAX_MS,
+    CLOUD_FUNCTION_TIMEOUT_MIN_MS, CLOUD_KV_MAX_KEYS, CLOUD_KV_MAX_KEY_CHARS,
+    CLOUD_KV_MAX_OPS_PER_CALL, CLOUD_KV_MAX_TTL_SECS, CLOUD_KV_MAX_VALUE_BYTES,
+    REMOTE_VAR_VALUE_MAX_BYTES,
+};
 pub use codec::{
     auth_mode_from_db, auth_mode_to_db, entitlement_kind_from_db, entitlement_kind_to_db,
     hwid_match_mode_from_db, hwid_match_mode_to_db, transport_mode_from_db, transport_mode_to_db,
@@ -30,14 +43,16 @@ pub use models::{
     RedeemLicenseKeyResult, SessionTokenRotation, Subject, Workspace,
 };
 pub use ports::{
-    AdminRepo, ApplicationRepo, LicensingRepo, SecurityRepo, SessionRepo, StateStore, WorkspaceRepo,
+    AdminRepo, ApplicationRepo, CloudFnPort, CloudFnRepo, LicensingRepo, SecurityRepo, SessionRepo,
+    StateStore, WorkspaceRepo,
 };
 pub use services::{
     compare_semver, error_code, ActivateKeyInput, AdminAuthService, AdminLoginStep,
     BootstrapAdminInput, ClientAuthOutput, ConsumeUsageInput, HeartbeatInput, HeartbeatOutput,
     IssueOfflineLeaseInput, LicensingService, LoginAccountInput, MintKeyBatchInput,
     MintKeyBatchOutput, PasswordHasher, RechargeKeyInput, RegisterAccountInput, SessionService,
-    TotpService, WireGateway, WsTicketOutput, WsTicketPort, WsTicketRequest,
+    TotpService, VerifiedSessionContext, WireGateway, WsTicketOutput, WsTicketPort,
+    WsTicketRequest,
 };
 pub use state::{OnlineSessionSnapshot, RateLimitDecision, SessionPushEvent};
 

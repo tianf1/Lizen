@@ -318,6 +318,20 @@ check_contains(
     ],
     "CI workflow",
 )
+check_contains(
+    ".github/workflows/ci.yml",
+    ci,
+    [
+        "paths-ignore:",
+        '- "docs/**"',
+        '- "**/*.md"',
+    ],
+    "CI workflow docs paths-ignore",
+)
+if ci.count("paths-ignore:") >= 2:
+    ok("CI workflow: paths-ignore present for both push and pull_request")
+else:
+    fail("CI workflow: paths-ignore must be configured for both push and pull_request")
 if re.search(r"^\t", ci, flags=re.MULTILINE):
     fail("ci.yml contains tab characters (invalid YAML indentation)")
 else:
@@ -328,22 +342,22 @@ check_contains(
     ".github/workflows/release.yml",
     release,
     [
-        'tags:',
-        '"v*.*.*"',
+        "workflow_dispatch:",
+        "release_tag:",
         "contents: write",
         "packages: write",
         "x86_64-unknown-linux-gnu",
         "aarch64-apple-darwin",
         "x86_64-pc-windows-msvc",
         "i686-pc-windows-msvc",
-        "lizen_sdk_core.dll",
+        "lizen_sdk_core-i686-pc-windows-msvc.dll",
+        "lizen-sdk-epl-i686-pc-windows-msvc.zip",
         "docker/build-push-action@v6",
-        "platforms: linux/amd64,linux/arm64",
+        "platforms: linux/amd64",
         "ghcr.io",
         "docker/login-action@v3",
         "SHA256SUMS.txt",
         "softprops/action-gh-release@v2",
-        "docker/setup-qemu-action@v3",
         "docker/setup-buildx-action@v3",
         "if (-not (Test-Path $py3))",
         "$py3 = Join-Path $pyDir \"python3.exe\"",
@@ -351,6 +365,68 @@ check_contains(
         'PYTHONIOENCODING: "utf-8"',
     ],
     "Release workflow",
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r"docker/setup-qemu-action",
+    "Release workflow does not use QEMU emulation",
+    expect=False,
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r"platforms:\s*linux/amd64\s*,\s*linux/arm64",
+    "Release workflow docker build is native linux/amd64 only",
+    expect=False,
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r"artifacts/\*\*/\*\.dll",
+    "Release workflow never publishes bare DLL artifacts",
+    expect=False,
+)
+check_contains(
+    ".github/workflows/release.yml",
+    release,
+    [
+        "required: true",
+        "validate-tag:",
+        "RELEASE_TAG: ${{ inputs.release_tag }}",
+        r"^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$",
+        'tag_no_v="${RELEASE_TAG#v}"',
+        "ghcr.io/${{ github.repository_owner }}/lizen:${tag_no_v}",
+    ],
+    "Release workflow manual tag validation",
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r"type=semver",
+    "Release workflow docker tags never rely on ref-based type=semver",
+    expect=False,
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r"inputs\.release_tag\s*\|\|\s*github\.ref_name",
+    "Release workflow never falls back to github.ref_name for release tags",
+    expect=False,
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r"^  push:\s*$",
+    "Release workflow is manual workflow_dispatch only",
+    expect=False,
+)
+check_regex(
+    ".github/workflows/release.yml",
+    release,
+    r'tags:\s*\n\s*-\s*"v\*\.\*\.\*"',
+    "Release workflow does not auto-trigger on version tags",
+    expect=False,
 )
 if re.search(r"^\t", release, flags=re.MULTILINE):
     fail("release.yml contains tab characters (invalid YAML indentation)")

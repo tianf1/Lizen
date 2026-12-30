@@ -3,7 +3,13 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
 
 permissions:
   contents: read
@@ -39,14 +45,14 @@ jobs:
           set -euo pipefail
           # lizen-proto must stay a zero-IO, zero-async cryptographic protocol crate.
           cargo tree -p lizen-proto -e normal --prefix none | sort -u > /tmp/lizen-proto-tree.txt
-          if grep -Eiq '(^|[[:space:]])(tokio|openssl|openssl-sys|sqlx|reqwest|hyper|axum|sea-orm|rustls)([[:space:]]|$)' /tmp/lizen-proto-tree.txt; then
+          if grep -Eiq '(^|[[:space:]])(tokio|openssl|openssl-sys|sqlx|reqwest|hyper|axum|sea-orm|rustls|rquickjs)([[:space:]]|$)' /tmp/lizen-proto-tree.txt; then
             echo "ERROR: lizen-proto gained a forbidden IO/runtime dependency" >&2
             cat /tmp/lizen-proto-tree.txt
             exit 1
           fi
           # lizen-sdk-core must never pull in async runtime or OpenSSL.
           cargo tree -p lizen-sdk-core -e normal --prefix none | sort -u > /tmp/lizen-sdk-core-tree.txt
-          if grep -Eiq '(^|[[:space:]])(tokio|openssl|openssl-sys)([[:space:]]|$)' /tmp/lizen-sdk-core-tree.txt; then
+          if grep -Eiq '(^|[[:space:]])(tokio|openssl|openssl-sys|rquickjs)([[:space:]]|$)' /tmp/lizen-sdk-core-tree.txt; then
             echo "ERROR: lizen-sdk-core gained tokio or openssl" >&2
             cat /tmp/lizen-sdk-core-tree.txt
             exit 1

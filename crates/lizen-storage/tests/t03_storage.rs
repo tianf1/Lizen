@@ -2463,6 +2463,198 @@ async fn run_external_backend_contract(label: &str, url: &str) {
         "{label}: concurrent stacking must not lose any grant"
     );
 
+    // v0.2 cloudfn schema contract: remote_vars, cloud_functions,
+    // cloud_function_revisions, and cloud_kv on the external backend.
+    let secret_value = format!("ext-secret-{suffix}");
+    let secret_var = store
+        .upsert_remote_var(&UpsertRemoteVar {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            var_key: "EXT_SECRET".to_owned(),
+            value: secret_value.clone(),
+            is_secret: true,
+            require_auth: true,
+            server_only: true,
+            description: None,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{label}: upsert remote var failed: {error}"));
+    assert_eq!(secret_var.value, secret_value);
+    assert_eq!(
+        store
+            .get_remote_var(workspace.id, app.id, "EXT_SECRET")
+            .await
+            .unwrap_or_else(|error| panic!("{label}: get remote var failed: {error}"))
+            .expect("remote var exists")
+            .value,
+        secret_value,
+        "{label}: secret remote var must decrypt"
+    );
+
+    let function = store
+        .create_cloud_function(&CreateCloudFunction {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            name: format!("ext_fn_{suffix}"),
+            description: None,
+            code_js: "function main() { return 1; }".to_owned(),
+            memory_limit_mb: 8,
+            timeout_ms: 100,
+            enabled: true,
+            created_by_admin_id: None,
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create cloud function failed: {error}"));
+    assert_eq!(function.version, 1);
+    let updated_function = store
+        .update_cloud_function(
+            workspace.id,
+            app.id,
+            function.id,
+            &UpdateCloudFunction {
+                code_js: Some("function main() { return 2; }".to_owned()),
+                ..UpdateCloudFunction::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: update cloud function failed: {error}"));
+    assert_eq!(updated_function.version, 2);
+    let rolled = store
+        .rollback_cloud_function(workspace.id, app.id, function.id, 1, None)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: rollback cloud function failed: {error}"));
+    assert_eq!(rolled.version, 3);
+    assert_eq!(rolled.code_js, "function main() { return 1; }");
+    let revisions = store
+        .list_cloud_function_revisions(workspace.id, app.id, function.id)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list revisions failed: {error}"));
+    assert_eq!(
+        revisions.iter().map(|rev| rev.version).collect::<Vec<_>>(),
+        vec![3, 2, 1],
+        "{label}: immutable revision history"
+    );
+
+    let kv_now = lizen_domain::now_ms();
+    let kv_entry = |key: &str, value: &str, expires_at_ms: Option<i64>| CloudKvEntry {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        kv_key: key.to_owned(),
+        kv_value_json: value.to_owned(),
+        expires_at_ms,
+        updated_at_ms: kv_now,
+    };
+    store
+        .set_cloud_kv(&kv_entry("k1", "\"one\"", None), 2, kv_now)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: set kv k1 failed: {error}"));
+    store
+        .set_cloud_kv(&kv_entry("k1", "\"two\"", None), 2, kv_now)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: overwrite kv k1 failed: {error}"));
+    store
+        .set_cloud_kv(&kv_entry("k2", "\"three\"", None), 2, kv_now)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: set kv k2 failed: {error}"));
+    let kv_quota = store
+        .set_cloud_kv(&kv_entry("k3", "\"four\"", None), 2, kv_now)
+        .await
+        .expect_err("kv quota must be enforced");
+    assert!(matches!(
+        kv_quota,
+        DomainError::CloudKvQuotaExceeded { max_keys: 2 }
+    ));
+    // Expiring an existing key and writing again must purge it and free a slot.
+    store
+        .set_cloud_kv(&kv_entry("k1", "\"two\"", Some(kv_now - 10)), 2, kv_now)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: expire kv k1 failed: {error}"));
+    store
+        .set_cloud_kv(&kv_entry("k3", "\"four\"", None), 2, kv_now)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: set kv k3 after purge failed: {error}"));
+    let kv_list = store
+        .list_cloud_kv(workspace.id, app.id, kv_now, 10, 0)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list kv failed: {error}"));
+    assert_eq!(
+        kv_list
+            .iter()
+            .map(|entry| entry.kv_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["k2", "k3"],
+        "{label}: active kv ordering"
+    );
+    assert_eq!(
+        store
+            .count_active_cloud_kv(workspace.id, app.id, kv_now)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: count kv failed: {error}")),
+        2
+    );
+
+    // Concurrent KV quota stress: with max_keys = 2 and one existing key, six
+    // contenders writing distinct new keys must serialize on the locked parent
+    // application row so exactly one insert wins and the quota is never
+    // oversold on PostgreSQL/MySQL READ COMMITTED.
+    let quota_app = seed_app(&store, &workspace, &format!("ext-kv-quota-{suffix}")).await;
+    let quota_now = lizen_domain::now_ms();
+    let quota_entry = |key: &str| CloudKvEntry {
+        workspace_id: workspace.id,
+        app_id: quota_app.id,
+        kv_key: key.to_owned(),
+        kv_value_json: "\"seed\"".to_owned(),
+        expires_at_ms: None,
+        updated_at_ms: quota_now,
+    };
+    store
+        .set_cloud_kv(&quota_entry("seed"), 2, quota_now)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: seed kv quota key failed: {error}"));
+    let kv_contenders = 6_usize;
+    let kv_barrier = Arc::new(Barrier::new(kv_contenders));
+    let mut kv_handles = Vec::with_capacity(kv_contenders);
+    for index in 0..kv_contenders {
+        let store = Arc::clone(&store);
+        let kv_barrier = Arc::clone(&kv_barrier);
+        let entry = quota_entry(&format!("race-{index}"));
+        kv_handles.push(tokio::spawn(async move {
+            kv_barrier.wait().await;
+            store.set_cloud_kv(&entry, 2, quota_now).await
+        }));
+    }
+    let mut kv_successes = 0_usize;
+    let mut kv_failures = Vec::new();
+    for handle in kv_handles {
+        match handle.await.expect("join kv contender") {
+            Ok(_) => kv_successes += 1,
+            Err(error) => kv_failures.push(error),
+        }
+    }
+    assert_eq!(
+        kv_successes, 1,
+        "{label}: exactly one concurrent KV write may succeed, failures: {kv_failures:?}"
+    );
+    assert_eq!(
+        kv_failures.len(),
+        kv_contenders - 1,
+        "{label}: all losing contenders must report quota errors"
+    );
+    for error in &kv_failures {
+        assert!(
+            matches!(error, DomainError::CloudKvQuotaExceeded { max_keys: 2 }),
+            "{label}: expected CloudKvQuotaExceeded {{ max_keys: 2 }}, got {error:?}"
+        );
+    }
+    assert_eq!(
+        store
+            .count_active_cloud_kv(workspace.id, quota_app.id, quota_now)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: count raced kv failed: {error}")),
+        2,
+        "{label}: final active KV count must respect max_keys = 2"
+    );
+
     store
         .close()
         .await
@@ -2571,4 +2763,596 @@ async fn test_in_memory_state_store_release_rate_limit() {
         .expect("fresh after expired release");
     assert!(fresh.allowed);
     assert_eq!(fresh.remaining, 0);
+}
+
+// ---------------------------------------------------------------------------
+// T11 v0.2 cloud functions, encrypted remote variables, and application KV
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn test_v02_remote_vars_encryption_isolation_and_secret_auth_invariant() {
+    let (_db, store) = setup("v02-vars").await;
+    let (workspace, app) = seed_workspace_app(&store, "v02-vars-ws", "v02-vars-app").await;
+
+    let secret_input = UpsertRemoteVar {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        var_key: "API_SECRET".to_owned(),
+        value: "plaintext-secret-value".to_owned(),
+        is_secret: true,
+        require_auth: true,
+        server_only: true,
+        description: Some("server secret".to_owned()),
+    };
+    let secret = store
+        .upsert_remote_var(&secret_input)
+        .await
+        .expect("upsert secret var");
+    assert_eq!(secret.value, "plaintext-secret-value");
+    assert!(secret.is_secret);
+
+    let sealed_row = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "SELECT value_plain_or_enc FROM remote_vars WHERE id = '{}'",
+                secret.id
+            ),
+        ))
+        .await
+        .expect("raw select secret")
+        .expect("secret row exists");
+    let sealed_ciphertext: String = sealed_row.try_get_by_index(0).expect("raw value");
+    assert!(
+        sealed_ciphertext.starts_with("v1:k1:"),
+        "secret must be vault sealed: {sealed_ciphertext}"
+    );
+    assert!(!sealed_ciphertext.contains("plaintext-secret-value"));
+
+    let debug = format!("{secret:?}");
+    assert!(debug.contains("[REDACTED]"));
+    assert!(!debug.contains("plaintext-secret-value"));
+
+    let public = store
+        .upsert_remote_var(&UpsertRemoteVar {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            var_key: "PUBLIC_FLAG".to_owned(),
+            value: "public-value".to_owned(),
+            is_secret: false,
+            require_auth: false,
+            server_only: false,
+            description: None,
+        })
+        .await
+        .expect("upsert public var");
+    let public_row = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "SELECT value_plain_or_enc FROM remote_vars WHERE id = '{}'",
+                public.id
+            ),
+        ))
+        .await
+        .expect("raw select public")
+        .expect("public row exists");
+    let plaintext_stored: String = public_row.try_get_by_index(0).expect("public raw");
+    assert_eq!(plaintext_stored, "public-value");
+
+    // Overwriting the same key keeps the row id (and vault AAD binding) stable.
+    let updated = store
+        .upsert_remote_var(&UpsertRemoteVar {
+            value: "rotated-secret-value".to_owned(),
+            ..secret_input.clone()
+        })
+        .await
+        .expect("update secret var");
+    assert_eq!(updated.id, secret.id);
+    assert_eq!(updated.created_at_ms, secret.created_at_ms);
+    assert_eq!(updated.value, "rotated-secret-value");
+    let raw_updated: String = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "SELECT value_plain_or_enc FROM remote_vars WHERE id = '{}'",
+                secret.id
+            ),
+        ))
+        .await
+        .expect("raw select updated")
+        .expect("updated row exists")
+        .try_get_by_index(0)
+        .expect("updated raw");
+    assert!(!raw_updated.contains("rotated-secret-value"));
+
+    let vars = store
+        .list_remote_vars(workspace.id, app.id)
+        .await
+        .expect("list vars");
+    assert_eq!(vars.len(), 2);
+    assert_eq!(vars[0].var_key, "API_SECRET");
+    assert_eq!(vars[0].value, "rotated-secret-value");
+    assert_eq!(vars[1].var_key, "PUBLIC_FLAG");
+    assert_eq!(vars[1].value, "public-value");
+
+    // Secret variables must never be readable without authentication.
+    let invalid = store
+        .upsert_remote_var(&UpsertRemoteVar {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            var_key: "BAD_SECRET".to_owned(),
+            value: "x".to_owned(),
+            is_secret: true,
+            require_auth: false,
+            server_only: false,
+            description: None,
+        })
+        .await
+        .expect_err("secret without auth must be rejected");
+    assert!(matches!(invalid, DomainError::InvalidInput(_)));
+
+    // Cross-tenant isolation.
+    let other_workspace = seed_workspace(&store, "v02-vars-other").await;
+    let other_app = seed_app(&store, &other_workspace, "v02-vars-other-app").await;
+    assert!(store
+        .get_remote_var(other_workspace.id, other_app.id, "API_SECRET")
+        .await
+        .expect("other tenant get")
+        .is_none());
+    assert!(store
+        .list_remote_vars(other_workspace.id, other_app.id)
+        .await
+        .expect("other tenant list")
+        .is_empty());
+    assert!(store
+        .get_remote_var(workspace.id, other_app.id, "API_SECRET")
+        .await
+        .expect("wrong app get")
+        .is_none());
+    assert!(!store
+        .delete_remote_var(workspace.id, other_app.id, "API_SECRET")
+        .await
+        .expect("wrong app delete"));
+
+    assert!(store
+        .delete_remote_var(workspace.id, app.id, "API_SECRET")
+        .await
+        .expect("delete secret"));
+    assert!(store
+        .get_remote_var(workspace.id, app.id, "API_SECRET")
+        .await
+        .expect("get deleted")
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_v02_cloud_functions_revision_history_rollback_and_isolation() {
+    let (_db, store) = setup("v02-functions").await;
+    let (workspace, app) = seed_workspace_app(&store, "v02-fn-ws", "v02-fn-app").await;
+    let admin_one = Uuid::from_u128(101);
+    let admin_two = Uuid::from_u128(102);
+    let admin_three = Uuid::from_u128(103);
+
+    let created = store
+        .create_cloud_function(&CreateCloudFunction {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            name: "calculate".to_owned(),
+            description: Some("v1 description".to_owned()),
+            code_js: "function main(args) { return 1; }".to_owned(),
+            memory_limit_mb: 8,
+            timeout_ms: 100,
+            enabled: true,
+            created_by_admin_id: Some(admin_one),
+        })
+        .await
+        .expect("create cloud function");
+    assert_eq!(created.version, 1);
+    let revisions = store
+        .list_cloud_function_revisions(workspace.id, app.id, created.id)
+        .await
+        .expect("list revisions");
+    assert_eq!(revisions.len(), 1);
+    assert_eq!(revisions[0].version, 1);
+    assert_eq!(revisions[0].created_by_admin_id, Some(admin_one));
+
+    // Duplicate function name in the same app must collide.
+    let duplicate = store
+        .create_cloud_function(&CreateCloudFunction {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            name: "calculate".to_owned(),
+            description: None,
+            code_js: "function main() { return 2; }".to_owned(),
+            memory_limit_mb: 8,
+            timeout_ms: 100,
+            enabled: true,
+            created_by_admin_id: None,
+        })
+        .await
+        .expect_err("duplicate function name");
+    assert!(matches!(duplicate, DomainError::AlreadyExists { .. }));
+
+    // Metadata-only change (enabled) does not bump the version or add a revision.
+    let disabled = store
+        .update_cloud_function(
+            workspace.id,
+            app.id,
+            created.id,
+            &UpdateCloudFunction {
+                enabled: Some(false),
+                updated_by_admin_id: Some(admin_one),
+                ..UpdateCloudFunction::default()
+            },
+        )
+        .await
+        .expect("disable function");
+    assert_eq!(disabled.version, 1);
+    assert!(!disabled.enabled);
+    assert_eq!(
+        store
+            .list_cloud_function_revisions(workspace.id, app.id, created.id)
+            .await
+            .expect("revisions after metadata change")
+            .len(),
+        1
+    );
+
+    // Code and limit changes bump the version and append immutable revisions.
+    let v2 = store
+        .update_cloud_function(
+            workspace.id,
+            app.id,
+            created.id,
+            &UpdateCloudFunction {
+                code_js: Some("function main(args) { return 2; }".to_owned()),
+                memory_limit_mb: Some(16),
+                timeout_ms: Some(200),
+                updated_by_admin_id: Some(admin_two),
+                ..UpdateCloudFunction::default()
+            },
+        )
+        .await
+        .expect("update to v2");
+    assert_eq!(v2.version, 2);
+    assert_eq!(v2.memory_limit_mb, 16);
+    assert_eq!(v2.timeout_ms, 200);
+    let v3 = store
+        .update_cloud_function(
+            workspace.id,
+            app.id,
+            created.id,
+            &UpdateCloudFunction {
+                timeout_ms: Some(250),
+                updated_by_admin_id: Some(admin_two),
+                ..UpdateCloudFunction::default()
+            },
+        )
+        .await
+        .expect("update to v3");
+    assert_eq!(v3.version, 3);
+    let revisions = store
+        .list_cloud_function_revisions(workspace.id, app.id, created.id)
+        .await
+        .expect("revisions newest first");
+    assert_eq!(
+        revisions.iter().map(|rev| rev.version).collect::<Vec<_>>(),
+        vec![3, 2, 1]
+    );
+    assert_eq!(revisions[0].timeout_ms, 250);
+    assert_eq!(revisions[1].memory_limit_mb, 16);
+    assert_eq!(revisions[2].code_js, created.code_js);
+
+    // Rollback restores code/limits as a new monotonically increasing version
+    // while preserving every prior revision.
+    let rolled = store
+        .rollback_cloud_function(workspace.id, app.id, created.id, 1, Some(admin_three))
+        .await
+        .expect("rollback to v1");
+    assert_eq!(rolled.version, 4);
+    assert_eq!(rolled.code_js, created.code_js);
+    assert_eq!(rolled.memory_limit_mb, 8);
+    assert_eq!(rolled.timeout_ms, 100);
+    assert!(!rolled.enabled, "rollback must keep current enable flag");
+    let revisions = store
+        .list_cloud_function_revisions(workspace.id, app.id, created.id)
+        .await
+        .expect("revisions after rollback");
+    assert_eq!(
+        revisions.iter().map(|rev| rev.version).collect::<Vec<_>>(),
+        vec![4, 3, 2, 1]
+    );
+    assert_eq!(revisions[0].code_js, created.code_js);
+    assert_eq!(revisions[0].created_by_admin_id, Some(admin_three));
+
+    let missing = store
+        .rollback_cloud_function(workspace.id, app.id, created.id, 999, None)
+        .await
+        .expect_err("missing revision");
+    assert!(matches!(missing, DomainError::NotFound { .. }));
+
+    // Cross-tenant isolation for every function access path.
+    let other_workspace = seed_workspace(&store, "v02-fn-other").await;
+    let other_app = seed_app(&store, &other_workspace, "v02-fn-other-app").await;
+    assert!(store
+        .get_cloud_function(other_workspace.id, other_app.id, created.id)
+        .await
+        .expect("other tenant get")
+        .is_none());
+    assert!(store
+        .find_cloud_function_by_name(workspace.id, other_app.id, "calculate")
+        .await
+        .expect("wrong app find")
+        .is_none());
+    assert!(store
+        .list_cloud_functions(other_workspace.id, other_app.id)
+        .await
+        .expect("other tenant list")
+        .is_empty());
+    assert!(store
+        .list_cloud_function_revisions(workspace.id, other_app.id, created.id)
+        .await
+        .is_err());
+    assert!(!store
+        .delete_cloud_function(workspace.id, other_app.id, created.id)
+        .await
+        .expect("wrong app delete"));
+
+    assert!(store
+        .delete_cloud_function(workspace.id, app.id, created.id)
+        .await
+        .expect("delete function"));
+    assert!(store
+        .get_cloud_function(workspace.id, app.id, created.id)
+        .await
+        .expect("get deleted function")
+        .is_none());
+    assert!(store
+        .list_cloud_function_revisions(workspace.id, app.id, created.id)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn test_v02_cloud_kv_ttl_quota_overwrite_and_ordering() {
+    let (_db, store) = setup("v02-kv").await;
+    let (workspace, app) = seed_workspace_app(&store, "v02-kv-ws", "v02-kv-app").await;
+    let now = lizen_domain::now_ms();
+
+    let make_entry = |key: &str, value: &str, expires_at_ms: Option<i64>| CloudKvEntry {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        kv_key: key.to_owned(),
+        kv_value_json: value.to_owned(),
+        expires_at_ms,
+        updated_at_ms: now,
+    };
+
+    store
+        .set_cloud_kv(&make_entry("b", "{\"n\":1}", None), 2, now)
+        .await
+        .expect("set b");
+    let fetched = store
+        .get_cloud_kv(workspace.id, app.id, "b", now)
+        .await
+        .expect("get b")
+        .expect("b exists");
+    assert_eq!(fetched.kv_value_json, "{\"n\":1}");
+
+    // Overwriting an existing key does not consume a new quota slot.
+    store
+        .set_cloud_kv(&make_entry("b", "{\"n\":2}", None), 2, now)
+        .await
+        .expect("overwrite b");
+    assert_eq!(
+        store
+            .get_cloud_kv(workspace.id, app.id, "b", now)
+            .await
+            .expect("get overwritten b")
+            .expect("b still exists")
+            .kv_value_json,
+        "{\"n\":2}"
+    );
+    assert_eq!(
+        store
+            .count_active_cloud_kv(workspace.id, app.id, now)
+            .await
+            .expect("count after overwrite"),
+        1
+    );
+    store
+        .set_cloud_kv(&make_entry("a", "{\"n\":3}", None), 2, now)
+        .await
+        .expect("set a");
+    let quota = store
+        .set_cloud_kv(&make_entry("c", "{\"n\":4}", None), 2, now)
+        .await
+        .expect_err("third key exceeds quota");
+    assert!(matches!(
+        quota,
+        DomainError::CloudKvQuotaExceeded { max_keys: 2 }
+    ));
+
+    // Mark `a` as already expired: lazy reads ignore it, listing filters it,
+    // and the next write purges it to free a quota slot.
+    store
+        .set_cloud_kv(&make_entry("a", "{\"n\":3}", Some(now - 10)), 2, now)
+        .await
+        .expect("expire a");
+    assert!(store
+        .get_cloud_kv(workspace.id, app.id, "a", now)
+        .await
+        .expect("get expired a")
+        .is_none());
+    assert_eq!(
+        store
+            .count_active_cloud_kv(workspace.id, app.id, now)
+            .await
+            .expect("count with expired"),
+        1
+    );
+    let listed = store
+        .list_cloud_kv(workspace.id, app.id, now, 10, 0)
+        .await
+        .expect("list active");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].kv_key, "b");
+
+    store
+        .set_cloud_kv(&make_entry("c", "{\"n\":4}", None), 2, now)
+        .await
+        .expect("expired row purged and c inserted");
+    let listed = store
+        .list_cloud_kv(workspace.id, app.id, now, 10, 0)
+        .await
+        .expect("list sorted");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| entry.kv_key.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b", "c"]
+    );
+    let paged = store
+        .list_cloud_kv(workspace.id, app.id, now, 1, 1)
+        .await
+        .expect("paged list");
+    assert_eq!(paged.len(), 1);
+    assert_eq!(paged[0].kv_key, "c");
+    assert_eq!(
+        store
+            .count_active_cloud_kv(workspace.id, app.id, now)
+            .await
+            .expect("count two"),
+        2
+    );
+
+    // Cross-tenant isolation and delete semantics.
+    let other_workspace = seed_workspace(&store, "v02-kv-other").await;
+    let other_app = seed_app(&store, &other_workspace, "v02-kv-other-app").await;
+    assert!(store
+        .get_cloud_kv(other_workspace.id, other_app.id, "b", now)
+        .await
+        .expect("other tenant get")
+        .is_none());
+    assert!(!store
+        .delete_cloud_kv(workspace.id, other_app.id, "b")
+        .await
+        .expect("wrong app delete"));
+    assert!(store
+        .delete_cloud_kv(workspace.id, app.id, "b")
+        .await
+        .expect("delete b"));
+    assert!(!store
+        .delete_cloud_kv(workspace.id, app.id, "b")
+        .await
+        .expect("delete missing b"));
+    assert!(store
+        .get_cloud_kv(workspace.id, app.id, "b", now)
+        .await
+        .expect("get deleted b")
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_reencrypt_all_vault_fields_rotates_secret_remote_vars_idempotently() {
+    let db = TempDb::new("reencrypt-vars");
+    let k1 = MasterKey::generate("k1").expect("k1");
+    let k2 = MasterKey::generate("k2").expect("k2");
+    let store =
+        SeaOrmStore::connect_and_migrate(&db.url(), Arc::new(MasterKeyRing::new(k1.clone())))
+            .await
+            .expect("migrate k1");
+    let workspace = seed_workspace(&store, "reencrypt-ws").await;
+    let app = seed_app(&store, &workspace, "reencrypt-app").await;
+    let secret = store
+        .upsert_remote_var(&UpsertRemoteVar {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            var_key: "ROTATE_ME".to_owned(),
+            value: "must-survive-rotation".to_owned(),
+            is_secret: true,
+            require_auth: true,
+            server_only: true,
+            description: None,
+        })
+        .await
+        .expect("create secret var");
+    store
+        .upsert_remote_var(&UpsertRemoteVar {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            var_key: "PLAIN".to_owned(),
+            value: "plain-value".to_owned(),
+            is_secret: false,
+            require_auth: false,
+            server_only: false,
+            description: None,
+        })
+        .await
+        .expect("create public var");
+    drop(store);
+
+    let mut ring = MasterKeyRing::new(k1);
+    ring.add_key(k2.clone()).expect("add k2");
+    ring.set_active("k2").expect("activate k2");
+    let store = SeaOrmStore::connect(&db.url(), Arc::new(ring))
+        .await
+        .expect("connect rotated ring");
+    let report = store
+        .reencrypt_all_vault_fields()
+        .await
+        .expect("reencrypt k1 -> k2");
+    assert_eq!(report.active_key_id, "k2");
+    assert_eq!(report.remote_vars_scanned, 1);
+    assert_eq!(report.remote_vars_reencrypted, 1);
+
+    let raw: String = store
+        .database()
+        .query_one(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            format!(
+                "SELECT value_plain_or_enc FROM remote_vars WHERE id = '{}'",
+                secret.id
+            ),
+        ))
+        .await
+        .expect("raw select rotated")
+        .expect("rotated row exists")
+        .try_get_by_index(0)
+        .expect("rotated raw");
+    assert!(raw.starts_with("v1:k2:"));
+    assert!(!raw.contains("must-survive-rotation"));
+
+    let second = store
+        .reencrypt_all_vault_fields()
+        .await
+        .expect("second reencrypt");
+    assert_eq!(second.remote_vars_scanned, 1);
+    assert_eq!(second.remote_vars_reencrypted, 0);
+    drop(store);
+
+    // Only k2 remains in the ring: the secret remote var must still open.
+    let store_k2 = SeaOrmStore::connect(&db.url(), Arc::new(MasterKeyRing::new(k2)))
+        .await
+        .expect("connect k2 only");
+    let vars = store_k2
+        .list_remote_vars(workspace.id, app.id)
+        .await
+        .expect("decrypt with k2 only");
+    assert_eq!(vars.len(), 2);
+    let secret = vars
+        .iter()
+        .find(|var| var.var_key == "ROTATE_ME")
+        .expect("secret var present");
+    assert_eq!(secret.value, "must-survive-rotation");
+    let plain = vars
+        .iter()
+        .find(|var| var.var_key == "PLAIN")
+        .expect("plain var present");
+    assert_eq!(plain.value, "plain-value");
 }

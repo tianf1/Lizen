@@ -118,7 +118,14 @@ impl ApiError {
             | DomainError::EntitlementInactive { .. }
             | DomainError::EntitlementExpired
             | DomainError::Blacklisted { .. }
-            | DomainError::OfflineLeaseDisabled => StatusCode::FORBIDDEN,
+            | DomainError::OfflineLeaseDisabled
+            | DomainError::CloudFnDisabled
+            | DomainError::CloudKvQuotaExceeded { .. } => StatusCode::FORBIDDEN,
+            DomainError::CloudFnTimeout { .. } => StatusCode::REQUEST_TIMEOUT,
+            DomainError::CloudFnMemoryLimitExceeded | DomainError::CloudFnRuntimeError(_) => {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            DomainError::CloudFnPoolBusy => StatusCode::SERVICE_UNAVAILABLE,
             DomainError::InvalidCredentials
             | DomainError::TwoFactorRequired
             | DomainError::InvalidTwoFactorCode => StatusCode::UNAUTHORIZED,

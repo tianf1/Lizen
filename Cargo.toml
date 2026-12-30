@@ -65,6 +65,10 @@ futures-util = "0.3"
 tokio-tungstenite = "0.28"
 reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
 
+# T11 isolated cloud function sandbox (default `std` feature only: libc allocator
+# keeps `Runtime::set_memory_limit` effective; never enable `rust-alloc`/`bindgen`)
+rquickjs = "0.15.0"
+
 # T07 synchronous client transport (pure Rust TLS, zero async runtime)
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"
