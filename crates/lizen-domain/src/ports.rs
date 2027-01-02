@@ -28,6 +28,9 @@ use crate::models::{
     NewDeviceBinding, NewEntitlement, NewLicenseKey, NewSubject, RedeemLicenseKeyRequest,
     RedeemLicenseKeyResult, SessionTokenRotation, Subject, Workspace,
 };
+use crate::risk::{
+    CreateRiskRule, NewRiskEvent, RiskEvent, RiskEventQuery, RiskRule, RiskRuleType, UpdateRiskRule,
+};
 use crate::state::{OnlineSessionSnapshot, RateLimitDecision, SessionPushEvent};
 
 /// Ephemeral state port (nonce replay protection, rate limits, online session
@@ -640,6 +643,77 @@ pub trait CloudFnRepo: Send + Sync {
         app_id: Uuid,
         now_ms: i64,
     ) -> DomainResult<u64>;
+}
+
+/// Risk rule and append-only risk event persistence.
+///
+/// Every method is tenant-scoped by `(workspace_id, app_id)`.
+#[async_trait]
+pub trait RiskRepo: Send + Sync {
+    /// Creates a risk rule after atomically enforcing `max_rules` for the
+    /// application. Fails with `NotFound { entity: "application" }` when the
+    /// parent application does not exist in `input.workspace_id`, and with
+    /// `RiskRuleLimitExceeded { max_rules }` when the quota is exhausted.
+    async fn create_risk_rule(
+        &self,
+        input: &CreateRiskRule,
+        max_rules: u64,
+    ) -> DomainResult<RiskRule>;
+
+    /// Looks up one risk rule scoped to `(workspace_id, app_id)`.
+    async fn get_risk_rule(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        rule_id: Uuid,
+    ) -> DomainResult<Option<RiskRule>>;
+
+    /// Lists all risk rules of an application ordered by creation time.
+    async fn list_risk_rules(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+    ) -> DomainResult<Vec<RiskRule>>;
+
+    /// Lists enabled risk rules of one type ordered by creation time.
+    async fn list_enabled_risk_rules_by_type(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        rule_type: RiskRuleType,
+    ) -> DomainResult<Vec<RiskRule>>;
+
+    /// Partially updates a risk rule (`rule_type` is immutable; a threshold
+    /// update is validated against the existing rule type).
+    async fn update_risk_rule(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        rule_id: Uuid,
+        update: &UpdateRiskRule,
+    ) -> DomainResult<RiskRule>;
+
+    /// Deletes a risk rule scoped to `(workspace_id, app_id)`; returns whether
+    /// a row was removed. Existing risk events keep their history with
+    /// `rule_id` set to `NULL`.
+    async fn delete_risk_rule(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        rule_id: Uuid,
+    ) -> DomainResult<bool>;
+
+    /// Appends one risk event (append-only, no update/delete methods).
+    async fn append_risk_event(&self, event: &NewRiskEvent) -> DomainResult<RiskEvent>;
+
+    /// Lists risk events newest-first (`created_at_ms DESC, id DESC`) with
+    /// optional rule type / action / subject filters and pagination.
+    async fn list_risk_events(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        query: &RiskEventQuery,
+    ) -> DomainResult<Vec<RiskEvent>>;
 }
 
 /// Isolated cloud function execution port implemented by `lizen-cloudfn`.

@@ -4,7 +4,8 @@ use lizen_domain::{
     ActiveSession, AdminRole, AdminUser, Application, AuditActorType, AuditLog, BlacklistEntry,
     BlacklistTargetType, ConcurrencyPolicy, DeviceBinding, DeviceStatus, DomainError, DomainResult,
     Entitlement, EntitlementStatus, LicenseKey, LicenseKeyStatus, PlanTier, RecordStatus,
-    SessionState, Subject, SubjectStatus, SubjectType, Workspace,
+    RiskAction, RiskEvent, RiskRule, RiskRuleType, RiskThreshold, SessionState, Subject,
+    SubjectStatus, SubjectType, Workspace,
 };
 use uuid::Uuid;
 
@@ -305,6 +306,66 @@ pub(crate) fn audit_log_from_model(m: entities::audit_logs::Model) -> DomainResu
         ip: m.ip,
         region: m.region,
         detail_json: m.detail_json,
+        created_at_ms: m.created_at_ms,
+    })
+}
+
+pub(crate) fn risk_rule_from_model(m: entities::risk_rules::Model) -> DomainResult<RiskRule> {
+    let rule_type = decode_enum(&m.rule_type, RiskRuleType::from_db, "risk_rules.rule_type")?;
+    let threshold = RiskThreshold::from_json_str_for(rule_type, &m.threshold_json)?;
+    Ok(RiskRule {
+        id: Uuid::parse_str(&m.id)
+            .map_err(|_| DomainError::Storage(format!("invalid risk_rules.id: {}", m.id)))?,
+        workspace_id: Uuid::parse_str(&m.workspace_id)
+            .map_err(|_| DomainError::Storage("invalid risk_rules.workspace_id".to_owned()))?,
+        app_id: Uuid::parse_str(&m.app_id)
+            .map_err(|_| DomainError::Storage("invalid risk_rules.app_id".to_owned()))?,
+        name: m.name,
+        rule_type,
+        threshold,
+        action: decode_enum(&m.action, RiskAction::from_db, "risk_rules.action")?,
+        enabled: m.enabled,
+        created_at_ms: m.created_at_ms,
+        updated_at_ms: m.updated_at_ms,
+    })
+}
+
+pub(crate) fn risk_event_from_model(m: entities::risk_events::Model) -> DomainResult<RiskEvent> {
+    Ok(RiskEvent {
+        id: Uuid::parse_str(&m.id)
+            .map_err(|_| DomainError::Storage(format!("invalid risk_events.id: {}", m.id)))?,
+        workspace_id: Uuid::parse_str(&m.workspace_id)
+            .map_err(|_| DomainError::Storage("invalid risk_events.workspace_id".to_owned()))?,
+        app_id: Uuid::parse_str(&m.app_id)
+            .map_err(|_| DomainError::Storage("invalid risk_events.app_id".to_owned()))?,
+        rule_id: m
+            .rule_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| DomainError::Storage("invalid risk_events.rule_id".to_owned()))?,
+        rule_type: decode_enum(&m.rule_type, RiskRuleType::from_db, "risk_events.rule_type")?,
+        action_taken: decode_enum(
+            &m.action_taken,
+            RiskAction::from_db,
+            "risk_events.action_taken",
+        )?,
+        subject_id: m
+            .subject_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| DomainError::Storage("invalid risk_events.subject_id".to_owned()))?,
+        entitlement_id: m
+            .entitlement_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .map_err(|_| DomainError::Storage("invalid risk_events.entitlement_id".to_owned()))?,
+        client_ip: m.client_ip,
+        region: m.region,
+        summary: m.summary,
+        evidence_json: m.evidence_json,
         created_at_ms: m.created_at_ms,
     })
 }

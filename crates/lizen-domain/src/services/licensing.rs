@@ -18,7 +18,9 @@ use crate::models::{
     RedeemLicenseKeyResult, Subject,
 };
 use crate::ports::{ApplicationRepo, LicensingRepo, SecurityRepo, SessionRepo, StateStore};
+use crate::risk::GeoIpPort;
 use crate::services::auth::PasswordHasher;
+use crate::services::risk::RiskService;
 use crate::services::session::{ClientAuthOutput, SessionIssueParams, SessionService};
 use crate::services::{check_ip_and_hwid_blacklist, record_audit};
 use crate::{AuthMode, HwidFactors};
@@ -354,6 +356,7 @@ pub struct LicensingService {
     security: Arc<dyn SecurityRepo>,
     state: Arc<dyn StateStore>,
     session_service: SessionService,
+    risk: Option<Arc<RiskService>>,
     hasher: PasswordHasher,
 }
 
@@ -407,8 +410,41 @@ impl LicensingService {
             security,
             state,
             session_service,
+            risk: None,
             hasher,
         }
+    }
+
+    /// Injects the offline `GeoIP` resolver (forwarded to the embedded session
+    /// service so issued sessions carry `region_code`).
+    #[must_use]
+    pub fn with_geoip(mut self, geoip: Arc<dyn GeoIpPort>) -> Self {
+        self.session_service = self.session_service.with_geoip(geoip);
+        self
+    }
+
+    /// Injects the shared rule risk engine (forwarded to the embedded session
+    /// service and used for credential-failure brute-force evaluation).
+    #[must_use]
+    pub fn with_risk(mut self, risk: Arc<RiskService>) -> Self {
+        self.session_service = self.session_service.with_risk(Arc::clone(&risk));
+        self.risk = Some(risk);
+        self
+    }
+
+    async fn record_auth_failure(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        client_ip: &str,
+        reason: &str,
+        now_ms: i64,
+    ) -> DomainResult<()> {
+        if let Some(risk) = &self.risk {
+            risk.on_auth_failure(workspace_id, app_id, client_ip, reason, now_ms)
+                .await?;
+        }
+        Ok(())
     }
 
     async fn active_application(
@@ -870,11 +906,21 @@ impl LicensingService {
         .await?;
 
         let key_hash = hash_license_key(app.id, &input.license_key);
-        let key = self
+        let Some(key) = self
             .licensing
             .find_license_key_by_hash(input.workspace_id, app.id, &key_hash)
             .await?
-            .ok_or(DomainError::InvalidCredentials)?;
+        else {
+            self.record_auth_failure(
+                input.workspace_id,
+                app.id,
+                &input.client_ip,
+                "invalid_license_key",
+                input.now_ms,
+            )
+            .await?;
+            return Err(DomainError::InvalidCredentials);
+        };
 
         let (subject, entitlement) = match key.status {
             LicenseKeyStatus::Unused => {
@@ -906,14 +952,32 @@ impl LicensingService {
                 (redeemed.subject, redeemed.entitlement)
             }
             LicenseKeyStatus::Redeemed => {
-                let subject_id = key
-                    .redeemed_by_subject_id
-                    .ok_or(DomainError::InvalidCredentials)?;
-                let subject = self
+                let Some(subject_id) = key.redeemed_by_subject_id else {
+                    self.record_auth_failure(
+                        input.workspace_id,
+                        app.id,
+                        &input.client_ip,
+                        "invalid_license_key_owner",
+                        input.now_ms,
+                    )
+                    .await?;
+                    return Err(DomainError::InvalidCredentials);
+                };
+                let Some(subject) = self
                     .licensing
                     .get_subject(input.workspace_id, app.id, subject_id)
                     .await?
-                    .ok_or(DomainError::InvalidCredentials)?;
+                else {
+                    self.record_auth_failure(
+                        input.workspace_id,
+                        app.id,
+                        &input.client_ip,
+                        "invalid_license_key_owner",
+                        input.now_ms,
+                    )
+                    .await?;
+                    return Err(DomainError::InvalidCredentials);
+                };
                 if subject.subject_type != SubjectType::AnonymousKey {
                     // The key was consumed to recharge a registered account and
                     // cannot be used for direct single-key login.
@@ -1009,10 +1073,26 @@ impl LicensingService {
             .await?
         else {
             let _ = self.hasher.verify_dummy_async(&input.password).await?;
+            self.record_auth_failure(
+                input.workspace_id,
+                app.id,
+                &input.client_ip,
+                "unknown_account",
+                input.now_ms,
+            )
+            .await?;
             return Err(DomainError::InvalidCredentials);
         };
         let Some(password_hash) = subject.password_hash.as_deref() else {
             let _ = self.hasher.verify_dummy_async(&input.password).await?;
+            self.record_auth_failure(
+                input.workspace_id,
+                app.id,
+                &input.client_ip,
+                "missing_password_hash",
+                input.now_ms,
+            )
+            .await?;
             return Err(DomainError::InvalidCredentials);
         };
         if subject.subject_type != SubjectType::RegisteredUser
@@ -1021,6 +1101,14 @@ impl LicensingService {
                 .verify_password_async(&input.password, password_hash)
                 .await?
         {
+            self.record_auth_failure(
+                input.workspace_id,
+                app.id,
+                &input.client_ip,
+                "wrong_password",
+                input.now_ms,
+            )
+            .await?;
             return Err(DomainError::InvalidCredentials);
         }
         if subject.status != SubjectStatus::Active {
@@ -1086,29 +1174,83 @@ impl LicensingService {
         let subject = if let (Some(session_id), Some(session_token)) =
             (input.session_id, input.session_token.as_deref())
         {
-            let session = self
+            let Some(session) = self
                 .sessions
                 .get_active_session(input.workspace_id, app.id, session_id)
                 .await?
-                .ok_or(DomainError::InvalidCredentials)?;
+            else {
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "invalid_session",
+                    input.now_ms,
+                )
+                .await?;
+                return Err(DomainError::InvalidCredentials);
+            };
             if session.state != crate::SessionState::Online || session.expires_at_ms <= input.now_ms
             {
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "invalid_session",
+                    input.now_ms,
+                )
+                .await?;
                 return Err(DomainError::InvalidCredentials);
             }
             if !ct_eq_str(&hash_token(session_token), &session.token_hash) {
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "invalid_session_token",
+                    input.now_ms,
+                )
+                .await?;
                 return Err(DomainError::InvalidCredentials);
             }
-            let session_entitlement = self
+            let Some(session_entitlement) = self
                 .licensing
                 .get_entitlement(input.workspace_id, app.id, session.entitlement_id)
                 .await?
-                .ok_or(DomainError::InvalidCredentials)?;
-            let session_subject = self
+            else {
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "invalid_session",
+                    input.now_ms,
+                )
+                .await?;
+                return Err(DomainError::InvalidCredentials);
+            };
+            let Some(session_subject) = self
                 .licensing
                 .get_subject(input.workspace_id, app.id, session_entitlement.subject_id)
                 .await?
-                .ok_or(DomainError::InvalidCredentials)?;
+            else {
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "invalid_session",
+                    input.now_ms,
+                )
+                .await?;
+                return Err(DomainError::InvalidCredentials);
+            };
             if input.subject_id != Uuid::nil() && input.subject_id != session_subject.id {
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "invalid_session",
+                    input.now_ms,
+                )
+                .await?;
                 return Err(DomainError::InvalidCredentials);
             }
             session_subject
@@ -1148,14 +1290,38 @@ impl LicensingService {
                 .await?
             else {
                 let _ = self.hasher.verify_dummy_async(password).await?;
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "invalid_recharge_subject",
+                    input.now_ms,
+                )
+                .await?;
                 return Err(DomainError::InvalidCredentials);
             };
             if subject.subject_type != SubjectType::RegisteredUser {
                 let _ = self.hasher.verify_dummy_async(password).await?;
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "invalid_recharge_subject",
+                    input.now_ms,
+                )
+                .await?;
                 return Err(DomainError::InvalidCredentials);
             }
             let Some(password_hash) = subject.password_hash.as_deref() else {
                 let _ = self.hasher.verify_dummy_async(password).await?;
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "missing_password_hash",
+                    input.now_ms,
+                )
+                .await?;
                 return Err(DomainError::InvalidCredentials);
             };
             if !self
@@ -1163,13 +1329,37 @@ impl LicensingService {
                 .verify_password_async(password, password_hash)
                 .await?
             {
+                self.record_auth_failure(
+                    input.workspace_id,
+                    app.id,
+                    &input.client_ip,
+                    "wrong_password",
+                    input.now_ms,
+                )
+                .await?;
                 return Err(DomainError::InvalidCredentials);
             }
             subject
         } else {
+            self.record_auth_failure(
+                input.workspace_id,
+                app.id,
+                &input.client_ip,
+                "missing_ownership_proof",
+                input.now_ms,
+            )
+            .await?;
             return Err(DomainError::InvalidCredentials);
         };
         if subject.subject_type != SubjectType::RegisteredUser {
+            self.record_auth_failure(
+                input.workspace_id,
+                app.id,
+                &input.client_ip,
+                "invalid_recharge_subject",
+                input.now_ms,
+            )
+            .await?;
             return Err(DomainError::InvalidCredentials);
         }
         if subject.status != SubjectStatus::Active {
@@ -1179,11 +1369,21 @@ impl LicensingService {
         }
 
         let key_hash = hash_license_key(app.id, &input.license_key);
-        let key = self
+        let Some(key) = self
             .licensing
             .find_license_key_by_hash(input.workspace_id, app.id, &key_hash)
             .await?
-            .ok_or(DomainError::InvalidCredentials)?;
+        else {
+            self.record_auth_failure(
+                input.workspace_id,
+                app.id,
+                &input.client_ip,
+                "invalid_recharge_key",
+                input.now_ms,
+            )
+            .await?;
+            return Err(DomainError::InvalidCredentials);
+        };
         match key.status {
             LicenseKeyStatus::Unused => {}
             LicenseKeyStatus::Redeemed => return Err(DomainError::LicenseKeyAlreadyRedeemed),

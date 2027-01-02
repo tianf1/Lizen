@@ -192,6 +192,8 @@ pub fn error_code(error: &DomainError) -> &'static str {
         DomainError::CloudFnRuntimeError(_) => "CLOUDFN_RUNTIME_ERROR",
         DomainError::CloudFnPoolBusy => "CLOUDFN_POOL_BUSY",
         DomainError::CloudKvQuotaExceeded { .. } => "CLOUD_KV_QUOTA_EXCEEDED",
+        DomainError::RiskBlocked { .. } => "RISK_BLOCKED",
+        DomainError::RiskRuleLimitExceeded { .. } => "RISK_RULE_LIMIT_EXCEEDED",
         DomainError::InvalidInput(_) => "INVALID_INPUT",
         DomainError::WorkspaceIsolationViolation => "FORBIDDEN",
         DomainError::Crypto(_) | DomainError::Storage(_) => "INTERNAL_ERROR",

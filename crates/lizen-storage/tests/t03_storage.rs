@@ -2655,6 +2655,8 @@ async fn run_external_backend_contract(label: &str, url: &str) {
         "{label}: final active KV count must respect max_keys = 2"
     );
 
+    run_risk_repo_contract(&store, &workspace, &app, label, true).await;
+
     store
         .close()
         .await
@@ -3355,4 +3357,713 @@ async fn test_reencrypt_all_vault_fields_rotates_secret_remote_vars_idempotently
         .find(|var| var.var_key == "PLAIN")
         .expect("plain var present");
     assert_eq!(plain.value, "plain-value");
+}
+
+// ---------------------------------------------------------------------------
+// 13. v0.2 risk rules / risk events contract (SQLite + external backends)
+// ---------------------------------------------------------------------------
+
+fn risk_rule_input(
+    workspace_id: Uuid,
+    app_id: Uuid,
+    name: &str,
+    rule_type: RiskRuleType,
+    threshold: RiskThreshold,
+    action: RiskAction,
+    enabled: bool,
+) -> CreateRiskRule {
+    CreateRiskRule {
+        workspace_id,
+        app_id,
+        name: name.to_owned(),
+        rule_type,
+        threshold,
+        action,
+        enabled,
+    }
+}
+
+fn rapid_threshold(max_unbinds: u32) -> RiskThreshold {
+    RiskThreshold::RapidUnbind {
+        window_sec: 300,
+        max_unbinds,
+        ban_ttl_sec: Some(3600),
+    }
+}
+
+async fn run_risk_repo_contract(
+    store: &Arc<SeaOrmStore>,
+    workspace: &Workspace,
+    app: &Application,
+    label: &str,
+    run_concurrency: bool,
+) {
+    let quota_app = seed_app(
+        store,
+        workspace,
+        &format!("ext-risk-quota-{}", Uuid::now_v7()),
+    )
+    .await;
+
+    // Threshold mismatches, invalid ranges, and blank names are rejected.
+    let mismatch = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                app.id,
+                "mismatch",
+                RiskRuleType::BruteForce,
+                rapid_threshold(2),
+                RiskAction::Alert,
+                true,
+            ),
+            64,
+        )
+        .await
+        .expect_err("cross-type threshold must be rejected");
+    assert!(matches!(mismatch, DomainError::InvalidInput(_)));
+    let bad_name = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                app.id,
+                "   ",
+                RiskRuleType::RapidUnbind,
+                rapid_threshold(2),
+                RiskAction::Alert,
+                true,
+            ),
+            64,
+        )
+        .await
+        .expect_err("blank name must be rejected");
+    assert!(matches!(bad_name, DomainError::InvalidInput(_)));
+    let missing_parent = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                Uuid::now_v7(),
+                "orphan",
+                RiskRuleType::RapidUnbind,
+                rapid_threshold(2),
+                RiskAction::Alert,
+                true,
+            ),
+            64,
+        )
+        .await
+        .expect_err("missing application must fail");
+    assert!(matches!(
+        missing_parent,
+        DomainError::NotFound {
+            entity: "application"
+        }
+    ));
+
+    let alert_rule = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                app.id,
+                "  rapid alert  ",
+                RiskRuleType::RapidUnbind,
+                rapid_threshold(2),
+                RiskAction::Alert,
+                true,
+            ),
+            64,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create alert rule failed: {error}"));
+    assert_eq!(
+        alert_rule.name, "rapid alert",
+        "{label}: name must be trimmed"
+    );
+    assert!(alert_rule.enabled);
+    let ban_rule = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                app.id,
+                "rapid ban",
+                RiskRuleType::RapidUnbind,
+                rapid_threshold(5),
+                RiskAction::Ban,
+                true,
+            ),
+            64,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create ban rule failed: {error}"));
+    let disabled_rule = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                app.id,
+                "rapid disabled",
+                RiskRuleType::RapidUnbind,
+                rapid_threshold(9),
+                RiskAction::Freeze,
+                false,
+            ),
+            64,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create disabled rule failed: {error}"));
+    let geo_rule = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                app.id,
+                "impossible travel",
+                RiskRuleType::GeoImpossibleTravel,
+                RiskThreshold::GeoImpossibleTravel {
+                    window_sec: 3600,
+                    max_speed_kmh: 900.0,
+                    min_distance_km: 500.0,
+                    ban_ttl_sec: None,
+                },
+                RiskAction::Freeze,
+                true,
+            ),
+            64,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create geo rule failed: {error}"));
+    let shared_rule = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                app.id,
+                "shared devices",
+                RiskRuleType::SharedAccount,
+                RiskThreshold::SharedAccount {
+                    window_sec: 600,
+                    max_distinct_ips: Some(2),
+                    max_distinct_devices: None,
+                    ban_ttl_sec: None,
+                },
+                RiskAction::Alert,
+                true,
+            ),
+            64,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create shared rule failed: {error}"));
+    let brute_rule = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                app.id,
+                "brute force",
+                RiskRuleType::BruteForce,
+                RiskThreshold::BruteForce {
+                    window_sec: 300,
+                    max_failures: 5,
+                    ban_ttl_sec: Some(1800),
+                },
+                RiskAction::Ban,
+                true,
+            ),
+            64,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: create brute rule failed: {error}"));
+
+    // Lookup, full listing, and enabled-by-type filtering.
+    let fetched = store
+        .get_risk_rule(workspace.id, app.id, alert_rule.id)
+        .await
+        .expect("get rule")
+        .expect("rule present");
+    assert_eq!(fetched, alert_rule);
+    let all_rules = store
+        .list_risk_rules(workspace.id, app.id)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list rules failed: {error}"));
+    assert_eq!(all_rules.len(), 6, "{label}: six rules expected");
+    let rapid_enabled = store
+        .list_enabled_risk_rules_by_type(workspace.id, app.id, RiskRuleType::RapidUnbind)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list rapid rules failed: {error}"));
+    assert_eq!(rapid_enabled.len(), 2, "{label}: disabled rule excluded");
+    assert!(rapid_enabled.iter().all(|rule| rule.enabled));
+    assert!(rapid_enabled.iter().any(|rule| rule.id == alert_rule.id));
+    assert!(rapid_enabled.iter().any(|rule| rule.id == ban_rule.id));
+    assert!(!rapid_enabled.iter().any(|rule| rule.id == disabled_rule.id));
+    let geo_enabled = store
+        .list_enabled_risk_rules_by_type(workspace.id, app.id, RiskRuleType::GeoImpossibleTravel)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list geo rules failed: {error}"));
+    assert_eq!(geo_enabled, vec![geo_rule.clone()]);
+    let shared_enabled = store
+        .list_enabled_risk_rules_by_type(workspace.id, app.id, RiskRuleType::SharedAccount)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list shared rules failed: {error}"));
+    assert_eq!(shared_enabled, vec![shared_rule.clone()]);
+    let brute_enabled = store
+        .list_enabled_risk_rules_by_type(workspace.id, app.id, RiskRuleType::BruteForce)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list brute rules failed: {error}"));
+    assert_eq!(brute_enabled, vec![brute_rule.clone()]);
+
+    // Partial update: name, threshold, action, enabled.
+    let updated = store
+        .update_risk_rule(
+            workspace.id,
+            app.id,
+            alert_rule.id,
+            &UpdateRiskRule {
+                name: Some("rapid alert v2".to_owned()),
+                threshold: Some(rapid_threshold(3)),
+                action: Some(RiskAction::Freeze),
+                enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: update rule failed: {error}"));
+    assert_eq!(updated.name, "rapid alert v2");
+    assert_eq!(updated.action, RiskAction::Freeze);
+    assert_eq!(updated.threshold, rapid_threshold(3));
+    assert_eq!(updated.created_at_ms, alert_rule.created_at_ms);
+    let persisted = store
+        .get_risk_rule(workspace.id, app.id, alert_rule.id)
+        .await
+        .expect("get updated")
+        .expect("updated rule present");
+    assert_eq!(persisted, updated);
+    // Updating the threshold to another rule type must be rejected.
+    let bad_update = store
+        .update_risk_rule(
+            workspace.id,
+            app.id,
+            alert_rule.id,
+            &UpdateRiskRule {
+                threshold: Some(RiskThreshold::BruteForce {
+                    window_sec: 60,
+                    max_failures: 2,
+                    ban_ttl_sec: None,
+                }),
+                ..UpdateRiskRule::default()
+            },
+        )
+        .await
+        .expect_err("cross-type threshold update must fail");
+    assert!(matches!(bad_update, DomainError::InvalidInput(_)));
+    let disable_only = store
+        .update_risk_rule(
+            workspace.id,
+            app.id,
+            alert_rule.id,
+            &UpdateRiskRule {
+                enabled: Some(false),
+                ..UpdateRiskRule::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: disable rule failed: {error}"));
+    assert!(!disable_only.enabled);
+    assert_eq!(disable_only.name, "rapid alert v2");
+    // Re-enable for later runtime-oriented assertions.
+    store
+        .update_risk_rule(
+            workspace.id,
+            app.id,
+            alert_rule.id,
+            &UpdateRiskRule {
+                enabled: Some(true),
+                ..UpdateRiskRule::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: re-enable rule failed: {error}"));
+    let missing_update = store
+        .update_risk_rule(
+            workspace.id,
+            app.id,
+            Uuid::now_v7(),
+            &UpdateRiskRule {
+                name: Some("missing".to_owned()),
+                ..UpdateRiskRule::default()
+            },
+        )
+        .await
+        .expect_err("missing rule update must fail");
+    assert!(matches!(
+        missing_update,
+        DomainError::NotFound {
+            entity: "risk_rule"
+        }
+    ));
+
+    // Cross-workspace / cross-app isolation.
+    let other_workspace =
+        seed_workspace(store, &format!("ext-risk-other-{}", Uuid::now_v7())).await;
+    let other_app = seed_app(store, &other_workspace, "ext-risk-other-app").await;
+    assert!(store
+        .get_risk_rule(other_workspace.id, other_app.id, alert_rule.id)
+        .await
+        .expect("other tenant get")
+        .is_none());
+    assert!(store
+        .list_risk_rules(other_workspace.id, other_app.id)
+        .await
+        .expect("other tenant list")
+        .is_empty());
+    assert!(store
+        .list_enabled_risk_rules_by_type(
+            other_workspace.id,
+            other_app.id,
+            RiskRuleType::RapidUnbind
+        )
+        .await
+        .expect("other tenant enabled by type")
+        .is_empty());
+    let cross_update = store
+        .update_risk_rule(
+            other_workspace.id,
+            other_app.id,
+            alert_rule.id,
+            &UpdateRiskRule {
+                name: Some("hijack".to_owned()),
+                ..UpdateRiskRule::default()
+            },
+        )
+        .await
+        .expect_err("cross-tenant update must fail");
+    assert!(matches!(cross_update, DomainError::NotFound { .. }));
+    assert!(!store
+        .delete_risk_rule(other_workspace.id, other_app.id, alert_rule.id)
+        .await
+        .expect("cross-tenant delete"));
+    assert!(store
+        .get_risk_rule(workspace.id, app.id, alert_rule.id)
+        .await
+        .expect("original still present")
+        .is_some());
+
+    // Rule quota (sequential) on a dedicated application.
+    let quota_one = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                quota_app.id,
+                "quota 1",
+                RiskRuleType::BruteForce,
+                RiskThreshold::BruteForce {
+                    window_sec: 60,
+                    max_failures: 3,
+                    ban_ttl_sec: None,
+                },
+                RiskAction::Alert,
+                true,
+            ),
+            2,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: quota create 1 failed: {error}"));
+    let quota_two = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                quota_app.id,
+                "quota 2",
+                RiskRuleType::SharedAccount,
+                RiskThreshold::SharedAccount {
+                    window_sec: 60,
+                    max_distinct_ips: Some(2),
+                    max_distinct_devices: None,
+                    ban_ttl_sec: None,
+                },
+                RiskAction::Alert,
+                true,
+            ),
+            2,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: quota create 2 failed: {error}"));
+    assert_ne!(quota_one.id, quota_two.id);
+    let quota_over = store
+        .create_risk_rule(
+            &risk_rule_input(
+                workspace.id,
+                quota_app.id,
+                "quota 3",
+                RiskRuleType::RapidUnbind,
+                rapid_threshold(1),
+                RiskAction::Alert,
+                true,
+            ),
+            2,
+        )
+        .await
+        .expect_err("third rule exceeds quota");
+    assert!(matches!(
+        quota_over,
+        DomainError::RiskRuleLimitExceeded { max_rules: 2 }
+    ));
+    assert_eq!(
+        store
+            .list_risk_rules(workspace.id, quota_app.id)
+            .await
+            .expect("quota list")
+            .len(),
+        2
+    );
+
+    // Concurrent quota stress on PostgreSQL/MySQL: with max_rules = 2 and six
+    // contenders, the locked parent application row serializes checks so
+    // exactly two succeed. (SQLite's deferred read-to-write upgrade can return
+    // SQLITE_BUSY_SNAPSHOT instead of waiting, so its quota path is covered by
+    // the sequential assertions above.)
+    if run_concurrency {
+        let race_app = seed_app(
+            store,
+            workspace,
+            &format!("ext-risk-race-{}", Uuid::now_v7()),
+        )
+        .await;
+        let contenders = 6_usize;
+        let barrier = Arc::new(Barrier::new(contenders));
+        let mut handles = Vec::with_capacity(contenders);
+        for index in 0..contenders {
+            let store = Arc::clone(store);
+            let barrier = Arc::clone(&barrier);
+            let input = risk_rule_input(
+                workspace.id,
+                race_app.id,
+                &format!("race {index}"),
+                RiskRuleType::RapidUnbind,
+                rapid_threshold(2),
+                RiskAction::Alert,
+                true,
+            );
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                store.create_risk_rule(&input, 2).await
+            }));
+        }
+        let mut successes = 0_usize;
+        let mut failures = Vec::new();
+        for handle in handles {
+            match handle.await.expect("join risk contender") {
+                Ok(_) => successes += 1,
+                Err(error) => failures.push(error),
+            }
+        }
+        assert_eq!(
+            successes, 2,
+            "{label}: exactly two concurrent rule creates may succeed, failures: {failures:?}"
+        );
+        assert_eq!(failures.len(), contenders - 2);
+        for error in &failures {
+            assert!(
+                matches!(error, DomainError::RiskRuleLimitExceeded { max_rules: 2 }),
+                "{label}: expected RiskRuleLimitExceeded {{ max_rules: 2 }}, got {error:?}"
+            );
+        }
+        assert_eq!(
+            store
+                .list_risk_rules(workspace.id, race_app.id)
+                .await
+                .expect("race list")
+                .len(),
+            2,
+            "{label}: final rule count must respect max_rules = 2"
+        );
+    }
+
+    // Risk events: append-only, filterable, paginated newest-first.
+    let subject_id = Uuid::now_v7();
+    let event_input = |rule: &RiskRule, subject: Option<Uuid>, created_at_ms: i64| NewRiskEvent {
+        workspace_id: workspace.id,
+        app_id: app.id,
+        rule_id: Some(rule.id),
+        rule_type: rule.rule_type,
+        action_taken: rule.action,
+        subject_id: subject,
+        entitlement_id: None,
+        client_ip: Some("203.0.113.9".to_owned()),
+        region: Some("US/San Francisco".to_owned()),
+        summary: format!("{} triggered", rule.name),
+        evidence_json: "{\"observed\":3}".to_owned(),
+        created_at_ms,
+    };
+    let event_old = store
+        .append_risk_event(&event_input(&alert_rule, Some(subject_id), 1_000))
+        .await
+        .unwrap_or_else(|error| panic!("{label}: append old event failed: {error}"));
+    let event_tie_a = store
+        .append_risk_event(&event_input(&ban_rule, Some(subject_id), 2_000))
+        .await
+        .unwrap_or_else(|error| panic!("{label}: append tie a failed: {error}"));
+    let event_tie_b = store
+        .append_risk_event(&event_input(&ban_rule, None, 2_000))
+        .await
+        .unwrap_or_else(|error| panic!("{label}: append tie b failed: {error}"));
+    let event_new = store
+        .append_risk_event(&event_input(&brute_rule, None, 3_000))
+        .await
+        .unwrap_or_else(|error| panic!("{label}: append new event failed: {error}"));
+    let no_rule_event = NewRiskEvent {
+        rule_id: None,
+        rule_type: RiskRuleType::SharedAccount,
+        action_taken: RiskAction::Alert,
+        summary: "manual event".to_owned(),
+        evidence_json: "{}".to_owned(),
+        created_at_ms: 4_000,
+        ..event_input(&shared_rule, None, 4_000)
+    };
+    let event_manual = store
+        .append_risk_event(&no_rule_event)
+        .await
+        .unwrap_or_else(|error| panic!("{label}: append manual event failed: {error}"));
+    assert_eq!(event_old.rule_id, Some(alert_rule.id));
+    assert_eq!(event_tie_a.created_at_ms, 2_000);
+    let bad_evidence = store
+        .append_risk_event(&NewRiskEvent {
+            evidence_json: "not-json".to_owned(),
+            ..event_input(&alert_rule, None, 5_000)
+        })
+        .await
+        .expect_err("invalid evidence JSON must be rejected");
+    assert!(matches!(bad_evidence, DomainError::InvalidInput(_)));
+
+    let all_events = store
+        .list_risk_events(
+            workspace.id,
+            app.id,
+            &RiskEventQuery {
+                limit: 50,
+                offset: 0,
+                ..RiskEventQuery::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list events failed: {error}"));
+    assert_eq!(all_events.len(), 5, "{label}: five events expected");
+    assert_eq!(all_events[0].id, event_manual.id);
+    assert_eq!(all_events[1].id, event_new.id);
+    // Same timestamp is tie-broken by id descending.
+    let expected_tie = if event_tie_a.id > event_tie_b.id {
+        [event_tie_a.id, event_tie_b.id]
+    } else {
+        [event_tie_b.id, event_tie_a.id]
+    };
+    assert_eq!(all_events[2].id, expected_tie[0]);
+    assert_eq!(all_events[3].id, expected_tie[1]);
+    assert_eq!(all_events[4].id, event_old.id);
+    assert!(all_events
+        .windows(2)
+        .all(|pair| (pair[0].created_at_ms, pair[0].id) >= (pair[1].created_at_ms, pair[1].id)));
+
+    let page = store
+        .list_risk_events(
+            workspace.id,
+            app.id,
+            &RiskEventQuery {
+                limit: 2,
+                offset: 1,
+                ..RiskEventQuery::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: page events failed: {error}"));
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].id, event_new.id);
+    assert_eq!(page[1].id, expected_tie[0]);
+
+    let by_type = store
+        .list_risk_events(
+            workspace.id,
+            app.id,
+            &RiskEventQuery {
+                rule_type: Some(RiskRuleType::BruteForce),
+                ..RiskEventQuery::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: filter by type failed: {error}"));
+    assert_eq!(by_type.len(), 1);
+    assert_eq!(by_type[0].id, event_new.id);
+    let by_action = store
+        .list_risk_events(
+            workspace.id,
+            app.id,
+            &RiskEventQuery {
+                action: Some(RiskAction::Alert),
+                ..RiskEventQuery::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: filter by action failed: {error}"));
+    assert_eq!(by_action.len(), 2);
+    let by_subject = store
+        .list_risk_events(
+            workspace.id,
+            app.id,
+            &RiskEventQuery {
+                subject_id: Some(subject_id),
+                ..RiskEventQuery::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: filter by subject failed: {error}"));
+    assert_eq!(by_subject.len(), 2);
+    assert!(by_subject
+        .iter()
+        .all(|event| event.subject_id == Some(subject_id)));
+
+    // ON DELETE SET NULL: deleting the referenced rule retains historical
+    // events with `rule_id = None` on SQLite, PostgreSQL, and MySQL.
+    let brute_event_before = all_events
+        .iter()
+        .find(|event| event.id == event_new.id)
+        .expect("brute event present");
+    assert_eq!(brute_event_before.rule_id, Some(brute_rule.id));
+    assert!(store
+        .delete_risk_rule(workspace.id, app.id, brute_rule.id)
+        .await
+        .expect("delete brute rule"));
+    assert!(!store
+        .delete_risk_rule(workspace.id, app.id, brute_rule.id)
+        .await
+        .expect("second delete is false"));
+    assert!(store
+        .get_risk_rule(workspace.id, app.id, brute_rule.id)
+        .await
+        .expect("get deleted rule")
+        .is_none());
+    let events_after_delete = store
+        .list_risk_events(
+            workspace.id,
+            app.id,
+            &RiskEventQuery {
+                rule_type: Some(RiskRuleType::BruteForce),
+                ..RiskEventQuery::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label}: list after rule delete failed: {error}"));
+    assert_eq!(
+        events_after_delete.len(),
+        1,
+        "{label}: historical event must survive rule deletion"
+    );
+    assert_eq!(events_after_delete[0].id, event_new.id);
+    assert_eq!(events_after_delete[0].rule_id, None);
+    assert_eq!(events_after_delete[0].evidence_json, "{\"observed\":3}");
+    assert!(store
+        .list_risk_events(other_workspace.id, other_app.id, &RiskEventQuery::default())
+        .await
+        .expect("other tenant events")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn test_v02_risk_rules_and_events_crud_quota_and_set_null() {
+    let (_db, store) = setup("v02-risk").await;
+    let store = Arc::new(store);
+    let (workspace, app) = seed_workspace_app(&store, "v02-risk-ws", "v02-risk-app").await;
+    run_risk_repo_contract(&store, &workspace, &app, "sqlite", false).await;
 }

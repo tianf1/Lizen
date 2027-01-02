@@ -6,6 +6,7 @@
 
 pub mod auth;
 pub mod licensing;
+pub mod risk;
 pub mod session;
 pub mod wire_gateway;
 
@@ -28,6 +29,7 @@ pub use licensing::{
     ActivateKeyInput, LicensingService, LoginAccountInput, MintKeyBatchInput, MintKeyBatchOutput,
     RechargeKeyInput, RegisterAccountInput,
 };
+pub use risk::{haversine_km, RiskService, EARTH_RADIUS_KM};
 pub use session::{
     compare_semver, ClientAuthOutput, ConsumeUsageInput, HeartbeatInput, HeartbeatOutput,
     IssueOfflineLeaseInput, SessionService, VerifiedSessionContext,

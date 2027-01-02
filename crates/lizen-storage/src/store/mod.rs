@@ -7,6 +7,7 @@ mod convert;
 mod licensing;
 mod maintenance;
 mod overview;
+mod risk;
 mod security;
 mod session;
 mod workspace;

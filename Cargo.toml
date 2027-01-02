@@ -69,6 +69,9 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "coo
 # keeps `Runtime::set_memory_limit` effective; never enable `rust-alloc`/`bindgen`)
 rquickjs = "0.15.0"
 
+# T12 offline GeoIP reader (default features only: no `mmap`, no `unsafe-str-decode`)
+maxminddb = "0.35.0"
+
 # T07 synchronous client transport (pure Rust TLS, zero async runtime)
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1.0.12"

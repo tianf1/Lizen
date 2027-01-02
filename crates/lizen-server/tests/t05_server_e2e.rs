@@ -129,6 +129,7 @@ async fn start_server(name: &str, adjust: impl FnOnce(&mut ServerConfig)) -> Tes
         cookie_secure: false,
         cors_origins: Vec::new(),
         ui_dir: None,
+        geoip_db: None,
     };
     adjust(&mut config);
     let app_state = Arc::new(
@@ -2197,6 +2198,7 @@ async fn test_app_state_rejects_trust_proxy_without_trusted_cidrs() {
         cookie_secure: false,
         cors_origins: Vec::new(),
         ui_dir: None,
+        geoip_db: None,
     };
     let error = AppState::new(
         store,

@@ -23,6 +23,8 @@ use crate::models::{
     NewDeviceBinding, Subject,
 };
 use crate::ports::{ApplicationRepo, LicensingRepo, SecurityRepo, SessionRepo, StateStore};
+use crate::risk::{GeoIpPort, NoopGeoIp};
+use crate::services::risk::RiskService;
 use crate::services::{check_ip_and_hwid_blacklist, random_base64url, record_audit};
 use crate::state::OnlineSessionSnapshot as StateSnapshot;
 use crate::state::{OnlineSessionSnapshot, SessionPushEvent};
@@ -344,6 +346,8 @@ pub struct SessionService {
     sessions: Arc<dyn SessionRepo>,
     security: Arc<dyn SecurityRepo>,
     state: Arc<dyn StateStore>,
+    geoip: Arc<dyn GeoIpPort>,
+    risk: Option<Arc<RiskService>>,
     entitlement_locks: Arc<EntitlementLockRegistry>,
     consumed_requests: Arc<std::sync::Mutex<HashMap<String, CachedConsumption>>>,
 }
@@ -370,9 +374,27 @@ impl SessionService {
             sessions,
             security,
             state,
+            geoip: Arc::new(NoopGeoIp),
+            risk: None,
             entitlement_locks: Arc::new(EntitlementLockRegistry::default()),
             consumed_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Injects the offline `GeoIP` resolver used to populate
+    /// `active_sessions.region_code`.
+    #[must_use]
+    pub fn with_geoip(mut self, geoip: Arc<dyn GeoIpPort>) -> Self {
+        self.geoip = geoip;
+        self
+    }
+
+    /// Injects the shared rule risk engine evaluated after authenticated
+    /// session issuance and successful heartbeat rotation.
+    #[must_use]
+    pub fn with_risk(mut self, risk: Arc<RiskService>) -> Self {
+        self.risk = Some(risk);
+        self
     }
 
     /// Verifies an active session credential and returns the session,
@@ -787,6 +809,17 @@ impl SessionService {
                 })),
             )
             .await?;
+            if let Some(risk) = &self.risk {
+                risk.on_rebind(
+                    workspace_id,
+                    app.id,
+                    entitlement.id,
+                    subject.id,
+                    &params.client_ip,
+                    now_ms,
+                )
+                .await?;
+            }
             rebind.new_device.id
         };
 
@@ -830,6 +863,21 @@ impl SessionService {
             }
         }
 
+        // ---- Risk rules evaluated only after authentication succeeded ----
+        if let Some(risk) = &self.risk {
+            let device_id_text = device_id.to_string();
+            risk.on_authenticated_activity(
+                workspace_id,
+                app.id,
+                subject.id,
+                entitlement.id,
+                Some(device_id_text.as_str()),
+                &params.client_ip,
+                now_ms,
+            )
+            .await?;
+        }
+
         // ---- Issue the new session ----
         let session_token = random_base64url(32);
         let token_hash = hash_token(&session_token);
@@ -837,6 +885,10 @@ impl SessionService {
         let ttl_secs = i64::from(heartbeat_interval_sec).saturating_mul(3).max(90);
         let expires_at_ms = now_ms.saturating_add(ttl_secs.saturating_mul(1_000));
         let transport = app.heartbeat_mode;
+        let region_code = self
+            .geoip
+            .lookup_str(&params.client_ip)
+            .and_then(|location| location.region_code());
         let session = self
             .sessions
             .create_active_session(&NewActiveSession {
@@ -848,7 +900,7 @@ impl SessionService {
                 token_hash,
                 client_ip: Some(params.client_ip.clone()),
                 client_version: Some(params.client_version.clone()),
-                region_code: None,
+                region_code,
                 expires_at_ms,
             })
             .await?;
@@ -1020,6 +1072,22 @@ impl SessionService {
 
         match self.sessions.rotate_session_token(&rotation).await {
             Ok(rotated) => {
+                // Only a successful rotation may trigger risk evaluation: forged
+                // or stale heartbeat tokens never reach this branch, so they can
+                // never be abused as an unauthenticated DoS vector.
+                if let Some(risk) = &self.risk {
+                    let device_id_text = rotated.device_id.to_string();
+                    risk.on_authenticated_activity(
+                        workspace_id,
+                        app.id,
+                        subject.id,
+                        entitlement.id,
+                        Some(device_id_text.as_str()),
+                        &input.client_ip,
+                        input.now_ms,
+                    )
+                    .await?;
+                }
                 let snapshot = OnlineSessionSnapshot {
                     app_id: app.id,
                     session_id: rotated.id,
