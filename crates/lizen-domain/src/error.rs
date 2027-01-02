@@ -4,6 +4,7 @@ use lizen_proto::{AuthMode, ProtoError};
 use thiserror::Error;
 
 use crate::enums::{BlacklistTargetType, EntitlementStatus, LicenseKeyStatus, SubjectStatus};
+use crate::risk::{RiskAction, RiskRuleType};
 
 /// Result alias for domain operations.
 pub type DomainResult<T> = Result<T, DomainError>;
@@ -198,5 +199,21 @@ pub enum DomainError {
     CloudKvQuotaExceeded {
         /// Configured maximum active keys per application.
         max_keys: u64,
+    },
+
+    /// A risk rule blocked the request with `Freeze` or `Ban`.
+    #[error("request blocked by risk rule: rule_type={rule_type}, action={action}")]
+    RiskBlocked {
+        /// Rule type that produced the strongest action.
+        rule_type: RiskRuleType,
+        /// Strongest action enforced (`Freeze` or `Ban`).
+        action: RiskAction,
+    },
+
+    /// Creating a risk rule would exceed the per-application rule quota.
+    #[error("risk rule limit exceeded: max_rules={max_rules}")]
+    RiskRuleLimitExceeded {
+        /// Configured maximum rules per application.
+        max_rules: u64,
     },
 }

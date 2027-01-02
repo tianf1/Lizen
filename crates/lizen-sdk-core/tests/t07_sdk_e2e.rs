@@ -112,6 +112,7 @@ async fn start_server(name: &str) -> TestServer {
         cookie_secure: false,
         cors_origins: Vec::new(),
         ui_dir: None,
+        geoip_db: None,
     };
     let app_state = Arc::new(
         AppState::new(

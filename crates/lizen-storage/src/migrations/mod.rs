@@ -2,6 +2,7 @@
 
 mod m20261223_000001_create_v01_schema;
 mod m20261230_000002_create_v02_cloudfn_schema;
+mod m20261231_000003_create_v02_risk_schema;
 
 use sea_orm_migration::prelude::*;
 
@@ -15,6 +16,7 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20261223_000001_create_v01_schema::Migration),
             Box::new(m20261230_000002_create_v02_cloudfn_schema::Migration),
+            Box::new(m20261231_000003_create_v02_risk_schema::Migration),
         ]
     }
 }

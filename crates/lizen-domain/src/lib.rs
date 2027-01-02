@@ -10,6 +10,7 @@ pub mod enums;
 pub mod error;
 pub mod models;
 pub mod ports;
+pub mod risk;
 pub mod services;
 pub mod state;
 
@@ -43,16 +44,21 @@ pub use models::{
     RedeemLicenseKeyResult, SessionTokenRotation, Subject, Workspace,
 };
 pub use ports::{
-    AdminRepo, ApplicationRepo, CloudFnPort, CloudFnRepo, LicensingRepo, SecurityRepo, SessionRepo,
-    StateStore, WorkspaceRepo,
+    AdminRepo, ApplicationRepo, CloudFnPort, CloudFnRepo, LicensingRepo, RiskRepo, SecurityRepo,
+    SessionRepo, StateStore, WorkspaceRepo,
+};
+pub use risk::{
+    CreateRiskRule, GeoIpPort, GeoLocation, NewRiskEvent, NoopGeoIp, RiskAction, RiskEvent,
+    RiskEventQuery, RiskRule, RiskRuleType, RiskThreshold, StaticGeoIp, UpdateRiskRule,
+    DEFAULT_RISK_EVENT_LIMIT, RISK_RULES_MAX_PER_APP,
 };
 pub use services::{
-    compare_semver, error_code, ActivateKeyInput, AdminAuthService, AdminLoginStep,
+    compare_semver, error_code, haversine_km, ActivateKeyInput, AdminAuthService, AdminLoginStep,
     BootstrapAdminInput, ClientAuthOutput, ConsumeUsageInput, HeartbeatInput, HeartbeatOutput,
     IssueOfflineLeaseInput, LicensingService, LoginAccountInput, MintKeyBatchInput,
-    MintKeyBatchOutput, PasswordHasher, RechargeKeyInput, RegisterAccountInput, SessionService,
-    TotpService, VerifiedSessionContext, WireGateway, WsTicketOutput, WsTicketPort,
-    WsTicketRequest,
+    MintKeyBatchOutput, PasswordHasher, RechargeKeyInput, RegisterAccountInput, RiskService,
+    SessionService, TotpService, VerifiedSessionContext, WireGateway, WsTicketOutput, WsTicketPort,
+    WsTicketRequest, EARTH_RADIUS_KM,
 };
 pub use state::{OnlineSessionSnapshot, RateLimitDecision, SessionPushEvent};
 

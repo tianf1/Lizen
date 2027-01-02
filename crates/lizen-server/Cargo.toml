@@ -23,6 +23,7 @@ clap.workspace = true
 futures-util.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+maxminddb.workspace = true
 mime_guess.workspace = true
 moka.workspace = true
 rand.workspace = true

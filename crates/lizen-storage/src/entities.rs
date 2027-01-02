@@ -459,6 +459,73 @@ pub mod cloud_kv {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+pub mod risk_rules {
+    use sea_orm::entity::prelude::*;
+
+    /// `risk_rules` row. `threshold_json` stores a strongly-typed
+    /// `RiskThreshold` object matching `rule_type`.
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "risk_rules")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub app_id: String,
+        pub name: String,
+        pub rule_type: String,
+        #[sea_orm(column_type = "Text")]
+        pub threshold_json: String,
+        pub action: String,
+        pub enabled: bool,
+        pub created_at_ms: i64,
+        pub updated_at_ms: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+pub mod risk_events {
+    use sea_orm::entity::prelude::*;
+
+    /// `risk_events` row (append-only).
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "risk_events")]
+    pub struct Model {
+        #[sea_orm(primary_key, auto_increment = false)]
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub workspace_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub app_id: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub rule_id: Option<String>,
+        pub rule_type: String,
+        pub action_taken: String,
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub subject_id: Option<String>,
+        #[sea_orm(column_type = "Char(Some(36))")]
+        pub entitlement_id: Option<String>,
+        pub client_ip: Option<String>,
+        pub region: Option<String>,
+        pub summary: String,
+        #[sea_orm(column_type = "Text")]
+        pub evidence_json: String,
+        pub created_at_ms: i64,
+    }
+
+    #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+    pub enum Relation {}
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub use active_sessions as active_session;
 pub use admin_users as admin_user;
 pub use applications as application;
@@ -470,5 +537,7 @@ pub use device_bindings as device_binding;
 pub use entitlements as entitlement;
 pub use license_keys as license_key;
 pub use remote_vars as remote_var;
+pub use risk_events as risk_event;
+pub use risk_rules as risk_rule;
 pub use subjects as subject;
 pub use workspaces as workspace;

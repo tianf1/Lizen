@@ -50,6 +50,8 @@ pub struct ServerConfig {
     pub cors_origins: Vec<String>,
     /// Optional runtime static UI directory overriding embedded assets.
     pub ui_dir: Option<PathBuf>,
+    /// Optional offline `MaxMind` `.mmdb` database path (`None` disables `GeoIP`).
+    pub geoip_db: Option<PathBuf>,
 }
 
 impl Default for ServerConfig {
@@ -63,6 +65,7 @@ impl Default for ServerConfig {
             cookie_secure: true,
             cors_origins: Vec::new(),
             ui_dir: None,
+            geoip_db: None,
         }
     }
 }

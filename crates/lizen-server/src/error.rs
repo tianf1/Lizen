@@ -120,7 +120,9 @@ impl ApiError {
             | DomainError::Blacklisted { .. }
             | DomainError::OfflineLeaseDisabled
             | DomainError::CloudFnDisabled
-            | DomainError::CloudKvQuotaExceeded { .. } => StatusCode::FORBIDDEN,
+            | DomainError::CloudKvQuotaExceeded { .. }
+            | DomainError::RiskBlocked { .. }
+            | DomainError::RiskRuleLimitExceeded { .. } => StatusCode::FORBIDDEN,
             DomainError::CloudFnTimeout { .. } => StatusCode::REQUEST_TIMEOUT,
             DomainError::CloudFnMemoryLimitExceeded | DomainError::CloudFnRuntimeError(_) => {
                 StatusCode::UNPROCESSABLE_ENTITY

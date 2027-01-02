@@ -120,6 +120,9 @@ pub struct GlobalArgs {
     /// Optional runtime static UI directory override.
     #[arg(long, env = "LIZEN_UI_DIR", global = true)]
     pub ui_dir: Option<PathBuf>,
+    /// Optional offline `MaxMind` `.mmdb` geographic database path.
+    #[arg(long, env = "LIZEN_GEOIP_DB", global = true)]
+    pub geoip_db: Option<PathBuf>,
     /// Optional explicit admin session HMAC secret.
     #[arg(long, env = "LIZEN_COOKIE_SECRET", global = true)]
     pub cookie_secret: Option<String>,
@@ -252,6 +255,7 @@ fn server_config_with_proxies(
         cookie_secure: global.cookie_secure,
         cors_origins: parse_cors_origins(&global.cors_origins).map_err(CliError::Config)?,
         ui_dir: global.ui_dir.clone(),
+        geoip_db: global.geoip_db.clone(),
     })
 }
 
@@ -651,6 +655,27 @@ async fn doctor(global: &GlobalArgs, args: &DoctorArgs) -> Result<(), CliError> 
         },
     };
     checks.push(proxy_trust_check);
+
+    let geoip_check = match &config.geoip_db {
+        None => DoctorCheck {
+            name: "geoip_db",
+            ok: true,
+            detail: "not configured (GeoIP disabled)".to_owned(),
+        },
+        Some(path) => match crate::geoip::MmdbGeoIp::from_file(path) {
+            Ok(database) => DoctorCheck {
+                name: "geoip_db",
+                ok: true,
+                detail: format!("loaded ({})", database.database_type()),
+            },
+            Err(error) => DoctorCheck {
+                name: "geoip_db",
+                ok: false,
+                detail: error,
+            },
+        },
+    };
+    checks.push(geoip_check);
 
     match &store {
         Some(store) => match store.count_admins().await {

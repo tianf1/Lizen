@@ -11,23 +11,26 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use lizen_domain::GeoIpPort;
 use lizen_domain::{
     AdminAuthService, AdminRepo, ApplicationRepo, AuditActorType, AuditLog, AuditLogQuery,
     BlacklistEntry, BlacklistTargetType, CloudFnPort, CloudFnRepo, DomainResult, LicensingRepo,
-    LicensingService, NewBlacklistEntry, PasswordHasher, SecurityRepo, SessionRepo, SessionService,
-    StateStore, WireGateway, WorkspaceRepo,
+    LicensingService, NewBlacklistEntry, NoopGeoIp, PasswordHasher, RiskRepo, RiskService,
+    SecurityRepo, SessionRepo, SessionService, StateStore, WireGateway, WorkspaceRepo,
 };
 use lizen_proto::MasterKeyRing;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::admin;
 use crate::admin_cloudfn;
+use crate::admin_risk;
 use crate::auth::{self, AdminSessionStore, ChallengeStore, ServerCrypto};
 use crate::config::{validate_trust_proxy_config, ServerConfig};
 use crate::error::ApiError;
 use crate::extract::{
     current_request_network, extract_client_network, scope_request_network, ClientNetworkInfo,
 };
+use crate::geoip::MmdbGeoIp;
 use crate::static_ui::StaticUi;
 use crate::wire::{self, ServerWsTicketPort, WsTicketStore};
 
@@ -79,11 +82,12 @@ fn merge_network_detail(original: Option<&str>, network: &ClientNetworkInfo) -> 
 /// every audit entry written inside an HTTP/WebSocket request task.
 struct NetworkEnrichingSecurityRepo {
     inner: Arc<dyn SecurityRepo>,
+    geoip: Arc<dyn GeoIpPort>,
 }
 
 impl NetworkEnrichingSecurityRepo {
-    fn new(inner: Arc<dyn SecurityRepo>) -> Self {
-        Self { inner }
+    fn new(inner: Arc<dyn SecurityRepo>, geoip: Arc<dyn GeoIpPort>) -> Self {
+        Self { inner, geoip }
     }
 }
 
@@ -128,11 +132,18 @@ impl SecurityRepo for NetworkEnrichingSecurityRepo {
     }
 
     async fn append_audit_log(&self, entry: &AuditLog) -> DomainResult<AuditLog> {
-        let Some(network) = current_request_network() else {
-            return self.inner.append_audit_log(entry).await;
-        };
         let mut enriched = entry.clone();
-        enriched.detail_json = merge_network_detail(entry.detail_json.as_deref(), &network);
+        if let Some(network) = current_request_network() {
+            enriched.detail_json = merge_network_detail(entry.detail_json.as_deref(), &network);
+        }
+        if enriched.region.is_none() {
+            if let Some(ip) = enriched.ip.as_deref().filter(|ip| !ip.trim().is_empty()) {
+                enriched.region = self
+                    .geoip
+                    .lookup_str(ip)
+                    .and_then(|location| location.region_label());
+            }
+        }
         self.inner.append_audit_log(&enriched).await
     }
 
@@ -156,6 +167,9 @@ pub struct AppState {
     pub(crate) licensing_repo: Arc<dyn LicensingRepo>,
     pub(crate) sessions_repo: Arc<dyn SessionRepo>,
     pub(crate) security: Arc<dyn SecurityRepo>,
+    pub(crate) geoip: Arc<dyn GeoIpPort>,
+    pub(crate) risk_repo: Arc<dyn RiskRepo>,
+    pub(crate) risk: Arc<RiskService>,
     pub(crate) cloud_repo: Arc<dyn CloudFnRepo>,
     pub(crate) cloudfn: Arc<dyn CloudFnPort>,
     pub(crate) admin_auth: Arc<AdminAuthService>,
@@ -191,6 +205,35 @@ impl AppState {
         cookie_secret: Option<&str>,
         hasher: PasswordHasher,
     ) -> lizen_domain::DomainResult<Self> {
+        let geoip: Arc<dyn GeoIpPort> = match &config.geoip_db {
+            None => Arc::new(NoopGeoIp),
+            Some(path) => Arc::new(
+                MmdbGeoIp::from_file(path).map_err(lizen_domain::DomainError::InvalidInput)?,
+            ),
+        };
+        Self::new_with_geoip(
+            store,
+            state_store,
+            config,
+            key_ring,
+            cookie_secret,
+            hasher,
+            geoip,
+        )
+    }
+
+    /// Wires the application state with an explicitly injected `GeoIP` port
+    /// (used by integration tests to supply `StaticGeoIp`).
+    #[allow(clippy::too_many_lines)]
+    pub fn new_with_geoip(
+        store: Arc<lizen_storage::SeaOrmStore>,
+        state_store: Arc<dyn StateStore>,
+        config: ServerConfig,
+        key_ring: &MasterKeyRing,
+        cookie_secret: Option<&str>,
+        hasher: PasswordHasher,
+        geoip: Arc<dyn GeoIpPort>,
+    ) -> lizen_domain::DomainResult<Self> {
         validate_trust_proxy_config(config.trust_proxy, &config.trusted_proxies)
             .map_err(lizen_domain::DomainError::InvalidInput)?;
         for origin in &config.cors_origins {
@@ -203,29 +246,50 @@ impl AppState {
         let licensing_repo: Arc<dyn LicensingRepo> = store.clone();
         let sessions_repo: Arc<dyn SessionRepo> = store.clone();
         let base_security: Arc<dyn SecurityRepo> = store.clone();
-        let security: Arc<dyn SecurityRepo> =
-            Arc::new(NetworkEnrichingSecurityRepo::new(base_security));
+        let security: Arc<dyn SecurityRepo> = Arc::new(NetworkEnrichingSecurityRepo::new(
+            base_security,
+            Arc::clone(&geoip),
+        ));
+        let risk_repo: Arc<dyn RiskRepo> = store.clone();
+        let risk = Arc::new(
+            RiskService::new(
+                Arc::clone(&risk_repo),
+                Arc::clone(&licensing_repo),
+                Arc::clone(&sessions_repo),
+                Arc::clone(&security),
+                Arc::clone(&state_store),
+            )
+            .with_geoip(Arc::clone(&geoip)),
+        );
         let cloud_repo: Arc<dyn CloudFnRepo> = store.clone();
         let cloudfn: Arc<dyn CloudFnPort> = Arc::new(lizen_cloudfn::QuickJsCloudFnEngine::new(
             &cloud_repo,
             lizen_cloudfn::CloudFnEngineConfig::default(),
         )?);
 
-        let licensing = Arc::new(LicensingService::with_hasher(
-            Arc::clone(&applications),
-            Arc::clone(&licensing_repo),
-            Arc::clone(&sessions_repo),
-            Arc::clone(&security),
-            Arc::clone(&state_store),
-            hasher.clone(),
-        ));
-        let sessions = Arc::new(SessionService::new(
-            Arc::clone(&applications),
-            Arc::clone(&licensing_repo),
-            Arc::clone(&sessions_repo),
-            Arc::clone(&security),
-            Arc::clone(&state_store),
-        ));
+        let licensing = Arc::new(
+            LicensingService::with_hasher(
+                Arc::clone(&applications),
+                Arc::clone(&licensing_repo),
+                Arc::clone(&sessions_repo),
+                Arc::clone(&security),
+                Arc::clone(&state_store),
+                hasher.clone(),
+            )
+            .with_geoip(Arc::clone(&geoip))
+            .with_risk(Arc::clone(&risk)),
+        );
+        let sessions = Arc::new(
+            SessionService::new(
+                Arc::clone(&applications),
+                Arc::clone(&licensing_repo),
+                Arc::clone(&sessions_repo),
+                Arc::clone(&security),
+                Arc::clone(&state_store),
+            )
+            .with_geoip(Arc::clone(&geoip))
+            .with_risk(Arc::clone(&risk)),
+        );
         let ws_tickets = WsTicketStore::new();
         let ws_ticket_port = Arc::new(ServerWsTicketPort::new(
             ws_tickets.clone(),
@@ -261,6 +325,9 @@ impl AppState {
             licensing_repo,
             sessions_repo,
             security,
+            geoip,
+            risk_repo,
+            risk,
             cloud_repo,
             cloudfn,
             admin_auth,
@@ -317,6 +384,18 @@ impl AppState {
     #[must_use]
     pub fn config(&self) -> &ServerConfig {
         &self.config
+    }
+
+    /// Returns the active offline `GeoIP` port.
+    #[must_use]
+    pub fn geoip(&self) -> &Arc<dyn GeoIpPort> {
+        &self.geoip
+    }
+
+    /// Returns the shared rule risk engine.
+    #[must_use]
+    pub fn risk(&self) -> &Arc<RiskService> {
+        &self.risk
     }
 }
 
@@ -421,6 +500,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/v1/admin/apps/{app_id}/kv/{kv_key}",
             delete(admin_cloudfn::delete_kv),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/risk-rules",
+            get(admin_risk::list_risk_rules).post(admin_risk::create_risk_rule),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/risk-rules/{rule_id}",
+            patch(admin_risk::update_risk_rule).delete(admin_risk::delete_risk_rule),
+        )
+        .route(
+            "/api/v1/admin/apps/{app_id}/risk-events",
+            get(admin_risk::list_risk_events),
         )
         .route("/api/v1/admin/audit-logs", get(admin::list_audit_logs))
         .layer(DefaultBodyLimit::max(ADMIN_BODY_LIMIT));
