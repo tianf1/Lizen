@@ -12,9 +12,11 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use lizen_domain::*;
 use lizen_proto::{
     build_hwid_factors, hash_license_key, seal_json_request, verify_offline_lease, AppKexPublicKey,
@@ -4245,4 +4247,670 @@ async fn test_risk_forged_heartbeat_token_never_triggers_geo_or_shared_rules() {
         .expect("online snapshots")
         .iter()
         .any(|snapshot| snapshot.session_id == session.session_id));
+}
+
+// ---------------------------------------------------------------------------
+// T12 Round 1 audit-fix regressions
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_risk_shared_account_heartbeat_flood_does_not_bypass_detection() {
+    let env = setup("risk-shared-flood").await;
+    let (workspace, app) = seed_app(
+        &env,
+        "risk-shared-flood-ws",
+        "risk-shared-flood-app",
+        |new_app| {
+            new_app.heartbeat_interval_sec = 300;
+        },
+    )
+    .await;
+    create_risk_rule(
+        &env,
+        workspace.id,
+        app.id,
+        "shared ips",
+        RiskRuleType::SharedAccount,
+        RiskThreshold::SharedAccount {
+            window_sec: 3_600,
+            max_distinct_ips: Some(2),
+            max_distinct_devices: None,
+            ban_ttl_sec: None,
+        },
+        RiskAction::Freeze,
+    )
+    .await;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "FLD",
+        1,
+        EntitlementKind::Duration,
+        86_400,
+        0,
+        "pro",
+        1,
+        3,
+    )
+    .await;
+    let base = 1_800_000_000_000_i64;
+    let ip_a = "203.0.113.1";
+    let ip_b = "203.0.113.2";
+    let ip_c = "203.0.113.3";
+    let session = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors_with(app.id, "flood-0"),
+            ip_a,
+            "1.0.0",
+            false,
+            base,
+        ))
+        .await
+        .expect("IP-A activation");
+    let mut token = session.session_token.clone();
+    let mut rotation_seq = session.rotation_seq;
+    let second_ip_beat = env
+        .sessions
+        .heartbeat(&HeartbeatInput {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            session_id: session.session_id,
+            session_token: token.clone(),
+            rotation_seq,
+            client_ip: ip_b.to_owned(),
+            client_version: "1.0.0".to_owned(),
+            now_ms: base + 1_000,
+        })
+        .await
+        .expect("IP-B heartbeat must be allowed while distinct_ips = 2");
+    token = second_ip_beat.session_token;
+    rotation_seq = second_ip_beat.rotation_seq;
+
+    // 1,200 valid heartbeats from IP-A within the same shared-account window.
+    for _ in 0..1_200 {
+        let beat = env
+            .sessions
+            .heartbeat(&HeartbeatInput {
+                workspace_id: workspace.id,
+                app_id: app.id,
+                session_id: session.session_id,
+                session_token: token.clone(),
+                rotation_seq,
+                client_ip: ip_a.to_owned(),
+                client_version: "1.0.0".to_owned(),
+                now_ms: base + 2_000,
+            })
+            .await
+            .expect("IP-A heartbeat flood must remain allowed");
+        token = beat.session_token;
+        rotation_seq = beat.rotation_seq;
+    }
+    assert_eq!(rotation_seq, 1_201);
+
+    // IP-C login is the 3rd distinct IP and must still trigger Freeze.
+    let error = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors_with(app.id, "flood-0"),
+            ip_c,
+            "1.0.0",
+            false,
+            base + 3_000,
+        ))
+        .await
+        .expect_err("third distinct IP must freeze despite the heartbeat flood");
+    assert!(
+        matches!(
+            error,
+            DomainError::RiskBlocked {
+                rule_type: RiskRuleType::SharedAccount,
+                action: RiskAction::Freeze
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    let subject = env
+        .store
+        .get_subject(workspace.id, app.id, session.subject_id)
+        .await
+        .expect("get subject")
+        .expect("subject exists");
+    assert_eq!(subject.status, SubjectStatus::Frozen);
+    let events = risk_events_of(&env, workspace.id, app.id).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].rule_type, RiskRuleType::SharedAccount);
+    assert_eq!(events[0].action_taken, RiskAction::Freeze);
+    let evidence: serde_json::Value =
+        serde_json::from_str(&events[0].evidence_json).expect("evidence JSON");
+    assert_eq!(
+        evidence["distinct_ips"], 3,
+        "IP-B must not be evicted by 1,200 IP-A heartbeats"
+    );
+    assert_eq!(evidence["distinct_devices"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_risk_brute_force_threshold_above_1024_is_reachable() {
+    let env = setup("risk-brute-2000").await;
+    let (workspace, app) =
+        seed_app(&env, "risk-brute-2000-ws", "risk-brute-2000-app", |_| {}).await;
+    create_risk_rule(
+        &env,
+        workspace.id,
+        app.id,
+        "brute ban 2000",
+        RiskRuleType::BruteForce,
+        RiskThreshold::BruteForce {
+            window_sec: 86_400,
+            max_failures: 2_000,
+            ban_ttl_sec: Some(3_600),
+        },
+        RiskAction::Ban,
+    )
+    .await;
+    let attacker_ip = "198.51.100.200";
+    let base = 1_800_000_000_000_i64;
+    for attempt in 0..2_000_i64 {
+        env.risk
+            .on_auth_failure(
+                workspace.id,
+                app.id,
+                attacker_ip,
+                "invalid_license_key",
+                base + attempt,
+            )
+            .await
+            .unwrap_or_else(|error| {
+                panic!("failure #{attempt} must not trigger max_failures=2000: {error:?}")
+            });
+    }
+    assert!(risk_events_of(&env, workspace.id, app.id).await.is_empty());
+    let error = env
+        .risk
+        .on_auth_failure(
+            workspace.id,
+            app.id,
+            attacker_ip,
+            "invalid_license_key",
+            base + 2_000,
+        )
+        .await
+        .expect_err("2001st failure must trigger max_failures=2000");
+    assert!(
+        matches!(
+            error,
+            DomainError::RiskBlocked {
+                rule_type: RiskRuleType::BruteForce,
+                action: RiskAction::Ban
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    let events = risk_events_of(&env, workspace.id, app.id).await;
+    assert_eq!(events.len(), 1);
+    let evidence: serde_json::Value =
+        serde_json::from_str(&events[0].evidence_json).expect("evidence JSON");
+    assert_eq!(evidence["observed_failures"], 2_001);
+    assert_eq!(evidence["max_failures"], 2_000);
+    assert_eq!(events[0].subject_id, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_risk_joint_geo_freeze_and_shared_ban_executes_strongest() {
+    let beijing_ip = "203.0.113.10";
+    let new_york_ip = "198.51.100.20";
+    let mut table = StaticGeoIp::default();
+    table.insert(
+        beijing_ip.parse().expect("beijing ip"),
+        geo_location("CN", "Beijing", 39.904_2, 116.407_4),
+    );
+    table.insert(
+        new_york_ip.parse().expect("new york ip"),
+        geo_location("US", "New York", 40.712_8, -74.006_0),
+    );
+    let geoip: Arc<dyn GeoIpPort> = Arc::new(table);
+    let env = setup_with_geoip("risk-joint-rules", geoip).await;
+    let (workspace, app) = seed_app(&env, "risk-joint-ws", "risk-joint-app", |new_app| {
+        new_app.heartbeat_interval_sec = 600;
+    })
+    .await;
+    let geo_rule = create_risk_rule(
+        &env,
+        workspace.id,
+        app.id,
+        "geo freeze",
+        RiskRuleType::GeoImpossibleTravel,
+        RiskThreshold::GeoImpossibleTravel {
+            window_sec: 86_400,
+            max_speed_kmh: 900.0,
+            min_distance_km: 500.0,
+            ban_ttl_sec: None,
+        },
+        RiskAction::Freeze,
+    )
+    .await;
+    let shared_rule = create_risk_rule(
+        &env,
+        workspace.id,
+        app.id,
+        "shared ban",
+        RiskRuleType::SharedAccount,
+        RiskThreshold::SharedAccount {
+            window_sec: 3_600,
+            max_distinct_ips: Some(1),
+            max_distinct_devices: None,
+            ban_ttl_sec: Some(3_600),
+        },
+        RiskAction::Ban,
+    )
+    .await;
+    let (keys, _) = mint_keys(
+        &env,
+        workspace.id,
+        app.id,
+        "JNT",
+        1,
+        EntitlementKind::Duration,
+        86_400,
+        0,
+        "pro",
+        1,
+        3,
+    )
+    .await;
+    let base = 1_800_000_000_000_i64;
+    let session = env
+        .licensing
+        .activate_with_license_key(&activate_input(
+            workspace.id,
+            app.id,
+            &keys[0],
+            factors_with(app.id, "joint-0"),
+            beijing_ip,
+            "1.0.0",
+            false,
+            base,
+        ))
+        .await
+        .expect("beijing baseline");
+    let bad_now = base + 600_000;
+    let error = env
+        .sessions
+        .heartbeat(&HeartbeatInput {
+            workspace_id: workspace.id,
+            app_id: app.id,
+            session_id: session.session_id,
+            session_token: session.session_token.clone(),
+            rotation_seq: 0,
+            client_ip: new_york_ip.to_owned(),
+            client_version: "1.0.0".to_owned(),
+            now_ms: bad_now,
+        })
+        .await
+        .expect_err("simultaneous geo(Freeze) and shared(Ban) must block");
+    assert!(
+        matches!(
+            error,
+            DomainError::RiskBlocked {
+                rule_type: RiskRuleType::SharedAccount,
+                action: RiskAction::Ban
+            }
+        ),
+        "strongest shared_account Ban must win: {error:?}"
+    );
+    let subject = env
+        .store
+        .get_subject(workspace.id, app.id, session.subject_id)
+        .await
+        .expect("get subject")
+        .expect("subject exists");
+    assert_eq!(subject.status, SubjectStatus::Banned);
+    let events = risk_events_of(&env, workspace.id, app.id).await;
+    assert_eq!(events.len(), 2, "both hit rules must be recorded");
+    assert!(events.iter().any(|event| event.rule_id == Some(geo_rule.id)
+        && event.rule_type == RiskRuleType::GeoImpossibleTravel
+        && event.action_taken == RiskAction::Freeze));
+    assert!(events
+        .iter()
+        .any(|event| event.rule_id == Some(shared_rule.id)
+            && event.rule_type == RiskRuleType::SharedAccount
+            && event.action_taken == RiskAction::Ban));
+    let blacklist = env
+        .store
+        .find_blacklist_match(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Ip,
+            new_york_ip,
+            bad_now,
+        )
+        .await
+        .expect("find blacklist")
+        .expect("strongest Ban must blacklist the attacking IP");
+    assert_eq!(blacklist.expires_at_ms, Some(bad_now + 3_600_000));
+    assert!(blacklist
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.contains("shared_account")));
+    let audits = env
+        .store
+        .list_audit_logs(
+            workspace.id,
+            &AuditLogQuery {
+                app_id: Some(app.id),
+                limit: 500,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("list audits")
+        .into_iter()
+        .filter(|log| log.event_type == "risk.triggered")
+        .count();
+    assert_eq!(audits, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_risk_longer_or_permanent_ban_replaces_short_lived_ip_blacklist() {
+    let env = setup("risk-blacklist-upgrade").await;
+    let (workspace, app) = seed_app(
+        &env,
+        "risk-blacklist-upgrade-ws",
+        "risk-blacklist-upgrade-app",
+        |_| {},
+    )
+    .await;
+    let attacker_ip = "198.51.100.210";
+    let base = 1_800_000_000_000_i64;
+    let mut temporary = NewBlacklistEntry::new(
+        workspace.id,
+        Some(app.id),
+        BlacklistTargetType::Ip,
+        attacker_ip,
+    );
+    temporary.reason = Some("temporary 60s block".to_owned());
+    temporary.expires_at_ms = Some(base + 60_000);
+    env.store
+        .add_blacklist_entry(&temporary)
+        .await
+        .expect("seed temporary blacklist");
+    create_risk_rule(
+        &env,
+        workspace.id,
+        app.id,
+        "permanent brute ban",
+        RiskRuleType::BruteForce,
+        RiskThreshold::BruteForce {
+            window_sec: 300,
+            max_failures: 1,
+            ban_ttl_sec: None,
+        },
+        RiskAction::Ban,
+    )
+    .await;
+    env.risk
+        .on_auth_failure(
+            workspace.id,
+            app.id,
+            attacker_ip,
+            "invalid_license_key",
+            base + 1_000,
+        )
+        .await
+        .expect("first failure count=1 is not > max_failures=1");
+    let error = env
+        .risk
+        .on_auth_failure(
+            workspace.id,
+            app.id,
+            attacker_ip,
+            "invalid_license_key",
+            base + 2_000,
+        )
+        .await
+        .expect_err("second failure triggers permanent Ban");
+    assert!(
+        matches!(
+            error,
+            DomainError::RiskBlocked {
+                rule_type: RiskRuleType::BruteForce,
+                action: RiskAction::Ban
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    let entries = env
+        .store
+        .list_blacklist_entries(workspace.id, Some(app.id), true)
+        .await
+        .expect("list blacklist entries");
+    let matching: Vec<&BlacklistEntry> = entries
+        .iter()
+        .filter(|entry| {
+            entry.target_type == BlacklistTargetType::Ip && entry.target_value == attacker_ip
+        })
+        .collect();
+    assert_eq!(
+        matching.len(),
+        2,
+        "permanent entry must be inserted alongside the temporary entry"
+    );
+    assert!(
+        matching.iter().any(|entry| entry.expires_at_ms.is_none()),
+        "permanent Ban entry must be persisted"
+    );
+    let after_60s = env
+        .store
+        .find_blacklist_match(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Ip,
+            attacker_ip,
+            base + 61_000,
+        )
+        .await
+        .expect("find after 60s")
+        .expect("IP must stay blocked after the old 60s entry expires");
+    assert_eq!(after_60s.expires_at_ms, None);
+    let much_later = env
+        .store
+        .find_blacklist_match(
+            workspace.id,
+            Some(app.id),
+            BlacklistTargetType::Ip,
+            attacker_ip,
+            base + 30 * 86_400_000,
+        )
+        .await
+        .expect("find much later")
+        .expect("permanent Ban must still block");
+    assert_eq!(much_later.expires_at_ms, None);
+}
+
+struct RacingRiskRepo {
+    inner: Arc<SeaOrmStore>,
+    rule_to_delete: Uuid,
+    armed: AtomicBool,
+}
+
+#[async_trait]
+impl RiskRepo for RacingRiskRepo {
+    async fn create_risk_rule(
+        &self,
+        input: &CreateRiskRule,
+        max_rules: u64,
+    ) -> DomainResult<RiskRule> {
+        self.inner.create_risk_rule(input, max_rules).await
+    }
+
+    async fn get_risk_rule(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        rule_id: Uuid,
+    ) -> DomainResult<Option<RiskRule>> {
+        self.inner
+            .get_risk_rule(workspace_id, app_id, rule_id)
+            .await
+    }
+
+    async fn list_risk_rules(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+    ) -> DomainResult<Vec<RiskRule>> {
+        self.inner.list_risk_rules(workspace_id, app_id).await
+    }
+
+    async fn list_enabled_risk_rules_by_type(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        rule_type: RiskRuleType,
+    ) -> DomainResult<Vec<RiskRule>> {
+        self.inner
+            .list_enabled_risk_rules_by_type(workspace_id, app_id, rule_type)
+            .await
+    }
+
+    async fn update_risk_rule(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        rule_id: Uuid,
+        update: &UpdateRiskRule,
+    ) -> DomainResult<RiskRule> {
+        self.inner
+            .update_risk_rule(workspace_id, app_id, rule_id, update)
+            .await
+    }
+
+    async fn delete_risk_rule(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        rule_id: Uuid,
+    ) -> DomainResult<bool> {
+        self.inner
+            .delete_risk_rule(workspace_id, app_id, rule_id)
+            .await
+    }
+
+    async fn append_risk_event(&self, event: &NewRiskEvent) -> DomainResult<RiskEvent> {
+        if event.rule_id == Some(self.rule_to_delete) && self.armed.swap(false, Ordering::SeqCst) {
+            // Simulate an administrator deleting the rule between rule
+            // listing and event append.
+            let _ = self
+                .inner
+                .delete_risk_rule(event.workspace_id, event.app_id, self.rule_to_delete)
+                .await?;
+        }
+        self.inner.append_risk_event(event).await
+    }
+
+    async fn list_risk_events(
+        &self,
+        workspace_id: Uuid,
+        app_id: Uuid,
+        query: &RiskEventQuery,
+    ) -> DomainResult<Vec<RiskEvent>> {
+        self.inner
+            .list_risk_events(workspace_id, app_id, query)
+            .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_risk_event_survives_concurrent_rule_deletion_with_null_rule_id() {
+    let env = setup("risk-concurrent-delete").await;
+    let (workspace, app) = seed_app(
+        &env,
+        "risk-concurrent-delete-ws",
+        "risk-concurrent-delete-app",
+        |_| {},
+    )
+    .await;
+    let rule = create_risk_rule(
+        &env,
+        workspace.id,
+        app.id,
+        "brute alert",
+        RiskRuleType::BruteForce,
+        RiskThreshold::BruteForce {
+            window_sec: 300,
+            max_failures: 1,
+            ban_ttl_sec: None,
+        },
+        RiskAction::Alert,
+    )
+    .await;
+    let racing_repo: Arc<dyn RiskRepo> = Arc::new(RacingRiskRepo {
+        inner: Arc::clone(&env.store),
+        rule_to_delete: rule.id,
+        armed: AtomicBool::new(true),
+    });
+    let racing_risk = RiskService::new(
+        racing_repo,
+        Arc::clone(&env.licensing_repo),
+        Arc::clone(&env.sessions_repo),
+        Arc::clone(&env.security),
+        Arc::clone(&env.state) as Arc<dyn StateStore>,
+    );
+    let attacker_ip = "198.51.100.220";
+    let base = 1_800_000_000_000_i64;
+    racing_risk
+        .on_auth_failure(
+            workspace.id,
+            app.id,
+            attacker_ip,
+            "invalid_license_key",
+            base + 1_000,
+        )
+        .await
+        .expect("first failure count=1 is not > max_failures=1");
+    racing_risk
+        .on_auth_failure(
+            workspace.id,
+            app.id,
+            attacker_ip,
+            "invalid_license_key",
+            base + 2_000,
+        )
+        .await
+        .expect("alert-only flow must not fail when the rule is deleted concurrently");
+    assert!(env
+        .store
+        .get_risk_rule(workspace.id, app.id, rule.id)
+        .await
+        .expect("get deleted rule")
+        .is_none());
+    let events = risk_events_of(&env, workspace.id, app.id).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].rule_id, None);
+    assert_eq!(events[0].rule_type, RiskRuleType::BruteForce);
+    assert_eq!(events[0].action_taken, RiskAction::Alert);
+    assert_eq!(events[0].subject_id, None);
+    let audits = env
+        .store
+        .list_audit_logs(
+            workspace.id,
+            &AuditLogQuery {
+                app_id: Some(app.id),
+                limit: 50,
+                offset: 0,
+            },
+        )
+        .await
+        .expect("list audits");
+    assert!(audits
+        .iter()
+        .any(|log| log.event_type == "risk.triggered" && log.ip.as_deref() == Some(attacker_ip)));
 }

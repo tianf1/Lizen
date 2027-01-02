@@ -196,12 +196,23 @@ impl RiskRepo for SeaOrmStore {
         rule_id: Uuid,
         update: &UpdateRiskRule,
     ) -> DomainResult<RiskRule> {
-        let existing = self
-            .get_risk_rule(workspace_id, app_id, rule_id)
-            .await?
-            .ok_or(DomainError::NotFound {
-                entity: "risk_rule",
-            })?;
+        let txn = self.database().begin().await.map_err(storage_err)?;
+        let mut select = RiskRules::find()
+            .filter(RiskRuleColumn::Id.eq(rule_id.to_string()))
+            .filter(RiskRuleColumn::WorkspaceId.eq(workspace_id.to_string()))
+            .filter(RiskRuleColumn::AppId.eq(app_id.to_string()));
+        if txn.get_database_backend() != DbBackend::Sqlite {
+            select = select.lock_exclusive();
+        }
+        let existing_row =
+            select
+                .one(&txn)
+                .await
+                .map_err(storage_err)?
+                .ok_or(DomainError::NotFound {
+                    entity: "risk_rule",
+                })?;
+        let existing = risk_rule_from_model(existing_row)?;
         let name = match update.name.as_deref() {
             Some(name) => validate_rule_name(name)?,
             None => existing.name.clone(),
@@ -230,7 +241,7 @@ impl RiskRepo for SeaOrmStore {
             .filter(RiskRuleColumn::Id.eq(rule_id.to_string()))
             .filter(RiskRuleColumn::WorkspaceId.eq(workspace_id.to_string()))
             .filter(RiskRuleColumn::AppId.eq(app_id.to_string()))
-            .exec(self.database())
+            .exec(&txn)
             .await
             .map_err(storage_err)?;
         if result.rows_affected == 0 {
@@ -238,6 +249,7 @@ impl RiskRepo for SeaOrmStore {
                 entity: "risk_rule",
             });
         }
+        txn.commit().await.map_err(storage_err)?;
         Ok(RiskRule {
             id: existing.id,
             workspace_id: existing.workspace_id,

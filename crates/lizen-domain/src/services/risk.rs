@@ -2,7 +2,7 @@
 //! trackers, and safe enforcement of `rapid_unbind`, `geo_impossible_travel`,
 //! `shared_account`, and `brute_force` rules.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,6 +28,15 @@ pub const MAX_TRACKED_KEYS: usize = 50_000;
 
 /// Maximum number of events retained per tracker key.
 pub const MAX_EVENTS_PER_KEY: usize = 1_024;
+
+/// Hard global upper bound of brute-force timestamp buckets retained across
+/// all `(app_id, client_ip)` keys.
+pub const MAX_GLOBAL_BRUTE_BUCKETS: usize = 200_000;
+
+/// Per-key bucket cap of the brute-force tracker. Must cover every legal
+/// `max_failures <= 10_000` so the failure after 10,000 distinct-millisecond
+/// buckets is still observable.
+const MAX_BRUTE_BUCKETS_PER_KEY: usize = 10_001;
 
 /// Largest supported rule window (7 days) used when reclaiming stale keys.
 const MAX_WINDOW_MS: i64 = 604_800_000;
@@ -137,19 +146,141 @@ impl<K: Eq + Hash + Clone> WindowTracker<K> {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ActivityEvent {
-    at_ms: i64,
-    client_ip: Option<String>,
-    device_id: Option<String>,
+/// Merged millisecond buckets for brute-force failures per
+/// `(app_id, client_ip)`. Same-millisecond failures accumulate in the tail
+/// bucket, and a hard global bucket cap bounds memory across rotating IPs.
+#[derive(Debug)]
+struct BruteForceTracker {
+    max_total_buckets: usize,
+    inner: Mutex<BruteTrackerState>,
+}
+
+#[derive(Debug, Default)]
+struct BruteTrackerState {
+    buckets: HashMap<(Uuid, String), VecDeque<(i64, u32)>>,
+    total_buckets: usize,
+}
+
+impl BruteTrackerState {
+    fn reclaim(&mut self, now_ms: i64, max_total_buckets: usize) {
+        let cutoff = now_ms.saturating_sub(MAX_WINDOW_MS);
+        let expired_keys: Vec<(Uuid, String)> = self
+            .buckets
+            .iter()
+            .filter(|(_, queue)| {
+                queue
+                    .back()
+                    .is_none_or(|(latest_ms, _)| *latest_ms <= cutoff)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in expired_keys {
+            if let Some(queue) = self.buckets.remove(&key) {
+                self.total_buckets = self.total_buckets.saturating_sub(queue.len());
+            }
+        }
+        while self.total_buckets >= max_total_buckets {
+            let oldest_key = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, queue)| queue.back().map_or(i64::MIN, |(latest_ms, _)| *latest_ms))
+                .map(|(key, _)| key.clone());
+            match oldest_key {
+                Some(key) => {
+                    if let Some(queue) = self.buckets.remove(&key) {
+                        self.total_buckets = self.total_buckets.saturating_sub(queue.len());
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+impl BruteForceTracker {
+    fn new(max_total_buckets: usize) -> Self {
+        Self {
+            max_total_buckets,
+            inner: Mutex::new(BruteTrackerState::default()),
+        }
+    }
+
+    fn record(&self, key: &(Uuid, String), now_ms: i64) {
+        if self.max_total_buckets == 0 {
+            return;
+        }
+        let mut state = lock_or_recover(&self.inner);
+        if let Some(queue) = state.buckets.get_mut(key) {
+            if let Some((at_ms, count)) = queue.back_mut() {
+                if *at_ms == now_ms {
+                    *count = count.saturating_add(1);
+                    return;
+                }
+            }
+        }
+        if state.total_buckets >= self.max_total_buckets {
+            state.reclaim(now_ms, self.max_total_buckets);
+        }
+        let overflow = {
+            let queue = state.buckets.entry(key.clone()).or_default();
+            queue.push_back((now_ms, 1));
+            queue.len() > MAX_BRUTE_BUCKETS_PER_KEY
+        };
+        state.total_buckets = state.total_buckets.saturating_add(1);
+        if overflow {
+            let removed = if let Some(queue) = state.buckets.get_mut(key) {
+                let mut removed = 0_usize;
+                while queue.len() > MAX_BRUTE_BUCKETS_PER_KEY {
+                    queue.pop_front();
+                    removed += 1;
+                }
+                removed
+            } else {
+                0
+            };
+            state.total_buckets = state.total_buckets.saturating_sub(removed);
+        }
+    }
+
+    fn count(&self, key: &(Uuid, String), now_ms: i64, window_ms: i64) -> u64 {
+        let state = lock_or_recover(&self.inner);
+        state.buckets.get(key).map_or(0, |queue| {
+            queue
+                .iter()
+                .filter(|(at_ms, _)| in_window(*at_ms, now_ms, window_ms))
+                .fold(0_u64, |total, (_, count)| {
+                    total.saturating_add(u64::from(*count))
+                })
+        })
+    }
+
+    #[cfg(test)]
+    fn total_buckets(&self) -> usize {
+        lock_or_recover(&self.inner).total_buckets
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock_or_recover(&self.inner).buckets.len()
+    }
+}
+
+#[derive(Debug, Default)]
+struct SubjectActivity {
+    latest_ms: i64,
+    ips: HashMap<String, i64>,
+    devices: HashMap<String, i64>,
 }
 
 /// Bounded distinct-IP / distinct-device activity tracker per `(app, subject)`.
+///
+/// Repeated heartbeats from the same IP or device only refresh their own
+/// `latest_seen_ms` entry and can never evict other active IPs/devices.
 #[derive(Debug)]
 struct ActivityTracker {
     max_keys: usize,
     max_events_per_key: usize,
-    inner: Mutex<HashMap<(Uuid, Uuid), VecDeque<ActivityEvent>>>,
+    inner: Mutex<HashMap<(Uuid, Uuid), SubjectActivity>>,
 }
 
 impl ActivityTracker {
@@ -168,61 +299,94 @@ impl ActivityTracker {
         client_ip: Option<&str>,
         device_id: Option<&str>,
     ) {
-        let client_ip = client_ip.map(str::to_owned);
-        let device_id = device_id.map(str::to_owned);
         if client_ip.is_none() && device_id.is_none() {
             return;
         }
         let mut map = lock_or_recover(&self.inner);
         if !map.contains_key(&key) {
-            self.ensure_capacity(&mut map, now_ms);
+            self.ensure_key_capacity(&mut map, now_ms);
         }
-        let queue = map.entry(key).or_default();
-        queue.push_back(ActivityEvent {
-            at_ms: now_ms,
-            client_ip,
-            device_id,
+        let subject = map.entry(key).or_insert_with(|| SubjectActivity {
+            latest_ms: i64::MIN,
+            ips: HashMap::new(),
+            devices: HashMap::new(),
         });
-        while queue.len() > self.max_events_per_key {
-            queue.pop_front();
+        subject.latest_ms = subject.latest_ms.max(now_ms);
+        if let Some(ip) = client_ip {
+            Self::record_entry(
+                &mut subject.ips,
+                ip.to_owned(),
+                now_ms,
+                self.max_events_per_key,
+            );
         }
+        if let Some(device) = device_id {
+            Self::record_entry(
+                &mut subject.devices,
+                device.to_owned(),
+                now_ms,
+                self.max_events_per_key,
+            );
+        }
+    }
+
+    fn record_entry(
+        entries: &mut HashMap<String, i64>,
+        value: String,
+        now_ms: i64,
+        max_entries: usize,
+    ) {
+        if let Some(seen_ms) = entries.get_mut(&value) {
+            *seen_ms = (*seen_ms).max(now_ms);
+            return;
+        }
+        if entries.len() >= max_entries {
+            let cutoff = now_ms.saturating_sub(MAX_WINDOW_MS);
+            entries.retain(|_, seen_ms| *seen_ms > cutoff);
+            while entries.len() >= max_entries {
+                let oldest = entries
+                    .iter()
+                    .min_by_key(|(_, seen_ms)| **seen_ms)
+                    .map(|(entry, _)| entry.clone());
+                match oldest {
+                    Some(entry) => {
+                        entries.remove(&entry);
+                    }
+                    None => break,
+                }
+            }
+        }
+        entries.insert(value, now_ms);
     }
 
     fn distinct_counts(&self, key: &(Uuid, Uuid), now_ms: i64, window_ms: i64) -> (usize, usize) {
         let map = lock_or_recover(&self.inner);
-        let Some(queue) = map.get(key) else {
+        let Some(subject) = map.get(key) else {
             return (0, 0);
         };
-        let mut ips: HashSet<&str> = HashSet::new();
-        let mut devices: HashSet<&str> = HashSet::new();
-        for event in queue
-            .iter()
-            .filter(|event| in_window(event.at_ms, now_ms, window_ms))
-        {
-            if let Some(ip) = event.client_ip.as_deref() {
-                ips.insert(ip);
-            }
-            if let Some(device) = event.device_id.as_deref() {
-                devices.insert(device);
-            }
-        }
-        (ips.len(), devices.len())
+        let ips = subject
+            .ips
+            .values()
+            .filter(|seen_ms| in_window(**seen_ms, now_ms, window_ms))
+            .count();
+        let devices = subject
+            .devices
+            .values()
+            .filter(|seen_ms| in_window(**seen_ms, now_ms, window_ms))
+            .count();
+        (ips, devices)
     }
 
-    fn ensure_capacity(
-        &self,
-        map: &mut HashMap<(Uuid, Uuid), VecDeque<ActivityEvent>>,
-        now_ms: i64,
-    ) {
+    fn ensure_key_capacity(&self, map: &mut HashMap<(Uuid, Uuid), SubjectActivity>, now_ms: i64) {
         if self.max_keys == 0 || map.len() < self.max_keys {
             return;
         }
         let cutoff = now_ms.saturating_sub(MAX_WINDOW_MS);
-        map.retain(|_, queue| queue.back().is_some_and(|latest| latest.at_ms > cutoff));
+        map.retain(|_, subject| subject.latest_ms > cutoff);
         while map.len() >= self.max_keys {
             let oldest_key = map
                 .iter()
-                .min_by_key(|(_, queue)| queue.back().map_or(i64::MIN, |latest| latest.at_ms))
+                .min_by_key(|(_, subject)| subject.latest_ms)
                 .map(|(key, _)| *key);
             match oldest_key {
                 Some(key) => {
@@ -268,28 +432,30 @@ impl GeoTracker {
     ) -> Option<GeoObservation> {
         let mut map = lock_or_recover(&self.inner);
         let previous = map.get(&key).copied();
-        if previous.is_none() {
-            if self.max_keys == 0 {
-                return None;
-            }
-            if map.len() >= self.max_keys {
-                let cutoff = current.observed_at_ms.saturating_sub(MAX_WINDOW_MS);
-                map.retain(|_, observation| observation.observed_at_ms > cutoff);
-                while map.len() >= self.max_keys {
-                    let oldest_key = map
-                        .iter()
-                        .min_by_key(|(_, observation)| observation.observed_at_ms)
-                        .map(|(key, _)| *key);
-                    match oldest_key {
-                        Some(oldest) => {
-                            map.remove(&oldest);
+        if previous.is_none_or(|prev| current.observed_at_ms >= prev.observed_at_ms) {
+            if previous.is_none() {
+                if self.max_keys == 0 {
+                    return None;
+                }
+                if map.len() >= self.max_keys {
+                    let cutoff = current.observed_at_ms.saturating_sub(MAX_WINDOW_MS);
+                    map.retain(|_, observation| observation.observed_at_ms > cutoff);
+                    while map.len() >= self.max_keys {
+                        let oldest_key = map
+                            .iter()
+                            .min_by_key(|(_, observation)| observation.observed_at_ms)
+                            .map(|(key, _)| *key);
+                        match oldest_key {
+                            Some(oldest) => {
+                                map.remove(&oldest);
+                            }
+                            None => break,
                         }
-                        None => break,
                     }
                 }
             }
+            map.insert(key, current);
         }
-        map.insert(key, current);
         previous
     }
 
@@ -325,7 +491,7 @@ pub struct RiskService {
     state: Arc<dyn StateStore>,
     geoip: Arc<dyn GeoIpPort>,
     rebind_tracker: WindowTracker<(Uuid, Uuid)>,
-    brute_tracker: WindowTracker<(Uuid, String)>,
+    brute_tracker: BruteForceTracker,
     activity_tracker: ActivityTracker,
     geo_tracker: GeoTracker,
 }
@@ -357,7 +523,7 @@ impl RiskService {
             state,
             geoip: Arc::new(NoopGeoIp),
             rebind_tracker: WindowTracker::new(MAX_TRACKED_KEYS, MAX_EVENTS_PER_KEY),
-            brute_tracker: WindowTracker::new(MAX_TRACKED_KEYS, MAX_EVENTS_PER_KEY),
+            brute_tracker: BruteForceTracker::new(MAX_GLOBAL_BRUTE_BUCKETS),
             activity_tracker: ActivityTracker::new(MAX_TRACKED_KEYS, MAX_EVENTS_PER_KEY),
             geo_tracker: GeoTracker::new(MAX_TRACKED_KEYS),
         }
@@ -464,19 +630,34 @@ impl RiskService {
         let device = device_id.map(str::trim).filter(|value| !value.is_empty());
         self.activity_tracker
             .record((app_id, subject_id), now_ms, ip, device);
-        self.evaluate_geo_travel(workspace_id, app_id, subject_id, entitlement_id, ip, now_ms)
+        let mut hits = self
+            .evaluate_geo_travel(workspace_id, app_id, subject_id, entitlement_id, ip, now_ms)
             .await?;
-        self.evaluate_shared_account(
+        hits.extend(
+            self.evaluate_shared_account(
+                workspace_id,
+                app_id,
+                subject_id,
+                entitlement_id,
+                ip,
+                device,
+                now_ms,
+            )
+            .await?,
+        );
+        if hits.is_empty() {
+            return Ok(());
+        }
+        self.record_and_enforce_subject(
             workspace_id,
             app_id,
             subject_id,
-            entitlement_id,
-            ip,
-            device,
+            Some(entitlement_id),
+            client_ip,
             now_ms,
+            &hits,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     #[allow(
@@ -492,16 +673,16 @@ impl RiskService {
         entitlement_id: Uuid,
         client_ip: Option<&str>,
         now_ms: i64,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<Vec<RuleHit>> {
         let Some(ip) = client_ip else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let Some((latitude, longitude)) = self
             .geoip
             .lookup_str(ip)
             .and_then(|location| location.coordinates())
         else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let current = GeoObservation {
             latitude,
@@ -520,14 +701,14 @@ impl RiskService {
             )
             .await?;
         if rules.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let Some(previous) = previous else {
-            return Ok(());
+            return Ok(Vec::new());
         };
         let dt_ms = now_ms.saturating_sub(previous.observed_at_ms);
         if dt_ms < 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let distance_km = haversine_km(
             previous.latitude,
@@ -538,7 +719,7 @@ impl RiskService {
         let effective_secs = (dt_ms as f64 / 1_000.0).max(1.0);
         let speed_kmh = distance_km / effective_secs * 3_600.0;
         if !distance_km.is_finite() || !speed_kmh.is_finite() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let mut hits = Vec::new();
         for rule in rules {
@@ -591,19 +772,7 @@ impl RiskService {
                 evidence,
             });
         }
-        if hits.is_empty() {
-            return Ok(());
-        }
-        self.record_and_enforce_subject(
-            workspace_id,
-            app_id,
-            subject_id,
-            Some(entitlement_id),
-            ip,
-            now_ms,
-            &hits,
-        )
-        .await
+        Ok(hits)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -616,13 +785,13 @@ impl RiskService {
         client_ip: Option<&str>,
         device_id: Option<&str>,
         now_ms: i64,
-    ) -> DomainResult<()> {
+    ) -> DomainResult<Vec<RuleHit>> {
         let rules = self
             .risk
             .list_enabled_risk_rules_by_type(workspace_id, app_id, RiskRuleType::SharedAccount)
             .await?;
         if rules.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let key = (app_id, subject_id);
         let mut hits = Vec::new();
@@ -674,19 +843,7 @@ impl RiskService {
                 evidence,
             });
         }
-        if hits.is_empty() {
-            return Ok(());
-        }
-        self.record_and_enforce_subject(
-            workspace_id,
-            app_id,
-            subject_id,
-            Some(entitlement_id),
-            client_ip.unwrap_or_default(),
-            now_ms,
-            &hits,
-        )
-        .await
+        Ok(hits)
     }
 
     /// Records one failed credential attempt for `(app_id, client_ip)` and
@@ -704,7 +861,7 @@ impl RiskService {
     ) -> DomainResult<()> {
         let ip = client_ip.trim();
         let key = (app_id, ip.to_owned());
-        self.brute_tracker.record(key.clone(), now_ms);
+        self.brute_tracker.record(&key, now_ms);
         let rules = self
             .risk
             .list_enabled_risk_rules_by_type(workspace_id, app_id, RiskRuleType::BruteForce)
@@ -722,10 +879,9 @@ impl RiskService {
             else {
                 continue;
             };
-            let count = self
+            let observed = self
                 .brute_tracker
                 .count(&key, now_ms, window_secs_to_ms(*window_sec));
-            let observed = u64::try_from(count).unwrap_or(u64::MAX);
             if observed > u64::from(*max_failures) {
                 let summary = truncate_utf8_bytes(
                     &format!(
@@ -963,7 +1119,21 @@ impl RiskService {
                 evidence_json: hit.evidence.to_string(),
                 created_at_ms: now_ms,
             };
-            let saved = self.risk.append_risk_event(&event).await?;
+            let saved = match self.risk.append_risk_event(&event).await {
+                Ok(saved) => saved,
+                Err(DomainError::NotFound {
+                    entity: "risk_rule",
+                }) => {
+                    // The rule was deleted concurrently between rule listing
+                    // and event append. Preserve the historical event with
+                    // `rule_id = NULL` (the same semantic as the foreign key's
+                    // `ON DELETE SET NULL`) instead of failing the client flow.
+                    let mut retried = event.clone();
+                    retried.rule_id = None;
+                    self.risk.append_risk_event(&retried).await?
+                }
+                Err(error) => return Err(error),
+            };
             let mut audit = AuditLog::new(
                 workspace_id,
                 Some(app_id),
@@ -1003,18 +1173,23 @@ impl RiskService {
         expires_at_ms: Option<i64>,
         now_ms: i64,
     ) -> DomainResult<()> {
-        if self
+        let existing = self
             .security
-            .find_blacklist_match(
-                workspace_id,
-                Some(app_id),
-                BlacklistTargetType::Ip,
-                client_ip,
-                now_ms,
-            )
-            .await?
-            .is_some()
-        {
+            .list_blacklist_entries(workspace_id, Some(app_id), true)
+            .await?;
+        let already_covered = existing
+            .iter()
+            .filter(|entry| {
+                entry.target_type == BlacklistTargetType::Ip
+                    && entry.target_value == client_ip
+                    && entry.expires_at_ms.is_none_or(|expires| expires > now_ms)
+            })
+            .any(|entry| match (entry.expires_at_ms, expires_at_ms) {
+                (None, _) => true,
+                (Some(_), None) => false,
+                (Some(old_expires), Some(new_expires)) => old_expires >= new_expires,
+            });
+        if already_covered {
             return Ok(());
         }
         let mut entry = NewBlacklistEntry::new(
@@ -1137,5 +1312,133 @@ mod tests {
             .last_and_update((Uuid::now_v7(), Uuid::now_v7()), observation(4.0, 400))
             .is_none());
         assert_eq!(geo.len(), 2);
+    }
+
+    #[test]
+    fn activity_tracker_dedups_heartbeat_flood_without_evicting_distinct_ips() {
+        let tracker = ActivityTracker::new(8, MAX_EVENTS_PER_KEY);
+        let key = (Uuid::now_v7(), Uuid::now_v7());
+        tracker.record(key, 1_000, Some("203.0.113.1"), Some("device-a"));
+        tracker.record(key, 2_000, Some("203.0.113.2"), Some("device-b"));
+        for step in 0..1_200_i64 {
+            tracker.record(key, 2_001 + step, Some("203.0.113.1"), Some("device-a"));
+        }
+        let (ips, devices) = tracker.distinct_counts(&key, 3_200, 86_400_000);
+        assert_eq!(
+            (ips, devices),
+            (2, 2),
+            "1200 heartbeats from IP-A must never evict IP-B/device-B"
+        );
+        tracker.record(key, 3_201, Some("203.0.113.3"), Some("device-c"));
+        let (ips, devices) = tracker.distinct_counts(&key, 3_201, 86_400_000);
+        assert_eq!((ips, devices), (3, 3));
+
+        // Out-of-order older timestamps never regress `latest_seen_ms`.
+        let ordered_key = (Uuid::now_v7(), Uuid::now_v7());
+        tracker.record(ordered_key, 100, Some("198.51.100.1"), Some("dev"));
+        tracker.record(ordered_key, 500, Some("198.51.100.1"), Some("dev"));
+        tracker.record(ordered_key, 200, Some("198.51.100.1"), Some("dev"));
+        let counts = tracker.distinct_counts(&ordered_key, 530, 50);
+        assert_eq!(
+            counts,
+            (1, 1),
+            "seen_ms must stay at 500 so the entry is still inside the window"
+        );
+
+        // Per-map cap evicts the least-recently-seen entries only when a new
+        // distinct value overflows the cap.
+        let capped = ActivityTracker::new(4, 3);
+        let capped_key = (Uuid::now_v7(), Uuid::now_v7());
+        for index in 0..6_i64 {
+            let ip = format!("192.0.2.{}", index + 1);
+            let device = format!("capped-device-{index}");
+            capped.record(capped_key, 1_000 + index, Some(&ip), Some(&device));
+        }
+        let counts = capped.distinct_counts(&capped_key, 2_000, 60_000);
+        assert_eq!(counts, (3, 3));
+    }
+
+    #[test]
+    fn brute_force_tracker_merges_same_ms_counts_and_caps_global_buckets() {
+        let tracker = BruteForceTracker::new(5);
+        let app_id = Uuid::now_v7();
+        let first_key = (app_id, "10.0.0.1".to_owned());
+        for _ in 0..7 {
+            tracker.record(&first_key, 1_000);
+        }
+        assert_eq!(tracker.count(&first_key, 1_000, 60_000), 7);
+        assert_eq!(tracker.total_buckets(), 1);
+        tracker.record(&first_key, 2_000);
+        assert_eq!(tracker.total_buckets(), 2);
+
+        let mut last_total = 0_usize;
+        for index in 0..20_i64 {
+            let key = (app_id, format!("10.0.1.{index}"));
+            tracker.record(&key, 3_000 + index);
+            last_total = tracker.total_buckets();
+            assert!(
+                last_total <= 5,
+                "global bucket cap exceeded: {last_total} > 5"
+            );
+        }
+        assert_eq!(last_total, 5);
+        assert_eq!(tracker.len(), 5);
+        assert_eq!(
+            tracker.count(&first_key, 3_100, 60_000),
+            0,
+            "oldest key must be evicted at the global cap"
+        );
+
+        // Per-key cap covers every legal max_failures <= 10_000.
+        let per_key_tracker = BruteForceTracker::new(20_000);
+        let per_key = (app_id, "10.9.9.9".to_owned());
+        for step in 0..10_001_i64 {
+            per_key_tracker.record(&per_key, 10_000 + step);
+        }
+        assert_eq!(per_key_tracker.count(&per_key, 100_000, 1_000_000), 10_001);
+        assert_eq!(per_key_tracker.total_buckets(), MAX_BRUTE_BUCKETS_PER_KEY);
+        per_key_tracker.record(&per_key, 20_002);
+        assert_eq!(per_key_tracker.total_buckets(), MAX_BRUTE_BUCKETS_PER_KEY);
+        assert_eq!(per_key_tracker.count(&per_key, 100_000, 1_000_000), 10_001);
+        // Same-millisecond failures accumulate into one saturating bucket.
+        let merged = BruteForceTracker::new(10);
+        let merged_key = (app_id, "10.8.8.8".to_owned());
+        for _ in 0..2_500 {
+            merged.record(&merged_key, 777);
+        }
+        assert_eq!(merged.total_buckets(), 1);
+        assert_eq!(merged.count(&merged_key, 777, 10), 2_500);
+        assert_eq!(merged.count(&merged_key, 1_000, 200), 0);
+    }
+
+    #[test]
+    fn geo_tracker_does_not_overwrite_newer_snapshot_with_older_observation() {
+        let geo = GeoTracker::new(4);
+        let key = (Uuid::now_v7(), Uuid::now_v7());
+        let observation = |latitude, observed_at_ms| GeoObservation {
+            latitude,
+            longitude: 0.0,
+            observed_at_ms,
+        };
+        assert!(geo.last_and_update(key, observation(1.0, 100)).is_none());
+        let previous = geo
+            .last_and_update(key, observation(2.0, 200))
+            .expect("previous observation");
+        assert_eq!(previous.latitude, 1.0);
+
+        let stale_previous = geo
+            .last_and_update(key, observation(9.0, 150))
+            .expect("previous snapshot returned for stale observation");
+        assert_eq!(stale_previous.latitude, 2.0);
+        assert_eq!(stale_previous.observed_at_ms, 200);
+
+        let next_previous = geo
+            .last_and_update(key, observation(3.0, 300))
+            .expect("previous observation after stale input");
+        assert_eq!(
+            next_previous.latitude, 2.0,
+            "stale observation must not overwrite the newer snapshot"
+        );
+        assert_eq!(next_previous.observed_at_ms, 200);
     }
 }
